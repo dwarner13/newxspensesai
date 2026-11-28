@@ -139,11 +139,15 @@ describe('normalize: independent printed totals survive Claude Vision', () => {
     expect(sbd?.printedTotalsCheck).toMatchObject({ rowsSource: 'claude_vision', independentSources: ['ocr_text'], comparison: 'agree' });
   });
 
-  it('when Claude and the OCR text disagree, both are kept and the disagreement is recorded (nothing hidden)', async () => {
+  // Batch 1 (owner 2026-11-28): Claude's 310.00 is not printed anywhere on the statement, so it is not
+  // a printed total. It is kept, visibly, as an unconfirmed figure (nothing hidden), and the statement
+  // is checked against the totals that ARE printed (300.00 / 200.00, from the OCR text).
+  it('a Claude total that the statement does not print is kept as unconfirmed, never used as evidence', async () => {
     seed(visionExtraction(310, 200));
     const { sbd } = await runNormalize();
-    expect(sbd?.statementTotals).toMatchObject({ source: 'claude_vision', totalDeducted: 310 });
+    expect(sbd?.calculatedTotals).toMatchObject({ claude_vision: { totalDeducted: 310 } });
+    expect(sbd?.totalsProvenance).toMatchObject({ claude_vision: { fields: { totalDeducted: 'not_in_text', totalAdded: 'printed' }, textAvailable: true } });
+    expect(sbd?.printedTotalsSources?.claude_vision).toMatchObject({ totalDeducted: null, totalAdded: 200 });
     expect(sbd?.flatTextTotals).toMatchObject({ totalDeducted: 300 });
-    expect(sbd?.printedTotalsCheck).toMatchObject({ comparison: 'disagree', independentSources: ['ocr_text'] });
   });
 });

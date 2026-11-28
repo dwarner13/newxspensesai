@@ -346,6 +346,49 @@ describe('commit-import — ownership', () => {
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
   });
+
+  // Batch 1 (owner "BYTE LIVE BENCHMARK ACCEPTANCE" 2026-11-28): no circular verification; limited
+  // verification is its own held state; HOW a statement was verified is recorded apart from the decision.
+  it.each([
+    ['no statementTotals at all', {}],
+    ['only one printed total (the other was not printed → null)', { statementTotals: { totalDeducted: 12.5, totalAdded: null, source: 'claude_vision' } }],
+    ['neither total printed', { statementTotals: { totalDeducted: null, totalAdded: null, source: 'claude_vision' } }],
+  ])('%s → held as LIMITED verification, never reconciled, nothing committed', async (_l, sbd) => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = sbd;
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json.reason).toBe('no_statement_totals');
+    expect(r.json.verification).toBe('limited');
+    expect(r.json.message).toBe("We couldn't check this statement against printed totals because none were found on it, so it wasn't imported.");
+    expect(db.transactions).toHaveLength(0);
+    expect(imp.status).toBe('parsed_unreconciled');
+  });
+
+  it('totals read by the SAME reader as the rows reconcile as "same_source", never "independent"', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'same_source', reason: 'reconciled' });
+  });
+
+  it('printed totals from another channel than the rows reconcile as "independent"', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'closing_totals_inline' }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'independent' });
+  });
+
+  it('printed totals that do not match the rows → held as a mismatch (unchanged), verification "failed"', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'closing_totals_inline' } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json).toMatchObject({ reason: 'reconciliation_failed', verification: 'failed' });
+    expect(db.transactions).toHaveLength(0);
+  });
 });
 
 describe('commit-import — batch keeps the verified identity', () => {

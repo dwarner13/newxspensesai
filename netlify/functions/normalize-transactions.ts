@@ -9,6 +9,7 @@
 
 import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
+import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -1346,13 +1347,20 @@ async function processNormalizationInBackground(
           if (selectedPrimarySummary) {
             try {
               const vs = selectedPrimarySummary;
+              // Batch 1 (owner 2026-11-28): only totals whose figure appears in the statement's OWN
+              // text count as printed. Figures the model calculated (or misread) are kept apart as
+              // calculatedTotals, a diagnostic that is never evidence, so the rows are never
+              // "verified" against sums of themselves.
+              const provenance = classifyTotalsProvenance(vs, guardedOcrInputText);
+              const p = provenance.printed;
               const visionTotals = {
-                totalDeducted: vs.totalDeducted ?? null,
-                totalAdded: vs.totalAdded ?? null,
-                openingBalance: vs.openingBalance ?? null,
-                closingBalance: vs.closingBalance ?? null,
+                totalDeducted: p.totalDeducted ?? null,
+                totalAdded: p.totalAdded ?? null,
+                openingBalance: p.openingBalance ?? null,
+                closingBalance: p.closingBalance ?? null,
                 source: 'claude_vision' as const,
               };
+              const anyPrinted = Object.keys(p).length > 0;
               const { data: sbdRow } = await sb
                 .from('imports')
                 .select('statement_breakdown_json')
@@ -1362,13 +1370,24 @@ async function processNormalizationInBackground(
                 sbdRow?.statement_breakdown_json && typeof sbdRow.statement_breakdown_json === 'object'
                   ? (sbdRow.statement_breakdown_json as Record<string, unknown>)
                   : {};
+              const withEvidence: Record<string, unknown> = {
+                ...(anyPrinted ? mergePrintedTotals(existingSbd, visionTotals) : existingSbd),
+                totalsProvenance: {
+                  ...((existingSbd.totalsProvenance as Record<string, unknown>) || {}),
+                  claude_vision: { fields: provenance.fields, textAvailable: provenance.textAvailable },
+                },
+                calculatedTotals: {
+                  ...((existingSbd.calculatedTotals as Record<string, unknown>) || {}),
+                  claude_vision: provenance.calculatedOrUnconfirmed,
+                },
+              };
               await sb
                 .from('imports')
                 .update({
                   // AR-1c §C5: Vision totals stay the statementTotals contract, but the independent
                   // OCR-text totals already captured are preserved (printedTotalsSources /
                   // flatTextTotals) instead of being overwritten.
-                  statement_breakdown_json: mergePrintedTotals(existingSbd, visionTotals),
+                  statement_breakdown_json: withEvidence,
                   updated_at: new Date().toISOString(),
                 })
                 .eq('id', importRecord.id);

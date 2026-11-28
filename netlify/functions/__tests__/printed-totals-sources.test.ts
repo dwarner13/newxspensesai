@@ -115,7 +115,9 @@ describe('wiring (static)', () => {
   it('both printed-total writes in normalize go through mergePrintedTotals', () => {
     expect(src).toMatch(/import \{ mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod \} from '\.\/_shared\/printedTotals\.js';/);
     expect(src).toMatch(/const mergedSbdEarly = mergePrintedTotals\(existingSbdEarly, bmoTotalsEarly\);/);
-    expect(src).toMatch(/statement_breakdown_json: mergePrintedTotals\(existingSbd, visionTotals\)/);
+    // Batch 1: only PRINTED Vision totals are merged (classifyTotalsProvenance); the rest stay apart.
+    expect(src).toMatch(/anyPrinted \? mergePrintedTotals\(existingSbd, visionTotals\) : existingSbd/);
+    expect(src).toMatch(/const provenance = classifyTotalsProvenance\(vs, guardedOcrInputText\);/);
     expect(src).not.toMatch(/statementTotals: visionTotals/);
     expect(src).not.toMatch(/\[totalsKey\]: bmoTotalsEarly/);
     expect(src).toMatch(/recordRowsSource\(existingSbdRows, rowsSourceFromViaMethod\(viaMethod\)\)/);
