@@ -187,6 +187,24 @@ async function invoke(h: any, headers: Record<string, string>, body: Row) {
   return { statusCode: res.statusCode as number, json, body: String(res.body || '') };
 }
 const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
+const approveStatement = await import('../approve-statement');
+const readinessLib = await import('../_shared/importReadiness');
+/**
+ * Owner GO "SHARED IMPORT APPROVAL": a statement reaches the ledger only after the customer approves it.
+ * This does what the approval card does: read the current evaluation, approve exactly that, then commit.
+ * A held statement is refused at approval (409 not_approvable) and its commit returns the hold as before.
+ */
+async function commitAsCustomer(importId: string) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+  const loaded = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
+  if (loaded.ok) {
+    const r = readinessLib.evaluateReadinessFromInputs({
+      extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId,
+    });
+    await invoke(approveStatement.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId, evaluationId: r.evaluationId, rowsFingerprint: r.rowsFingerprint });
+  }
+  return invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId });
+}
 const writes = () => dbCalls.filter((c) => c.op !== 'select');
 const txWrites = () => writes().filter((w) => w.table === 'transactions' || w.table === 'imports' || w.table === 'transactions_staging');
 async function jobTokenFor(documentId: string, scope: 'normalize.run' | 'ocr.run' = 'normalize.run') {
@@ -274,7 +292,7 @@ describe('commit-import — ownership', () => {
   });
 
   it("the owner's approved import commits only the owner's staged rows under the verified user id", async () => {
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 800)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
     expect(db.transactions.every((t) => t.user_id === USER_A)).toBe(true);
@@ -290,7 +308,7 @@ describe('commit-import — ownership', () => {
   it('a statement whose pages were not all read is held (parsed_unreconciled) and nothing is committed', async () => {
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     doc.extracted_data = { pageCoverage: { pagesTotal: 14, pagesRead: 10, truncated: true, earlyStopped: false, earlyStopReason: null, incomplete: true, reason: 'page_cap' } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(r.json.error).toBe('pages_not_read');
     expect(r.json.message).toBe("Pages 11–14 of this statement weren't read, so it wasn't imported. You can upload the full statement again to try reading every page.");
@@ -301,7 +319,7 @@ describe('commit-import — ownership', () => {
   it('complete coverage (every page read) commits as before', async () => {
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     doc.extracted_data = { pageCoverage: { pagesTotal: 3, pagesRead: 3, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read' } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
   });
@@ -321,7 +339,7 @@ describe('commit-import — ownership', () => {
 
   it('if page coverage cannot be read, the commit fails CLOSED (503 retryable, nothing committed)', async () => {
     failCoverageRead = true;
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(503);
     expect(r.json).toMatchObject({ error: 'coverage_check_unavailable', retryable: true });
     expect(db.transactions).toHaveLength(0);
@@ -331,7 +349,7 @@ describe('commit-import — ownership', () => {
   it('a statement stated in US dollars is held (parsed_unreconciled), even with matching totals', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { ...imp.statement_breakdown_json, statementCurrency: { code: 'USD', basis: 'printed', evidence: ['US Dollar Account'] } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(r.json.error).toBe('currency_not_supported');
     expect(r.json.message).toBe("This statement is in US dollars (USD), so it wasn't imported. Only statements in Canadian dollars can be imported right now.");
@@ -342,7 +360,7 @@ describe('commit-import — ownership', () => {
   it('an ASSUMED-CAD statement (no currency stated) commits as before', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { ...imp.statement_breakdown_json, statementCurrency: { code: 'CAD', basis: 'assumed_default', evidence: [] } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
   });
@@ -356,7 +374,7 @@ describe('commit-import — ownership', () => {
   ])('%s → held as LIMITED verification, never reconciled, nothing committed', async (_l, sbd) => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = sbd;
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(r.json.reason).toBe('no_statement_totals');
     expect(r.json.verification).toBe('limited');
@@ -368,7 +386,7 @@ describe('commit-import — ownership', () => {
   it('totals read by the SAME reader as the rows reconcile as "same_source", never "independent"', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'same_source', reason: 'reconciled' });
   });
@@ -376,7 +394,7 @@ describe('commit-import — ownership', () => {
   it('printed totals from another channel than the rows reconcile as "independent"', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'closing_totals_inline' }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'independent' });
   });
@@ -384,7 +402,7 @@ describe('commit-import — ownership', () => {
   it('printed totals that do not match the rows → held as a mismatch (unchanged), verification "failed"', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'closing_totals_inline' } };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(r.json).toMatchObject({ reason: 'reconciliation_failed', verification: 'failed' });
     expect(db.transactions).toHaveLength(0);
@@ -398,7 +416,7 @@ describe('commit-import — ownership', () => {
       statementTotals: { totalDeducted: 300, totalAdded: 12.5, source: 'claude_vision' },
       reconciliationBasis: { accountClass: 'owed', totalsOrientation: 'swapped', printedFiguresBalance: true, anchoredOpening: null, anchoredClosing: null },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
   });
 
@@ -408,7 +426,7 @@ describe('commit-import — ownership', () => {
       statementTotals: { totalDeducted: 300, totalAdded: 12.5, source: 'closing_totals_inline' },
       reconciliationBasis: { accountClass: 'owed', totalsOrientation: 'swapped', printedFiguresBalance: true, anchoredOpening: null, anchoredClosing: null },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(db.transactions).toHaveLength(0);
   });
@@ -419,7 +437,7 @@ describe('commit-import — ownership', () => {
       statementTotals: { totalDeducted: null, totalAdded: null, openingBalance: 100, closingBalance: 387.5, source: 'claude_vision' },
       reconciliationBasis: { accountClass: 'deposit', totalsOrientation: 'unknown', printedFiguresBalance: null, anchoredOpening: 100, anchoredClosing: 387.5 },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(r.json).toMatchObject({ reason: 'no_statement_totals', verification: 'limited' });
     expect(db.transactions).toHaveLength(0);
@@ -433,7 +451,7 @@ describe('commit-import — ownership', () => {
       printedTotalsSources: { claude_vision: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
       printedTotalsCheck: { rowsSource: 'claude_vision' },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'independent' });
   });
@@ -445,7 +463,7 @@ describe('commit-import — ownership', () => {
       printedTotalsSources: { claude_vision: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' }, ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
       printedTotalsCheck: { rowsSource: 'claude_vision', comparison: 'disagree' },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({
       state: 'independent', evidence: { decidedBy: 'universal_text_reader', method: 'totals', totalsComparison: 'disagree' },
@@ -459,7 +477,7 @@ describe('commit-import — ownership', () => {
       printedTotalsSources: { claude_vision: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, ocr_text: { totalDeducted: 99, totalAdded: 300, source: 'universal_text_reader' } },
       printedTotalsCheck: { rowsSource: 'claude_vision' },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode).toBe(422);
     expect(r.json).toMatchObject({ reason: 'reconciliation_failed', verification: 'failed' });
     expect(db.transactions).toHaveLength(0);
@@ -478,7 +496,7 @@ describe('commit-import — ownership', () => {
       printedTotalsCheck: { rowsSource: 'claude_vision' },
       ...(period ? { printedPeriodFromText: { ...period, source: 'statement_text' } } : {}),
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(status);
     if (status === 422) {
       expect(r.json).toMatchObject({ reason: 'rows_outside_period', verification: 'failed' });
@@ -496,9 +514,151 @@ describe('commit-import — ownership', () => {
       printedTotalsSources: { ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
       printedTotalsCheck: { rowsSource: 'ocr_text' },
     };
-    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'same_source' });
+  });
+});
+
+describe('shared import approval: one signed customer approval per statement (owner GO, design §8)', () => {
+  const READY = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, printedTotalsSources: { ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
+  const userA = { ...bearer(TOKEN_A), 'x-user-id': USER_A };
+  async function current(importId = IMP_A) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const l = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
+    if (!l.ok) throw new Error('setup');
+    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId });
+  }
+  const setReady = () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); };
+
+  it('a ready statement is NOT committed without the customer approval → 409 approval_required, nothing inserted', async () => {
+    setReady();
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.error).toBe('approval_required');
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('the legacy approve-import (approved_at only) is not a customer approval', async () => {
+    setReady();
+    const legacy = await import('../approve-import');
+    await invoke(legacy.handler, userA, { importId: IMP_A });
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.json.error).toBe('approval_required');
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('approve → commit succeeds; the approval is signed and survives the verification write', async () => {
+    setReady();
+    const c = await current();
+    const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(a.statusCode).toBe(200);
+    expect(a.json).toMatchObject({ approved: true, kind: 'verified_independent' });
+    const again = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(again.statusCode).toBe(200); // idempotent
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 300)).toBe(200);
+    const sbd = db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json;
+    expect(readinessLib.approvalSignatureValid(sbd.customerApproval)).toBe(true);
+    expect(sbd.reconciliationVerification).toMatchObject({ state: 'independent' });
+  });
+
+  it('an approval for an older evaluation → 409 approval_stale at approve', async () => {
+    setReady();
+    const c = await current();
+    const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: 'a'.repeat(64), rowsFingerprint: c.rowsFingerprint });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.error).toBe('approval_stale');
+  });
+
+  it('rows changed AFTER approval → commit refused (approval_stale), 0 inserted', async () => {
+    setReady();
+    const c = await current();
+    await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    const row = db.transactions_staging.find((t) => t.import_id === IMP_A)!;
+    row.data_json = { ...row.data_json, description: 'CHANGED AFTER APPROVAL' };
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.error).toBe('approval_stale');
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('evidence changed AFTER approval so the statement is held → the hold applies, nothing committed', async () => {
+    setReady();
+    const c = await current();
+    await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { ...imp.statement_breakdown_json, printedTotalsSources: { ocr_text: { totalDeducted: 99, totalAdded: 300, source: 'universal_text_reader' } } };
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('a held statement can never be approved → 409 not_approvable', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' } };
+    const c = await current();
+    expect(c.state).toBe('held');
+    const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(r.statusCode).toBe(409);
+    expect(r.json.error).toBe('not_approvable');
+  });
+
+  it('limited verification is not approvable until P4 evidence exists', async () => {
+    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = {};
+    const c = await current();
+    expect(c.state).toBe('limited');
+    const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(r.json.error).toBe('not_approvable');
+  });
+
+  it('a forged approval written straight into the record (bad signature) is refused', async () => {
+    setReady();
+    const c = await current();
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { ...imp.statement_breakdown_json, customerApproval: { importId: IMP_A, userId: USER_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, kind: 'verified_independent', approvedAt: '2026-11-28T00:00:00Z', via: 'user_jwt', sig: 'f'.repeat(64) } };
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.json.error).toBe('approval_required');
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('an internal job token cannot approve', async () => {
+    setReady();
+    const c = await current();
+    const job = await jobTokenFor(DOC_A);
+    const r = await invoke(approveStatement.handler, { [JOB_TOKEN_HEADER]: job }, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(r.statusCode).toBe(401);
+  });
+
+  it('no signing secret → nothing can be approved (fails closed), and commit refuses', async () => {
+    setReady();
+    const c = await current();
+    delete process.env.INTERNAL_JOB_SIGNING_SECRET;
+    const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(a.statusCode).toBe(503);
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).not.toBe(200);
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('the evaluation the card shows equals the commit gate\'s decision on the same inputs', async () => {
+    const cases: Array<[Row, number]> = [
+      [READY, 200],
+      [{ statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' } }, 422],
+      [{}, 422],
+      [{ ...READY, statementCurrency: { code: 'USD', basis: 'printed', evidence: [] } }, 422],
+      [{ ...READY, printedPeriodFromText: { start: '2026-08-01', end: '2026-08-31', source: 'statement_text' } }, 422],
+    ];
+    for (const [sbd, expected] of cases) {
+      db.transactions = [];
+      const imp = db.imports.find((i) => i.id === IMP_A)!;
+      imp.status = 'parsed';
+      imp.statement_breakdown_json = JSON.parse(JSON.stringify(sbd));
+      const c = await current();
+      expect(c.state === 'ready' ? 200 : 422).toBe(expected);
+      const r = await commitAsCustomer(IMP_A);
+      expect(r.statusCode, JSON.stringify(sbd)).toBe(expected);
+    }
   });
 });
 
@@ -586,11 +746,12 @@ describe('smart-import-sync — authentication and ownership', () => {
 });
 
 describe('smart-import-sync — authorized synchronization', () => {
-  it("the owner's sync forwards the verified JWT to this deploy's commit-import / Tag and touches only the owner's records", async () => {
+  it("the owner's sync forwards the verified JWT to this deploy's downstream functions, NEVER commits (Step 0), and touches only the owner's records", async () => {
     const r = await invoke(sync.handler, { ...bearer(TOKEN_A) }, { docIds: [DOC_A], importRunId: 'run-c1c', waitForOcrMs: 0, pollForOcrMs: 100 });
     expect(r.statusCode).toBe(200);
     const downstream = fnCalls.filter((c) => c.url.includes('/.netlify/functions/'));
-    expect(downstream.length, r.body.slice(0, 1200)).toBeGreaterThan(0);
+    // Step 0: with the commit gone, an already-parsed import may need no downstream call at all; every
+    // call that IS made must still go to this deploy with the owner's JWT only.
     for (const c of downstream) {
       expect(c.url.startsWith(`${DEPLOY}/.netlify/functions/`), c.url).toBe(true);
       expect(c.headers.authorization, c.fn).toBe(`Bearer ${TOKEN_A}`);
@@ -598,7 +759,13 @@ describe('smart-import-sync — authorized synchronization', () => {
       if (c.headers['x-user-id']) expect(c.headers['x-user-id']).toBe(USER_A);
       expect(JSON.stringify(c.body || {})).not.toContain(USER_B);
     }
-    expect(fnCalls.map((c) => c.fn)).toContain('commit-import');
+    // Owner GO "SHARED IMPORT APPROVAL", Step 0: sync never commits and never approves on the customer's behalf.
+    expect(fnCalls.map((c) => c.fn)).not.toContain('commit-import');
+    expect(db.transactions).toHaveLength(0);
+    const impA = db.imports.find((i) => i.id === IMP_A)!;
+    expect(impA.statement_breakdown_json?.customerApproval).toBeUndefined();
+    expect(r.json.approvalRequired).toBe(true);
+    expect(r.json.importReadiness?.[IMP_A]?.state).toBeDefined();
     for (const c of dbCalls.filter((d) => ['user_documents', 'imports', 'transactions_staging', 'transactions'].includes(d.table))) {
       expect(c.filters, `${c.table} ${c.op}`).toContainEqual(['user_id', USER_A]);
     }
@@ -621,12 +788,13 @@ describe('sync / commit in the hosted runtime (BYTE-LIVE-01 build metadata)', ()
     const r = await invoke(sync.handler, bearer(TOKEN_A), { docIds: [DOC_A], importRunId: 'run-hosted', waitForOcrMs: 0, pollForOcrMs: 100 });
     expect(r.statusCode).toBe(200);
     const downstream = fnCalls.filter((c) => c.url.includes('/.netlify/functions/'));
-    expect(downstream.length).toBeGreaterThan(0);
+    // Step 0: with the commit gone, an already-parsed import may need no downstream call at all; every
+    // call that IS made must still go to this deploy with the owner's JWT only.
     for (const c of downstream) {
       expect(c.url.startsWith(`${HOSTED_ORIGIN}/.netlify/functions/`), c.url).toBe(true);
       expect(c.headers.authorization).toBe(`Bearer ${TOKEN_A}`);
     }
-    expect(fnCalls.map((c) => c.fn)).toContain('commit-import');
+    expect(fnCalls.map((c) => c.fn)).not.toContain('commit-import'); // Step 0: never commits
     for (const c of dbCalls.filter((d) => ['user_documents', 'imports', 'transactions_staging', 'transactions'].includes(d.table))) {
       expect(c.filters, `${c.table} ${c.op}`).toContainEqual(['user_id', USER_A]);
     }
