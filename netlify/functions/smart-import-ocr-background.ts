@@ -130,20 +130,77 @@ If any field is unclear, use null. Never guess amounts or dates.`;
  * Returns the parsed JSON object on success, null on any failure.
  * Never throws — Vision failure is fail-open per Architecture A'.
  */
-async function runClaudeVisionExtraction(
+/**
+ * Safe processing limits (owner 2026-11-27: "safe processing limits without silent page or transaction
+ * truncation"). Anthropic accepts a PDF document of at most 100 pages in a request of at most 32 MB
+ * (base64 adds about a third), so larger files are skipped WITH a recorded reason instead of failing
+ * opaquely. A response cut off at max_tokens is never used as if complete.
+ * The model, prompt and max_tokens are unchanged.
+ */
+export const CLAUDE_VISION_MAX_PDF_PAGES = 100;
+export const CLAUDE_VISION_MAX_PDF_BYTES = 24 * 1024 * 1024;
+
+export type ClaudeVisionFailure =
+  | 'no_api_key'
+  | 'too_many_pages'
+  | 'file_too_large'
+  | 'timeout'
+  | 'api_error'
+  | 'output_limit_reached'
+  | 'unreadable_response'
+  | 'no_transactions_array'
+  | 'error';
+
+export type ClaudeVisionOutcome = {
+  result: any | null;
+  durationMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  /** Set whenever result is null: why Claude Vision produced nothing usable. */
+  failure?: ClaudeVisionFailure;
+};
+
+/** Pre-flight limits check (pure). Returns the failure reason, or null when the file may be sent. */
+export function claudeVisionPreflight(byteLength: number, pageCount: number | null): ClaudeVisionFailure | null {
+  if (byteLength > CLAUDE_VISION_MAX_PDF_BYTES) return 'file_too_large';
+  if (pageCount !== null && pageCount > CLAUDE_VISION_MAX_PDF_PAGES) return 'too_many_pages';
+  return null;
+}
+
+/** A response is usable only when the model finished; a max_tokens stop means rows may be missing. */
+export function claudeVisionStopFailure(stopReason: unknown): ClaudeVisionFailure | null {
+  return stopReason === 'max_tokens' ? 'output_limit_reached' : null;
+}
+
+export async function runClaudeVisionExtraction(
   pdfBuffer: Buffer,
   docId: string,
-): Promise<{ result: any; durationMs: number; inputTokens?: number; outputTokens?: number } | null> {
+): Promise<ClaudeVisionOutcome> {
+  const startMs = Date.now();
+  const fail = (failure: ClaudeVisionFailure, extra: Partial<ClaudeVisionOutcome> = {}): ClaudeVisionOutcome =>
+    ({ result: null, durationMs: Date.now() - startMs, failure, ...extra });
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
     console.warn('[Vision] ANTHROPIC_API_KEY not set; skipping Vision extraction', { docId });
-    return null;
+    return fail('no_api_key');
   }
-  const startMs = Date.now();
+  let pageCount: number | null = null;
+  try {
+    pageCount = await readPdfPageCount(pdfBuffer);
+  } catch {
+    pageCount = null; // unreadable here: let the API decide; the OCR path reports its own page count
+  }
+  const preflight = claudeVisionPreflight(pdfBuffer.length, pageCount);
+  if (preflight) {
+    console.warn('[Vision] skipped: over the document limits (recorded, not silent)', { docId, reason: preflight, bytes: pdfBuffer.length, pageCount });
+    return fail(preflight);
+  }
   try {
     const base64Pdf = pdfBuffer.toString('base64');
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
+      // Actually cancel the request at the timeout (the outer withTimeout only stopped waiting for it).
+      signal: AbortSignal.timeout(CLAUDE_VISION_TIMEOUT_MS),
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': apiKey,
@@ -176,18 +233,30 @@ async function runClaudeVisionExtraction(
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       console.warn('[Vision] API error', { docId, status: res.status, error: errText.slice(0, 300), durationMs });
-      return null;
+      return fail('api_error');
     }
     const data = await res.json();
-    const rawJson = data?.content?.[0]?.text ?? '';
-    const cleaned = rawJson.replace(/^```[\w]*\n?/m, '').replace(/```$/m, '').trim();
-    const parsed = JSON.parse(cleaned);
-    if (!parsed || !Array.isArray(parsed.transactions)) {
-      console.warn('[Vision] Response missing transactions array', { docId, durationMs });
-      return null;
-    }
     const inputTokens = data?.usage?.input_tokens;
     const outputTokens = data?.usage?.output_tokens;
+    const stopFailure = claudeVisionStopFailure(data?.stop_reason);
+    if (stopFailure) {
+      // The JSON was cut off at max_tokens: some transactions are missing. Never use it as complete.
+      console.warn('[Vision] response reached the output limit; not used (rows would be missing)', { docId, outputTokens, durationMs });
+      return fail(stopFailure, { inputTokens, outputTokens });
+    }
+    const rawJson = data?.content?.[0]?.text ?? '';
+    const cleaned = rawJson.replace(/^```[\w]*\n?/m, '').replace(/```$/m, '').trim();
+    let parsed: any;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch {
+      console.warn('[Vision] response was not valid JSON', { docId, durationMs });
+      return fail('unreadable_response', { inputTokens, outputTokens });
+    }
+    if (!parsed || !Array.isArray(parsed.transactions)) {
+      console.warn('[Vision] Response missing transactions array', { docId, durationMs });
+      return fail('no_transactions_array', { inputTokens, outputTokens });
+    }
     console.log('[Vision] extraction succeeded', {
       docId,
       transactionCount: parsed.transactions.length,
@@ -200,8 +269,9 @@ async function runClaudeVisionExtraction(
     return { result: parsed, durationMs, inputTokens, outputTokens };
   } catch (err: any) {
     const durationMs = Date.now() - startMs;
-    console.warn('[Vision] extraction failed', { docId, error: err?.message || String(err), durationMs });
-    return null;
+    const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    console.warn('[Vision] extraction failed', { docId, error: err?.message || String(err), durationMs, timedOut });
+    return fail(timedOut ? 'timeout' : 'error');
   }
 }
 // ── End Architecture A' Vision extraction ────────────────────────────────────
@@ -1056,6 +1126,22 @@ async function runScannedPdfFallback(params: {
   if (fallbackSkippedByBudget) {
     merged.needsUserConfirmation = true;
   }
+  // Owner (2026-11-27): no SILENT page truncation. If this pass did not read every page (page cap, or
+  // the early stop that ends scanning once text looks confident), the statement is held for review
+  // and the coverage is recorded. Rows from unread pages would otherwise simply be missing.
+  const coverage = scannedPageCoverage({
+    pagesTotal: rendered.totalPages,
+    pagesRead: pageResults.length,
+    truncated: Boolean(rendered.truncated),
+    earlyStopped: metrics.earlyStopTriggered.triggered,
+    earlyStopReason,
+    docMode: params.docMode,
+  });
+  (merged as OcrResult & { pageCoverage?: ScannedPageCoverage }).pageCoverage = coverage;
+  if (coverage.incomplete) {
+    merged.needsUserConfirmation = true;
+    console.warn('[OCR] scanned pass did not read every page; held for review', { ...coverage });
+  }
   return {
     merged,
     warning: rendered.warning,
@@ -1063,6 +1149,42 @@ async function runScannedPdfFallback(params: {
     metrics,
     fallbackSkippedByBudget,
   };
+}
+
+export type ScannedPageCoverage = {
+  pagesTotal: number;
+  pagesRead: number;
+  truncated: boolean;
+  earlyStopped: boolean;
+  earlyStopReason: string | null;
+  incomplete: boolean;
+  reason: 'all_pages_read' | 'page_cap' | 'early_stop' | 'pages_failed';
+};
+
+/** Whether a scanned OCR pass read the whole statement, and why not. A receipt's early stop is fine. */
+export function scannedPageCoverage(args: {
+  pagesTotal: number;
+  pagesRead: number;
+  truncated: boolean;
+  earlyStopped: boolean;
+  earlyStopReason: string | null;
+  docMode: 'statement' | 'receipt';
+}): ScannedPageCoverage {
+  const base = {
+    pagesTotal: args.pagesTotal,
+    pagesRead: args.pagesRead,
+    truncated: args.truncated,
+    earlyStopped: args.earlyStopped,
+    earlyStopReason: args.earlyStopReason,
+  };
+  if (args.truncated) return { ...base, incomplete: true, reason: 'page_cap' };
+  if (args.docMode === 'statement' && args.earlyStopped && args.pagesRead < args.pagesTotal) {
+    return { ...base, incomplete: true, reason: 'early_stop' };
+  }
+  if (args.docMode === 'statement' && args.pagesRead < args.pagesTotal) {
+    return { ...base, incomplete: true, reason: 'pages_failed' };
+  }
+  return { ...base, incomplete: false, reason: 'all_pages_read' };
 }
 
 async function runEmergencyScannedProviderPass(params: {
@@ -2181,7 +2303,7 @@ export const handler: Handler = async (event, context) => {
   let stopHeartbeat: (() => void) | null = null;
   let ocrSucceeded = false;
   // Architecture A': Hoisted so finally block can await abandoned Vision promise
-  let visionPromise: Promise<{ result: any; durationMs: number; inputTokens?: number; outputTokens?: number } | null> | null = null;
+  let visionPromise: Promise<ClaudeVisionOutcome | null> | null = null;
 
   try {
     const contentType = event.headers['content-type'] || event.headers['Content-Type'] || '';
@@ -3621,6 +3743,7 @@ export const handler: Handler = async (event, context) => {
           docId,
           ocrErrorCode: ocrDeferredFailure.errorCode,
           visionResult: visionOutcome ? 'no_transactions' : 'null',
+          visionFailure: visionOutcome?.failure ?? (visionOutcome ? 'no_transactions' : 'timeout'),
         });
         await finalizeTerminalOcrFailure(sb, {
           ocrJobId,
@@ -3877,9 +4000,21 @@ export const handler: Handler = async (event, context) => {
           visionDurationMs: visionOutcome.durationMs,
         });
       } else {
+        // Fail-open as before (the OCR-text readers continue), but RECORD why Claude Vision gave
+        // nothing, e.g. 'output_limit_reached' or 'too_many_pages', so it is visible, not silent.
+        const visionFailure: ClaudeVisionFailure | 'no_transactions' =
+          visionOutcome?.failure ?? (visionOutcome ? 'no_transactions' : 'timeout');
+        normalizedForStorage.claude_vision_unavailable = {
+          model: CLAUDE_VISION_MODEL,
+          failure: visionFailure,
+          durationMs: visionOutcome?.durationMs ?? null,
+          outputTokens: visionOutcome?.outputTokens ?? null,
+          recordedAt: new Date().toISOString(),
+        };
         console.log('[Vision] Vision failed/empty on OCR success path (fail-open)', {
           docId,
           visionResult: visionOutcome ? 'no_transactions' : 'null',
+          visionFailure,
         });
       }
     }
