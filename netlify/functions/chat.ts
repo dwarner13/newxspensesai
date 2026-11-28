@@ -7074,6 +7074,14 @@ export const handler: Handler = async (event, context) => {
           }
         }
         
+        // Owner BYTE CHAT DESIGN DECISIONS, Decision 3 (2026-11-28): Byte's read-only status tools are
+        // code-owned, like Prime's L-B statement_coverage, so no database tool list change is needed.
+        if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {
+          for (const t of ['byte_import_status', 'statement_coverage']) {
+            if (!employeeTools.includes(t)) employeeTools = [...employeeTools, t];
+          }
+          toolModules = pickTools(employeeTools);
+        }
         if (finalEmployeeSlug === 'tag-ai' || finalEmployeeSlug === 'tag') {
           const hasHandoff = employeeTools.includes('request_employee_handoff');
           console.log(`[Chat] Tag tools check - request_employee_handoff included: ${hasHandoff}`);
