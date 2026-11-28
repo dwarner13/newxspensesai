@@ -58,9 +58,11 @@ const readiness = await import('../_shared/importReadiness');
 let db: Record<string, Row[]> = {};
 let idSeq = 0;
 /** Injection plan: after normalize's reset, mutate the stored import on the Nth read of imports (1 = next). */
-let inject: { atRead: number | 'every'; evidence: Row } | null = null;
+let inject: { atRead: number | 'every' | 'afterLastSave'; evidence: Row } | null = null;
 let readsAfterReset = 0;
 let resetSeen = false;
+/** Set once normalize has made its LAST intermediate evidence save (the rows-source record). */
+let lastSaveSeen = false;
 
 function seed(text: string, withSummary: boolean) {
   const seal = readiness.signDocumentEvidence(DOC, USER, text, FULL, 'job-t:r1')!;
@@ -73,7 +75,7 @@ function seed(text: string, withSummary: boolean) {
     imports: [],
     transactions_staging: [],
   };
-  inject = null; readsAfterReset = 0; resetSeen = false;
+  inject = null; readsAfterReset = 0; resetSeen = false; lastSaveSeen = false;
 }
 
 function query(table: string) {
@@ -84,7 +86,10 @@ function query(table: string) {
   const run = () => {
     if (op === 'update') {
       const rows = matches();
-      if (table === 'imports' && payload && !Array.isArray(payload) && 'statement_breakdown_json' in payload && !resetSeen) resetSeen = true;
+      if (table === 'imports' && payload && !Array.isArray(payload) && 'statement_breakdown_json' in payload) {
+        if (!resetSeen) resetSeen = true;
+        else if ((payload as Row).statement_breakdown_json?.printedTotalsCheck?.rowsSource) lastSaveSeen = true;
+      }
       rows.forEach((r) => Object.assign(r, JSON.parse(JSON.stringify(payload))));
       return { data: rows, error: null };
     }
@@ -97,7 +102,7 @@ function query(table: string) {
     const rows = matches();
     if (table === 'imports' && resetSeen && inject) {
       readsAfterReset += 1;
-      if (inject.atRead === 'every' || inject.atRead === readsAfterReset) {
+      if (inject.atRead === 'every' || inject.atRead === readsAfterReset || (inject.atRead === 'afterLastSave' && lastSaveSeen)) {
         // The customer's UPDATE of their own import (browser-writable today).
         for (const r of rows) r.statement_breakdown_json = { ...(r.statement_breakdown_json || {}), ...JSON.parse(JSON.stringify(inject.evidence)) };
       }
@@ -199,6 +204,60 @@ describe('normalize seals only the evidence it computed (Arch HQ required fix)',
     const g = await gate(imp.id);
     expect(g.state).not.toBe('ready');
     expect(['evidence_unverified', 'no_statement_totals']).toContain(g.reason);
+  });
+
+  it('BEFORE processing: fabricated totals already stored on the import are cleared by the run, never sealed', async () => {
+    seed(TEXT_NO_TOTALS, false);
+    db.imports = [{ id: 'imp-pre', user_id: USER, document_id: DOC, status: 'ready', statement_breakdown_json: JSON.parse(JSON.stringify(FORGED_TOTALS)) }];
+    const { imp, sbd } = await runNormalize();
+    expect(imp.id).toBe('imp-pre');
+    expect(sbd.statementTotals ?? null).toBeNull();
+    expect(sbd.printedTotalsSources?.ocr_text ?? null).toBeNull();
+    expect((await gate(imp.id)).reason).not.toBe('reconciled');
+  });
+
+  it('AFTER the last intermediate save (before the seal): fabricated totals → not sealed, held as unverified', async () => {
+    seed(TEXT_NO_TOTALS, false);
+    inject = { atRead: 'afterLastSave', evidence: FORGED_TOTALS };
+    const { imp, sbd } = await runNormalize();
+    expect(lastSaveSeen).toBe(true);
+    expect(sbd.statementTotals).toMatchObject({ totalDeducted: 300 }); // the injection is in the stored JSON …
+    const g = await gate(imp.id);
+    expect(g.state).not.toBe('ready'); // … but it was never signed
+    expect(g.reason).toBe('evidence_unverified');
+  });
+
+  it('AFTER the last save, on a statement WITH printed totals: a swapped total → not sealed / unverified', async () => {
+    seed(TEXT_WITH_TOTALS, true);
+    inject = { atRead: 'afterLastSave', evidence: { statementTotals: { totalDeducted: 1, totalAdded: 1, source: 'claude_vision' } } };
+    const { imp } = await runNormalize();
+    expect((await gate(imp.id)).reason).toBe('evidence_unverified');
+  });
+
+  it('DURING: fabricated totals injected before EACH intermediate save (every import read after the reset) → never ready, never reconciled', async () => {
+    // How many reads of the import a clean run makes after the reset (each precedes a save or the seal).
+    seed(TEXT_NO_TOTALS, false);
+    inject = { atRead: 1_000, evidence: {} };
+    await runNormalize();
+    const reads = readsAfterReset;
+    expect(reads).toBeGreaterThanOrEqual(3);
+    for (const text of [TEXT_NO_TOTALS, TEXT_WITH_TOTALS]) {
+      for (let n = 1; n <= reads; n++) {
+        seed(text, text === TEXT_WITH_TOTALS);
+        inject = { atRead: n, evidence: text === TEXT_NO_TOTALS ? FORGED_TOTALS : { printedTotalsSources: { forged_reader: { totalDeducted: 1, totalAdded: 1, source: 'forged_reader' } } } };
+        const { imp, sbd } = await runNormalize();
+        const g = await gate(imp.id);
+        if (text === TEXT_NO_TOTALS) {
+          expect(g.state, `no-totals, injected at read ${n}`).not.toBe('ready');
+          expect(g.reason, `no-totals, injected at read ${n}`).not.toBe('reconciled');
+        }
+        // Whatever it holds or passes on, a sealed result never contains the injected evidence.
+        if (g.reason !== 'evidence_unverified') {
+          expect(sbd.printedTotalsSources?.forged_reader, `with-totals, read ${n}`).toBeUndefined();
+          if (text === TEXT_NO_TOTALS) expect(sbd.statementTotals ?? null, `no-totals, read ${n}`).toBeNull();
+        }
+      }
+    }
   });
 
   it('(b) attestedBalances injected mid-run → absent from the sealed evidence', async () => {
