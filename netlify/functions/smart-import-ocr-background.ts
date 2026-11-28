@@ -28,7 +28,8 @@ import { countPdfPagesWithText, extractPdfTextWithPdfParse, extractPdfTextWithLa
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
-import { pathPageCoverage, signDocumentEvidence } from './_shared/importReadiness.js';
+import { documentSealValid, pathPageCoverage, signDocumentEvidence } from './_shared/importReadiness.js';
+import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
 import {
   ocrPageImage,
   retryOcrPageFallback,
@@ -2351,6 +2352,8 @@ export const handler: Handler = async (event, context) => {
     // signed into the token.
     const isRetry = jobAuth.proof.retryAllowed;
     const isExplicitRecovery = isRetry;
+    // Safe reprocessing (Prime HQ P5): ONLY a token from the customer's reread-statement request bypasses caches.
+    const customerReread = isCustomerReread(jobAuth.claims, jobAuth.proof.retryAllowed);
     const logPrefix = `[OCR][${traceId}]`;
     const isOrphanInvocation = !importRunId;
 
@@ -2462,7 +2465,10 @@ export const handler: Handler = async (event, context) => {
       Boolean(existingTextHash) ||
       Boolean(doc?.extracted_data?.rawText);
     const alreadyProcessed = Boolean(doc.ocr_completed_at || doc.extracted_data);
-    if (alreadyProcessed && hasUsableCachedEvidence) {
+    if (skipAsAlreadyProcessed({
+      alreadyProcessed, hasUsableCachedEvidence, customerReread,
+      documentSealValid: documentSealValid(String(docId), String(effectiveUserId), doc?.extracted_data),
+    })) {
       const existingMetrics = existingTextLength;
       await markCachedDocReady(sb, docId, doc?.metadata);
       
@@ -2786,7 +2792,9 @@ export const handler: Handler = async (event, context) => {
       existingJob = insertedJob as OcrJobRow | null;
     }
 
-    if (existingJob?.status === 'done' && existingJob.normalized_json) {
+    // Cache (2) is never applied to a statement document: its text would have to be re-signed for this
+    // document (plan 8.15); a same-file statement upload does a fresh read instead.
+    if (existingJob?.status === 'done' && existingJob.normalized_json && mayApplyOcrJobCache({ isChatDocument: isChatDocumentRow(doc) })) {
       await applyCachedOcrToDocument(sb, docId, existingJob.normalized_json);
       return {
         statusCode: 200,

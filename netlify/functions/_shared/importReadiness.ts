@@ -374,9 +374,12 @@ export function evaluateReadinessFromInputs(input: {
     else { state = 'held'; held = { code: gate.reason, details: gate.details ?? null }; }
   }
   const evidence = { ...base, decidedBy, method, periodCheck, held, stagedTotals: input.stagedTotals ?? null };
-  // The evaluation id covers the rules version, the rows and everything the decision read.
+  // The evaluation id covers the rules version, the rows and everything the decision read, AND the exact OCR
+  // run (its document-seal signature): a re-read voids an earlier approval even when it reads the same rows.
+  const docRunSig = (input.extractedData as { docSeal?: { sig?: unknown } } | null | undefined)?.docSeal?.sig;
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
+    run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
