@@ -116,12 +116,5 @@ export const HOLD_CODES = [
   'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient', 'rows_not_found_in_statement_text', 'transaction_check_unavailable', 'transaction_check_not_recorded',
 ] as const;
 
-/**
- * The checkbox label for each confirmation code the server can require (P4; one source for the card).
- * A code not listed here means the card offers no Approve.
- */
-export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
-  transactions_reviewed: "I've looked over these transactions",
-  currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
-  limited_verification_confirmed: "I understand Byte couldn't check the individual transactions against independent statement evidence",
-};
+// Confirmation checkbox labels are customer verification wording: they live in UI/UX Studio's
+// src/shared/verificationWording.ts (one source; Prime HQ), not here.

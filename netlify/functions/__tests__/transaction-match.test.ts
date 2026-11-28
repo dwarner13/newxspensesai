@@ -109,4 +109,83 @@ describe('E4: transaction-level verification', () => {
     expect(e.pass).toBe(false);
     expect(e.status).toBe('fail');
   });
+
+  // Owner (E4 AND E5): legitimate layouts must not cause unnecessary holds; wrong rows must still fail.
+  describe('real layouts: multi-line descriptions and difficult scanned text', () => {
+    const NL = String.fromCharCode(10);
+    const rows = [
+      { date: '2031-05-03', merchant: 'Synthetic Hardware Depot', amount: -88.4, type: 'Purchase' },
+      { date: '2031-05-03', merchant: 'Synthetic Pharmacy', amount: -12.99, type: 'Purchase' },
+      { date: '2031-05-07', merchant: 'Synthetic Employer Payroll', amount: 2100, type: 'Credit' },
+    ];
+
+    it('a description wrapped onto the NEXT line → pass', () => {
+      const text = ['May 3 PURCHASE 88.40', 'SYNTHETIC HARDWARE DEPOT #221', 'May 3 SYNTHETIC PHARMACY 12.99', 'May 7 DIRECT DEPOSIT 2,100.00 CR', 'SYNTHETIC EMPLOYER PAYROLL'].join(NL);
+      expect(deposit(rows, text)!.status).toBe('pass');
+    });
+
+    it('a description printed on the line BEFORE the date + amount line (OCR reading order) → pass', () => {
+      const text = ['SYNTHETIC HARDWARE DEPOT', '05/03 88.40', 'SYNTHETIC PHARMACY', '05/03 12.99', 'SYNTHETIC EMPLOYER PAYROLL', '05/07 2,100.00 CR'].join(NL);
+      expect(deposit(rows, text)!.status).toBe('pass');
+    });
+
+    it('a date-grouped layout (date header, then undated amount lines) → pass; the header date is required', () => {
+      const text = ['Saturday, May 3', 'SYNTHETIC HARDWARE DEPOT 88.40', 'SYNTHETIC PHARMACY 12.99', 'Wednesday, May 7', 'SYNTHETIC EMPLOYER PAYROLL 2,100.00 CR'].join(NL);
+      expect(deposit(rows, text)!.status).toBe('pass');
+      // A row placed under the wrong date header is not matched.
+      expect(deposit([{ ...rows[0], date: '2031-05-07' }, rows[1], rows[2]], text)!.status).toBe('fail');
+    });
+
+    it('scanned OCR with noise: running balance column, extra spaces, $ signs → pass', () => {
+      const text = ['2031-05-03   Synthetic  Hardware Depot   $88.40    1,911.60', '2031-05-03 Synthetic Pharmacy $12.99 1,898.61', '2031-05-07 Synthetic Employer Payroll $2,100.00 CR 3,998.61'].join(NL);
+      expect(deposit(rows, text)!.status).toBe('pass');
+    });
+
+    it('a running balance with "CR" does not decide the marker convention (Arch); unmarked debits stay unconfirmed → never a false pass', () => {
+      const text = ['2031-05-03 SYNTHETIC HARDWARE DEPOT 88.40 1,911.60 CR', '2031-05-03 SYNTHETIC PHARMACY 12.99 1,898.61 CR', '2031-05-07 SYNTHETIC EMPLOYER PAYROLL 2,100.00 3,998.61 CR'].join(NL);
+      const e = deposit(rows, text)!;
+      expect(e.status).toBe('fail'); // no transaction-level direction printed → held (never verified), not passed
+      expect(e.directionUnconfirmed).toBeGreaterThan(0);
+    });
+
+    it('column-wise OCR (all dates, then all descriptions, then all amounts): no line carries a row → UNAVAILABLE (text), never a pass', () => {
+      const text = ['2031-05-03', '2031-05-03', '2031-05-07', 'SYNTHETIC HARDWARE DEPOT', 'SYNTHETIC PHARMACY', 'SYNTHETIC EMPLOYER PAYROLL', '88.40', '12.99', '2,100.00 CR'].join(NL);
+      const e = deposit(rows, text)!;
+      expect(e.status).toBe('unavailable');
+      expect(e.unavailableReason).toBe('no_candidate_lines');
+    });
+
+    it('withdrawal / deposit COLUMNS with no markers: the running balance proves each direction (from the forward balance) → pass', () => {
+      const text = ['Balance forward 2,000.00', '2031-05-03 SYNTHETIC HARDWARE DEPOT 88.40 1,911.60', '2031-05-03 SYNTHETIC PHARMACY 12.99 1,898.61', '2031-05-07 SYNTHETIC EMPLOYER PAYROLL 2,100.00 3,998.61'].join(NL);
+      expect(deposit(rows, text)!.status).toBe('pass');
+      // A deposit read as a withdrawal contradicts the balance movement → fail.
+      expect(deposit([rows[0], rows[1], { ...rows[2], amount: -2100, type: 'Purchase' }], text)!.status).toBe('fail');
+      // Glued PDF text ("88.401,911.60") reads the same way.
+      const glued = ['Balance forward2,000.00', '2031-05-03SYNTHETIC HARDWARE DEPOT88.401,911.60', '2031-05-03SYNTHETIC PHARMACY12.991,898.61', '2031-05-07SYNTHETIC EMPLOYER PAYROLL2,100.003,998.61'].join(NL);
+      expect(deposit(rows, glued)!.status).toBe('pass');
+    });
+
+    it('owed account (line of credit): the balance owing going UP is an advance (out), DOWN a payment (in)', () => {
+      const loc = [
+        { date: '2031-06-01', merchant: 'Advance To Chequing', amount: -50, type: 'Purchase' },
+        { date: '2031-06-05', merchant: 'Payment Received Thank You', amount: -200, type: 'Payment' },
+      ];
+      const text = ['Opening balance owing 1,000.00', '01/06/2031 ADVANCE TO CHEQUING 50.00 1,050.00', '05/06/2031 PAYMENT RECEIVED THANK YOU 200.00 850.00'].join(NL);
+      expect(matchTransactions({ rows: loc, statementText: text, rowsSource: 'claude_vision', accountClass: 'owed' }).status).toBe('pass');
+    });
+
+    it('no opening balance printed: the first row direction is not proven → fail (an honest hold, never a pass)', () => {
+      const text = ['2031-05-03 SYNTHETIC HARDWARE DEPOT 88.40 1,911.60', '2031-05-03 SYNTHETIC PHARMACY 12.99 1,898.61', '2031-05-07 SYNTHETIC EMPLOYER PAYROLL 2,100.00 3,998.61'].join(NL);
+      const e = deposit(rows, text)!;
+      expect(e.status).toBe('fail');
+      expect(e.matched).toBe(2);
+      expect(e.directionUnconfirmed).toBe(1);
+    });
+
+    it('ADVERSARIAL on the same layouts: swapped amounts between same-day rows → fail', () => {
+      const text = ['May 3 SYNTHETIC HARDWARE DEPOT 88.40', 'May 3 SYNTHETIC PHARMACY 12.99', 'May 7 SYNTHETIC EMPLOYER PAYROLL 2,100.00 CR'].join(NL);
+      const swapped = [{ ...rows[0], amount: -12.99 }, { ...rows[1], amount: -88.4 }, rows[2]];
+      expect(deposit(swapped, text)!.status).toBe('fail');
+    });
+  });
 });

@@ -759,6 +759,8 @@ const docSealPayload = (documentId: string, userId: string, textHash: string, pa
  * independent of the AI row extractor (E1, E4, 'independent' totals). Any model transcription (the Claude PDF
  * fallback, OpenAI vision text, or text mixed from them) is never independent. Unknown → not independent.
  */
+// 'tesseract' is listed for a future server path; textChannelFor does not produce it today. ocrspace_ocr stays
+// EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
 export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'tesseract']);
 export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
   const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];
