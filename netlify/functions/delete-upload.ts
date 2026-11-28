@@ -297,8 +297,8 @@ export const handler: Handler = async (event) => {
       body: JSON.stringify({
         success: true,
         message: storageRemovalFailed
-          // No "yet": nothing retries the removal automatically (pending_storage_removal is recorded only).
-          ? "Upload removed, but its original file couldn't be removed. It has been recorded for removal."
+          // No promise of later removal: nothing processes pending_storage_removal yet (matches UI/UX 0f4444d0).
+          ? "This upload was removed from your account, but its original file couldn't be removed."
           : 'Upload removed.',
         deleted: deletionSummary,
         storage_deleted: storageDeleted,

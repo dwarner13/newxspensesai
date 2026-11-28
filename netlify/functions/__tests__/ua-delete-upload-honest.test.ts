@@ -110,8 +110,9 @@ describe('delete-upload reports what actually happened', () => {
     expect(r.status).toBe(200); // the upload's import and transactions WERE removed, and the re-upload can proceed
     expect(r.json.original_file).toBe('removal_failed');
     expect(r.json.storage_deleted).toBe(false);
-    expect(r.json.message).toBe("Upload removed, but its original file couldn't be removed. It has been recorded for removal.");
-    expect(r.json.message).not.toMatch(/\byet\b/); // no implied automatic retry (none exists)
+    expect(r.json.message).toBe("This upload was removed from your account, but its original file couldn't be removed.");
+    // No promise of later removal: no job processes pending_storage_removal (same rule as UI/UX 0f4444d0).
+    expect(r.json.message).not.toMatch(/\byet\b|recorded .*for removal/i);
     const doc = db.user_documents[0];
     expect(doc.storage_path).toBeNull(); // no tool can read a removed upload
     expect(doc.metadata.pending_storage_removal).toMatchObject({ bucket: 'docs', path: `${USER}/${DOC}/stmt.pdf` });
