@@ -1057,44 +1057,11 @@ export function TagCopilotPanel({
     const fmtAmount = (n: number) =>
       `$${n.toLocaleString("en-CA", { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
 
-    // "Since last visit" detection - only for global view, not scoped imports
-    // We store the visit timestamp + a snapshot of count on each panel open.
-    // On subsequent open, diff against snapshot to surface what's new.
-    let sinceVisitLine = "";
-    if (!importId) {
-      try {
-        const lastVisitTs = Number(localStorage.getItem("tag_last_visit_ts") || 0);
-        const lastVisitCount = Number(localStorage.getItem("tag_last_visit_count") || 0);
-        const now = Date.now();
-        const DAY_MS = 24 * 60 * 60 * 1000;
-
-        // Only greet about "since last visit" if the previous visit was =1 hour ago
-        // (avoids awkward "welcome back, 0 new transactions since 3 min ago").
-        if (lastVisitTs > 0 && now - lastVisitTs > 60 * 60 * 1000) {
-          const deltaCount = count - lastVisitCount;
-          const daysAgo = Math.round((now - lastVisitTs) / DAY_MS);
-          const whenPhrase =
-            daysAgo <= 0 ? "today" :
-            daysAgo === 1 ? "yesterday" :
-            daysAgo < 7 ? `${daysAgo} days ago` :
-            daysAgo < 14 ? "a week ago" :
-            daysAgo < 35 ? `${Math.round(daysAgo / 7)} weeks ago` :
-            "a while back";
-
-          if (deltaCount > 5) {
-            sinceVisitLine = `Welcome back - **${deltaCount} new transactions** since ${whenPhrase}. `;
-          } else if (daysAgo >= 3) {
-            sinceVisitLine = `Welcome back - it's been ${whenPhrase}. `;
-          }
-        }
-
-        // Persist this visit for next time
-        localStorage.setItem("tag_last_visit_ts", String(now));
-        localStorage.setItem("tag_last_visit_count", String(count));
-      } catch {
-        // localStorage blocked / full - skip the personalization
-      }
-    }
+    // Persistent review progress (owner "TAG APPROVAL RECONCILIATION", 2026-11-27): the old
+    // "Welcome back - N new transactions since …" line came from a count kept in THIS browser
+    // (localStorage), so it was wrong on another device or after clearing site data. Review progress
+    // comes only from server counts (the shared review rule), so that line is gone.
+    const sinceVisitLine = "";
 
     // Compose a casual chat message with real numbers woven in.
     // Bold (**) wraps numeric/category highlights - renderMarkdown handles the styling.
