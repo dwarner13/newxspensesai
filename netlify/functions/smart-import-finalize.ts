@@ -1,4 +1,5 @@
 import { Handler } from '@netlify/functions';
+import { createHash } from 'crypto';
 import { admin, markDocStatus } from './_shared/upload.js';
 // Phase 2.2: Use unified guardrails API (single source of truth)
 import { runGuardrailsForText } from './_shared/guardrails-unified.js';
@@ -149,8 +150,21 @@ export const handler: Handler = async (event, context) => {
           pending: true, 
           status: 'PENDING_UPLOAD',
           message: 'File upload not yet complete. Please wait and retry.' 
-        }) 
+        })
       };
+    }
+
+    // Least privilege (Gate A / F1): the duplicate-upload fingerprint is computed HERE from the stored
+    // bytes and saved server-side, so the browser no longer needs to UPDATE user_documents (its old
+    // storeFileHash write). Same value the upload screen computes: SHA-256 hex of the file bytes.
+    // It is set only when not already present; failure is non-fatal (it only affects duplicate checks).
+    if (!doc.file_hash && typeof (file as Blob).arrayBuffer === 'function') {
+      try {
+        const fileHash = createHash('sha256').update(Buffer.from(await (file as Blob).arrayBuffer())).digest('hex');
+        await sb.from('user_documents').update({ file_hash: fileHash }).eq('id', docId).eq('user_id', userId).is('file_hash', null);
+      } catch (hashErr: unknown) {
+        console.warn('[smart-import-finalize] file fingerprint not stored (non-fatal)', { docId, error: hashErr instanceof Error ? hashErr.message : String(hashErr) });
+      }
     }
 
     // Attachments B1: a chat document is validated by its stored bytes (type by magic bytes,
