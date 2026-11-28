@@ -389,6 +389,41 @@ describe('commit-import — ownership', () => {
     expect(r.json).toMatchObject({ reason: 'reconciliation_failed', verification: 'failed' });
     expect(db.transactions).toHaveLength(0);
   });
+
+  // Batch 2 (owner 2026-11-28): account-specific reconciliation at the gate. Staged rows: −12.50 (out),
+  // +300.00 (in).
+  it('owed account, Claude\'s totals swapped (as for the line of credit) → oriented by the basis → reconciled', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 300, totalAdded: 12.5, source: 'claude_vision' },
+      reconciliationBasis: { accountClass: 'owed', totalsOrientation: 'swapped', printedFiguresBalance: true, anchoredOpening: null, anchoredClosing: null },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+  });
+
+  it('the swap is never applied to totals from another source than Claude, or to a deposit account', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 300, totalAdded: 12.5, source: 'closing_totals_inline' },
+      reconciliationBasis: { accountClass: 'owed', totalsOrientation: 'swapped', printedFiguresBalance: true, anchoredOpening: null, anchoredClosing: null },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('only opening and closing balances, and they agree → LIMITED (held), never reconciled', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: null, totalAdded: null, openingBalance: 100, closingBalance: 387.5, source: 'claude_vision' },
+      reconciliationBasis: { accountClass: 'deposit', totalsOrientation: 'unknown', printedFiguresBalance: null, anchoredOpening: 100, anchoredClosing: 387.5 },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json).toMatchObject({ reason: 'no_statement_totals', verification: 'limited' });
+    expect(db.transactions).toHaveLength(0);
+  });
 });
 
 describe('commit-import — batch keeps the verified identity', () => {

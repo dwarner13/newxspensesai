@@ -10,6 +10,7 @@
 import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
+import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -1382,6 +1383,9 @@ async function processNormalizationInBackground(
                   ...((existingSbd.calculatedTotals as Record<string, unknown>) || {}),
                   claude_vision: provenance.calculatedOrUnconfirmed,
                 },
+                // Batch 2: account class, the orientation of Claude's totals (from the statement's own
+                // printed arithmetic) and label-anchored balances, read by the commit gate.
+                reconciliationBasis: buildReconciliationBasis(vs, p, guardedOcrInputText, selectedPrimaryName),
               };
               await sb
                 .from('imports')
