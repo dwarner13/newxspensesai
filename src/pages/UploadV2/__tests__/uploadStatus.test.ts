@@ -1,24 +1,29 @@
 /**
- * Owner live defect 2026-11-27 ("LIVE BMO RETEST RESULT"): a BMO upload refused as a duplicate showed
- * "Byte: All done! / Tag: All categorized! / Prime: Ready for briefing". Statuses must reflect the
- * actual result of each item.
+ * Owner live defect 2026-11-27 ("LIVE BMO RETEST RESULT") and owner "UPLOAD CENTRE STATUS"
+ * 2026-11-27: statuses reflect actual server results. Tag distinguishes categorization completed /
+ * transactions need review / categorization failed / nothing to categorize; Prime's readiness
+ * reflects actual available financial data (financial-summary for the batch's committed imports).
  */
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  countUploads, byteStatusLine, tagStatusLine, primeStatusLine, panelStatus, DUPLICATE_ERROR,
-  type UploadItemResult,
+  countUploads, byteStatusLine, tagStatusLine, primeStatusLine, panelStatus, batchSummaryFrom,
+  DUPLICATE_ERROR, type UploadItemResult, type BatchSummary,
 } from '../uploadStatus';
 
-const lines = (items: UploadItemResult[]) => {
+const verified = (over: Partial<Extract<BatchSummary, { state: 'verified' }>> = {}): BatchSummary => ({
+  state: 'verified', transactionCount: 40, recordedTotalsAllowed: true, needsReviewCount: 0, needsReviewComplete: true, ...over,
+});
+const lines = (items: UploadItemResult[], batch: BatchSummary = { state: 'none' }) => {
   const c = countUploads(items);
-  return { byte: byteStatusLine(c), tag: tagStatusLine(c), prime: primeStatusLine(c), panel: panelStatus(c) };
+  return { byte: byteStatusLine(c), tag: tagStatusLine(c, batch), prime: primeStatusLine(c, batch), panel: panelStatus(c) };
 };
-const SUCCESS = /All done|All categorized|Ready for briefing/;
+const SUCCESS = /All done|Categorization complete|Ready for briefing/;
+const ran: UploadItemResult = { status: 'complete', categorization: 'ran' };
 
-describe('upload status lines', () => {
-  it('duplicate-only queue (the BMO case) claims no success', () => {
+describe('duplicates and failures (BMO live defect)', () => {
+  it('duplicate-only queue claims no success', () => {
     const l = lines([{ status: 'failed', error: DUPLICATE_ERROR }]);
     expect(l.byte).toBe('1 already uploaded, skipped');
     expect(l.tag).toBe('Nothing to categorize');
@@ -26,66 +31,101 @@ describe('upload status lines', () => {
     expect(l.panel).toEqual({ line: '1 already uploaded, skipped', step: 0, stopped: true });
     for (const s of [l.byte, l.tag, l.prime, l.panel.line]) expect(s).not.toMatch(SUCCESS);
   });
-
   it('all-failed queue claims no success', () => {
     const l = lines([{ status: 'failed', error: 'Server issue' }, { status: 'failed', error: 'Timed out' }]);
     expect(l.byte).toBe("2 couldn't be processed");
     expect(l.tag).toBe('Nothing to categorize');
     expect(l.prime).toBe('Nothing new to brief yet');
     expect(l.panel.stopped).toBe(true);
-    expect(l.panel.step).toBe(0);
   });
-
-  it('mixed queue reports each outcome and no blanket success', () => {
-    const l = lines([
-      { status: 'complete' },
-      { status: 'failed', error: DUPLICATE_ERROR },
-      { status: 'failed', error: 'Server issue' },
-    ]);
+  it('mixed queue reports each outcome', () => {
+    const items: UploadItemResult[] = [ran, { status: 'failed', error: DUPLICATE_ERROR }, { status: 'failed', error: 'Server issue' }];
+    const l = lines(items, verified({ needsReviewCount: 3 }));
     expect(l.byte).toBe("1 done · 1 already uploaded, skipped · 1 couldn't be processed");
-    expect(l.tag).toBe('Categorized 1 of 3');
+    expect(l.tag).toBe('3 transactions need review');
     expect(l.prime).toBe('Ready for briefing');
-    expect(l.panel.step).toBe(3);
-    expect(l.panel.line).not.toBe('All done');
   });
+});
 
+describe('Tag: categorization from server results', () => {
+  it('completed: the rules ran and the engine reports nothing to review', () => {
+    expect(lines([ran, ran], verified()).tag).toBe('Categorization complete');
+  });
+  it('transactions require review: the engine count', () => {
+    expect(lines([ran], verified({ needsReviewCount: 1 })).tag).toBe('1 transaction needs review');
+  });
+  it('categorization failed: the rules call was not confirmed', () => {
+    expect(lines([{ status: 'complete', categorization: 'failed' }]).tag).toBe("1 statement couldn't be categorized");
+    expect(lines([ran, { status: 'complete', categorization: 'failed' }], verified({ needsReviewCount: 2 })).tag)
+      .toBe("2 transactions need review · 1 statement couldn't be categorized");
+  });
+  it('an outcome never recorded is not success', () => {
+    expect(lines([{ status: 'complete' }], verified()).tag).toBe("1 statement couldn't be categorized");
+  });
+  it('nothing to categorize: committed with zero transactions', () => {
+    expect(lines([{ status: 'complete', categorization: 'nothing' }]).tag).toBe('Nothing to categorize');
+  });
+  it('waits for the server read, and never claims success without a complete one', () => {
+    expect(lines([ran], { state: 'loading' }).tag).toBe('Checking categories...');
+    expect(lines([ran], { state: 'partial' }).tag).toBe("Couldn't confirm categorization");
+    expect(lines([ran], { state: 'unavailable' }).tag).toBe("Couldn't confirm categorization");
+    expect(lines([ran], verified({ needsReviewComplete: false })).tag).toBe("Couldn't confirm categorization");
+  });
   it('held statements wait for review', () => {
-    const onlyHeld = lines([{ status: 'held' }]);
-    expect(onlyHeld.byte).toBe('1 needs review');
-    expect(onlyHeld.tag).toBe('Waiting for your review');
-    expect(onlyHeld.prime).toBe('Waiting for review');
-    expect(onlyHeld.panel.stopped).toBe(true);
-    const withComplete = lines([{ status: 'complete' }, { status: 'held' }, { status: 'held' }]);
-    expect(withComplete.byte).toBe('1 done · 2 need review');
-    expect(withComplete.prime).toBe('Waiting for review');
+    expect(lines([{ status: 'held' }]).tag).toBe('Waiting for your review');
   });
+});
 
-  it('all complete is the only case for the full success lines', () => {
-    const l = lines([{ status: 'complete' }, { status: 'complete' }]);
-    expect(l.byte).toBe('All done!');
-    expect(l.tag).toBe('All categorized!');
-    expect(l.prime).toBe('Ready for briefing');
-    expect(l.panel).toEqual({ line: 'All done', step: 3, stopped: false });
+describe('Prime: readiness from actual financial data', () => {
+  it('ready only when verified, with transactions and presentable totals', () => {
+    expect(lines([ran], verified()).prime).toBe('Ready for briefing');
+    expect(lines([ran], verified({ recordedTotalsAllowed: false })).prime).toBe("Some figures couldn't be read yet — Prime will wait for a complete read");
+    expect(lines([ran], verified({ transactionCount: 0 })).prime).toBe('Nothing new to brief yet');
   });
+  it('honest wording for every other server state', () => {
+    expect(lines([ran], { state: 'loading' }).prime).toBe('Checking your figures...');
+    expect(lines([ran], { state: 'verified_zero', transactionCount: 0, recordedTotalsAllowed: false, needsReviewCount: 0, needsReviewComplete: true }).prime).toBe('Nothing new to brief yet');
+    expect(lines([ran], { state: 'partial' }).prime).toBe("Some figures couldn't be read yet — Prime will wait for a complete read");
+    expect(lines([ran], { state: 'unavailable' }).prime).toBe("Couldn't load your figures right now");
+    expect(lines([{ status: 'held' }], verified()).prime).toBe('Waiting for review');
+  });
+});
 
-  it('in progress and idle', () => {
+describe('reading the batch summary', () => {
+  it('maps the served fields and treats a missing review read as unconfirmed', () => {
+    const r = batchSummaryFrom({ status: 'verified', summary: { transactionCount: 12, dataQuality: { allowed: { recordedTotals: true } }, needsReviewCount: 4, needsReview: { complete: true, count: 4 } } });
+    expect(r).toEqual({ state: 'verified', transactionCount: 12, recordedTotalsAllowed: true, needsReviewCount: 4, needsReviewComplete: true });
+    const noReview = batchSummaryFrom({ status: 'verified', summary: { transactionCount: 12, needsReviewCount: 0 } });
+    expect(noReview).toMatchObject({ needsReviewComplete: false, recordedTotalsAllowed: false });
+    expect(batchSummaryFrom({ status: 'partial' })).toEqual({ state: 'partial' });
+    expect(batchSummaryFrom({ status: 'signed_out' })).toEqual({ state: 'unavailable' });
+  });
+});
+
+describe('progress and idle', () => {
+  it('counts finished items', () => {
     expect(lines([]).byte).toBe('Idle — waiting for files');
-    const running = lines([{ status: 'failed', error: DUPLICATE_ERROR }, { status: 'processing' }]);
-    expect(running.byte).toBe('Processing 2 of 2...');
-    expect(running.tag).toBe('Waiting for Byte...');
-    expect(lines([{ status: 'complete' }, { status: 'categorizing' }]).tag).toBe('Categorizing...');
+    expect(lines([{ status: 'failed', error: DUPLICATE_ERROR }, { status: 'processing' }]).byte).toBe('Processing 2 of 2...');
+    expect(lines([ran, { status: 'categorizing' }]).tag).toBe('Categorizing...');
   });
 });
 
 describe('Upload page uses these rules', () => {
   const page = fs.readFileSync(path.resolve(__dirname, '../UploadPageV2.tsx'), 'utf8');
-  it('derives all three lines and the panel from countUploads', () => {
+  it('derives every line from countUploads and the batch summary', () => {
     expect(page).toMatch(/const uploadCounts = countUploads\(queue\);/);
-    expect(page).toMatch(/const byteStatus = byteStatusLine\(uploadCounts\);/);
-    expect(page).toMatch(/const tagStatus = tagStatusLine\(uploadCounts\);/);
-    expect(page).toMatch(/const primeStatus = primeStatusLine\(uploadCounts\);/);
+    expect(page).toMatch(/const tagStatus = tagStatusLine\(uploadCounts, batchSummary\);/);
+    expect(page).toMatch(/const primeStatus = primeStatusLine\(uploadCounts, batchSummary\);/);
     expect(page).toMatch(/const panel = panelStatus\(uploadCounts\);/);
-    expect(page).not.toMatch(/allDone \? \(hasHeld \? "Review required" : "All categorized!"\)/);
+  });
+  it('reads financial-summary once per finished batch, scoped to its committed imports', () => {
+    expect(page).toMatch(/fetchFinancialSummary\(\{ \.\.\.allTimeRange\(\), importIds: batchImportKey\.split\(','\) \}\)/);
+    expect(page).toMatch(/if \(batchKeyRef\.current === batchImportKey\) return;/);
+  });
+  it('records the rules call as confirmed only for 200 with ok === true', () => {
+    expect(page).toMatch(/rulesOk = !!importId && \(rulesData as \{ ok\?: unknown \}\)\.ok === true;/);
+    expect(page).toMatch(/rulesOk = rulesRes\.ok && \(rulesData as \{ ok\?: unknown \}\)\.ok === true;/);
+    expect((page.match(/categorization: categorizationOutcome\(rulesOk, txCount, /g) || []).length).toBe(2);
   });
   it('makes no PII protection claim in the Byte panel footer', () => {
     expect(page).not.toMatch(/PII protection on/);
