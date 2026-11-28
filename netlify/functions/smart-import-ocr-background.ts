@@ -10,7 +10,7 @@
 
 import { Handler } from '@netlify/functions';
 import { localDebugEnabled } from './_shared/isDev.js';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { admin, markDocStatus } from './_shared/upload.js';
 import { authorizeJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
 import { dispatchNormalize } from './_shared/normalizeHandoff.js';
@@ -4088,7 +4088,10 @@ export const handler: Handler = async (event, context) => {
       // so neither can be edited, swapped or deleted afterwards (Prime HQ P5, owner decision 3).
       extracted_data: {
         ...normalizedForStorage,
-        docSeal: signDocumentEvidence(String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null),
+        docSeal: signDocumentEvidence(
+          String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
+          `${ocrJobId ?? 'run'}:${randomUUID()}`,
+        ),
       },
       metadata: proofMetadata,
       status: normalized.needsUserConfirmation ? 'needs_review' : (guardrailResult.ok ? 'ready' : 'needs_review'),

@@ -576,16 +576,24 @@ function documentSealKey(): Buffer | null {
   if (!secret || secret.length < 32) return null;
   return createHmac('sha256', secret).update(DOCUMENT_SEAL_CONTEXT).digest();
 }
-export type DocumentSeal = { textHash: string; sig: string };
-const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown) =>
-  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null });
+/**
+ * runId: the OCR run that wrote this seal (OCR job id + a random value), so every run's seal is distinct.
+ * The import's evidence seal PINS the document seal it was made over (evidenceHash covers docSeal.sig), so an
+ * older genuine document seal put back later (REPLAY) no longer matches → evidence_modified (Prime HQ option a).
+ * Residual, until least-privilege (or an unwritable run id): a fully consistent OLDER triple (document seal +
+ * import evidence + import seal) reinstates an earlier genuine server state; the gate still re-checks the
+ * current rows against it and the customer's approval binds the current evaluation.
+ */
+export type DocumentSeal = { textHash: string; runId: string | null; sig: string };
+const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null) =>
+  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null });
 
 /** Signed by the OCR worker when it stores the text and page coverage; null without the secret. */
-export function signDocumentEvidence(documentId: string, userId: string, text: string, pageCoverage: unknown): DocumentSeal | null {
+export function signDocumentEvidence(documentId: string, userId: string, text: string, pageCoverage: unknown, runId: string | null = null): DocumentSeal | null {
   const key = documentSealKey();
   if (!key) return null;
   const textHash = sha256(String(text ?? ''));
-  return { textHash, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage)) };
+  return { textHash, runId: runId ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null)) };
 }
 
 /** The OCR worker's seal is valid for the CURRENT page coverage (absent counts as null). */
@@ -594,7 +602,7 @@ export function documentSealValid(documentId: string | null | undefined, userId:
   const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> };
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
-  return eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage)));
+  return eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage, typeof seal.runId === 'string' ? seal.runId : null)));
 }
 
 /**
@@ -658,6 +666,8 @@ export function evidenceHash(sbd: unknown, extractedData: unknown): string {
   const picked: Record<string, unknown> = {};
   for (const k of EVIDENCE_SBD_KEYS) picked[k] = o[k] ?? null;
   picked.pageCoverage = (extractedData as { pageCoverage?: unknown } | null | undefined)?.pageCoverage ?? null;
+  // The pin: the import's evidence is bound to the exact document seal (run) it was derived from.
+  picked.docSealSig = (extractedData as { docSeal?: { sig?: unknown } } | null | undefined)?.docSeal?.sig ?? null;
   return sha256(stable(picked));
 }
 

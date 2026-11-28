@@ -787,6 +787,76 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(f({ ...common, textLength: 0, isPdf: false, pageCount: null, visionUsed: false, provider: 'vision', pagesWithText: null })).toBeNull();
   });
 
+  // Prime HQ P5: DELETION / SUBSTITUTION / REPLAY of the OCR worker's document evidence.
+  describe('document evidence: deletion, substitution and replay are all held', () => {
+    const FULL = { pagesTotal: 2, pagesRead: 2, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read', reader: 'claude_vision' };
+    const PART = { ...FULL, pagesRead: 1, incomplete: true, reason: 'page_cap' };
+    async function sealedRun(cov: unknown, runId: string) {
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov, runId) };
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('sealed');
+      return doc;
+    }
+    async function expectHeldAndNothingCommitted() {
+      const c = await current();
+      expect(c.state).not.toBe('ready');
+      expect(c.reason).toBe('evidence_unverified');
+      const r = await invoke(commit.handler, userA, { importId: IMP_A });
+      expect(r.statusCode).toBe(422);
+      expect(db.transactions).toHaveLength(0);
+    }
+
+    it('baseline: a genuine run is ready', async () => {
+      await sealedRun(FULL, 'job-1:r1');
+      expect((await current()).state).toBe('ready');
+    });
+
+    it('DELETION: removing the document seal, its signature, its text hash or its run id → held', async () => {
+      for (const strip of ['docSeal', 'sig', 'textHash', 'runId'] as const) {
+        const doc = await sealedRun(FULL, 'job-1:r1');
+        if (strip === 'docSeal') { const { docSeal: _d, ...rest } = doc.extracted_data; void _d; doc.extracted_data = rest; }
+        else { const { [strip]: _x, ...seal } = doc.extracted_data.docSeal; void _x; doc.extracted_data = { ...doc.extracted_data, docSeal: seal }; }
+        await expectHeldAndNothingCommitted();
+      }
+    });
+
+    it('SUBSTITUTION: a genuine seal from another document or another customer → held', async () => {
+      const doc = await sealedRun(FULL, 'job-1:r1');
+      doc.extracted_data = { ...doc.extracted_data, docSeal: readinessLib.signDocumentEvidence(DOC_B, USER_A, '', FULL, 'job-9:r9') };
+      await expectHeldAndNothingCommitted();
+      await sealedRun(FULL, 'job-1:r1');
+      doc.extracted_data = { ...doc.extracted_data, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_B, '', FULL, 'job-9:r9') };
+      await expectHeldAndNothingCommitted();
+    });
+
+    it('SUBSTITUTION: a mixed pair (coverage from one genuine run, seal from another) → held', async () => {
+      const runPartial = readinessLib.signDocumentEvidence(DOC_A, USER_A, '', PART, 'job-1:r1');
+      const doc = await sealedRun(FULL, 'job-2:r2');
+      doc.extracted_data = { ...doc.extracted_data, pageCoverage: FULL, docSeal: runPartial }; // full coverage + the partial run's seal
+      await expectHeldAndNothingCommitted();
+    });
+
+    it('REPLAY: an older genuine document seal put back after a newer run → held (the import seal pins the run)', async () => {
+      const first = await sealedRun(FULL, 'job-1:r1');
+      const oldSeal = first.extracted_data.docSeal;
+      await sealedRun(FULL, 'job-2:r2'); // reprocessed: a new run, the import is re-sealed over it
+      expect((await current()).state).toBe('ready');
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      doc.extracted_data = { ...doc.extracted_data, docSeal: oldSeal }; // genuine, but from the earlier run
+      await expectHeldAndNothingCommitted();
+    });
+
+    it('REPLAY: an older genuine run whose coverage was incomplete cannot be swapped in for a later one either', async () => {
+      const partial = await sealedRun(PART, 'job-1:r1');
+      const partialEvidence = { ...partial.extracted_data };
+      const doc = await sealedRun(FULL, 'job-2:r2');
+      doc.extracted_data = partialEvidence; // a fully consistent older document pair; the import seal is the newer run's
+      await expectHeldAndNothingCommitted();
+    });
+  });
+
   it('a document never sealed by the OCR worker (older uploads) is unverified → held (reprocessing path)', async () => {
     db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
