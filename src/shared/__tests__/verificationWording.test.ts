@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   VERIFICATION_PHRASES, LIMITED_VERIFICATION, APPROVE_ACTION, VERIFICATION_FOOTER,
-  containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine,
+  containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS,
   type ServerReadinessState, type ServerVerification,
 } from '../verificationWording';
 
@@ -87,6 +87,14 @@ describe('verification wording (§16A + plan §4)', () => {
   });
   it('the evidence-unavailable acknowledgement has no banned word', () => {
     expect(containsBannedVerificationWord(LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement)).toBe(false);
+  });
+  it('confirmation labels: one source, keyed by the server codes', () => {
+    expect(CONFIRMATION_LABELS).toEqual({
+      transactions_reviewed: "I've looked over these transactions",
+      limited_verification_confirmed: "I understand Byte couldn't check each transaction against independent statement evidence, so this statement's checks are limited",
+      currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
+    });
+    for (const l of Object.values(CONFIRMATION_LABELS)) expect(containsBannedVerificationWord(l)).toBe(false);
   });
   it('currency says whether it was read or assumed (owner 2026-11-28)', () => {
     expect(currencyLine({ code: 'CAD', basis: 'printed' })).toBe('Currency: Canadian dollars (CAD), read from the statement');

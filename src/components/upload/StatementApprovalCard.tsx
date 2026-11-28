@@ -19,12 +19,12 @@ import {
   MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
-  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine,
+  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS,
   APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
 } from "@/shared/verificationWording";
-// Checkbox wording for the server's required confirmations (P4) is shared (Attachments HQ d51d44cd).
-// A code not listed there can't be confirmed on this card, so the card offers no Approve (fails closed).
-import { holdSentence, HOLD_ACTION_LABELS, CONFIRMATION_LABELS } from "@/shared/importHoldSentences";
+// Checkbox wording for the server's required confirmations: the single source in verificationWording
+// (Prime HQ). A code not listed there can't be confirmed, so the card offers no Approve (fails closed).
+import { holdSentence, HOLD_ACTION_LABELS } from "@/shared/importHoldSentences";
 
 const TEAL = "#2dd4bf";
 const T = { surface: "#0f1729", surface2: "#0b1424", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd", amber: "#fbbf24", red: "#f87171", in: "#34d399", out: "#f8a4a4" };
@@ -202,6 +202,11 @@ export function StatementApprovalCard({
   const imported = phase === "imported";
   const totals = displayableStagedTotals(readiness);
   const shownHold = held ? hold : null;
+  // A limited statement's served sentence (import-readiness `hold` carries it, e.g.
+  // transaction_check_unavailable: "The totals match your statement's printed totals, but Byte couldn't
+  // check the individual transactions…"). It replaces the card's generic limited lines, which could
+  // contradict it (Attachments HQ c2d97c8e).
+  const limitedHold = limited ? hold : null;
   const headline = verificationHeadline({ state: readiness.state, verification: readiness.verification });
   // Owner 2026-11-28: a passed transaction check is shown on a ready statement; a failed or
   // unavailable check is explained honestly whenever the statement isn't ready to approve.
@@ -225,8 +230,7 @@ export function StatementApprovalCard({
   const required = readiness.requiredConfirmations ?? [];
   // Checkbox wording: the shared confirmation labels, plus the limited-verification acknowledgement
   // from the shared verification vocabulary (owner 2026-11-28, agreed with Prime HQ).
-  const labelFor = (code: string): string | undefined =>
-    code === "limited_verification_confirmed" ? LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement : CONFIRMATION_LABELS[code];
+  const labelFor = (code: string): string | undefined => CONFIRMATION_LABELS[code];
   const confirmable = required.every(c => labelFor(c));
   const allConfirmed = required.every(c => confirmed[c] === true);
   const canApprove = !held && !imported && serverAllows && (!limited || (required.length > 0 && confirmable && allConfirmed)) && (phase === "idle");
@@ -248,7 +252,8 @@ export function StatementApprovalCard({
         {held && !shownHold && e4Failed && (
           <div style={{ fontSize: 13.5, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{transactionCheckLine(readiness.evidence.transactionMatch)}</div>
         )}
-        {limited && readiness.evidence.transactionMatch && readiness.evidence.transactionMatch.current !== "pass" && (
+        {limitedHold && <div style={{ fontSize: 13.5, color: T.amber, marginTop: 4, lineHeight: 1.5 }}>{limitedHold.sentence}</div>}
+        {limited && !limitedHold && readiness.evidence.transactionMatch && readiness.evidence.transactionMatch.current !== "pass" && (
           <div style={{ fontSize: 13.5, color: T.amber, marginTop: 4, lineHeight: 1.5 }}>{transactionCheckLine(readiness.evidence.transactionMatch)}</div>
         )}
         {totals && (
@@ -263,8 +268,8 @@ export function StatementApprovalCard({
 
       {expanded && (
         <div style={{ borderTop: `1px solid ${T.border}`, padding: "12px 14px", fontSize: 13.5, color: T.muted, lineHeight: 1.55 }}>
-          <div style={{ fontWeight: 600, color: T.text }}>{headline}</div>
-          {limited && <div>{LIMITED_VERIFICATION.noPrintedTotals}</div>}
+          {!limitedHold && <div style={{ fontWeight: 600, color: T.text }}>{headline}</div>}
+          {limited && !limitedHold && <div>{LIMITED_VERIFICATION.noPrintedTotals}</div>}
           {evidenceLines.map(l => <div key={l}>{l}</div>)}
           <div style={{ fontSize: 12, color: T.dim, marginTop: 8 }}>{VERIFICATION_FOOTER}</div>
         </div>
@@ -293,7 +298,7 @@ export function StatementApprovalCard({
             <div role="status" style={{ fontSize: 13.5, color: T.amber, marginBottom: 8 }}>{notApprovable?.sentence ?? CARD_TEXT.notApprovableYet}</div>
           ) : limited ? (
             <>
-              <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{LIMITED_VERIFICATION.action}</div>
+              {!limitedHold && <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{LIMITED_VERIFICATION.action}</div>}
               {required.filter(c => labelFor(c)).map(c => (
                 <label key={c} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14, color: T.text, minHeight: 44 }}>
                   <input type="checkbox" checked={confirmed[c] === true} onChange={e => setConfirmed(prev => ({ ...prev, [c]: e.target.checked }))} style={{ width: 20, height: 20 }} />

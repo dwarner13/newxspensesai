@@ -159,3 +159,16 @@ export function periodLine(periodCheck: string | null | undefined): string | nul
   if (periodCheck === 'passed (estimated window, not exact)') return "Transactions fall within the statement's estimated dates (not an exact period check)";
   return null;
 }
+
+/**
+ * Checkbox wording for the server's required confirmations (import-readiness requiredConfirmations),
+ * keyed by the server's exact codes. The single source (Prime HQ, 2026-11-28); goes to the owner as
+ * one wording list. A code not listed here can't be confirmed, so the card offers no Approve.
+ * Spreadsheet confirmations (mapping / direction / excluded rows) are added when the server serves them.
+ */
+export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
+  transactions_reviewed: LIMITED_VERIFICATION.acknowledgement,
+  limited_verification_confirmed: LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement,
+  // Owner-approved 2026-11-28.
+  currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
+};

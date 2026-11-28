@@ -7,10 +7,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { CARD_TEXT, subtitleOf } from '../StatementApprovalCard';
 import { containsBannedVerificationWord } from '@/shared/verificationWording';
-import { holdSentence, HOLD_CODES, HOLD_ACTION_LABELS, CONFIRMATION_LABELS } from '@/shared/importHoldSentences';
+import { holdSentence, HOLD_CODES, HOLD_ACTION_LABELS } from '@/shared/importHoldSentences';
+import { CONFIRMATION_LABELS } from '@/shared/verificationWording';
 import { displayableSecondReading } from '@/lib/importApproval';
 import { rereadStatement } from '@/lib/importApproval';
 
+const LIMITED_VERIFICATION_ACK = "I understand Byte couldn't check each transaction against independent statement evidence, so this statement's checks are limited";
 const card = fs.readFileSync(path.resolve(__dirname, '../StatementApprovalCard.tsx'), 'utf8');
 
 describe('approval card wording', () => {
@@ -53,18 +55,28 @@ describe('approval card wording', () => {
     expect(card).toMatch(/const confirmable = required\.every\(c => labelFor\(c\)\);/);
   });
   it('the limited-verification acknowledgement is its own checkbox, worded from the shared vocabulary', () => {
-    expect(card).toMatch(/code === "limited_verification_confirmed" \? LIMITED_VERIFICATION\.evidenceUnavailableAcknowledgement : CONFIRMATION_LABELS\[code\]/);
+    expect(card).toMatch(/const labelFor = \(code: string\): string \| undefined => CONFIRMATION_LABELS\[code\];/);
+    expect(CONFIRMATION_LABELS.limited_verification_confirmed).toBe(LIMITED_VERIFICATION_ACK);
   });
   it('a failed transaction check is never limited: it is held, with no Approve (owner via Prime HQ)', () => {
     expect(card).toMatch(/const held = readiness\.state === "held" \|\| \(readiness\.state === "limited" && e4Failed\);/);
     expect(card).toMatch(/const limited = readiness\.state === "limited" && !e4Failed;/);
     expect(card).toMatch(/const canApprove = !held && !imported/);
   });
+  it('a limited statement shows its served sentence, not the generic limited lines (c2d97c8e)', () => {
+    expect(card).toMatch(/const limitedHold = limited \? hold : null;/);
+    expect(card).toMatch(/\{limitedHold && <div[^>]*>\{limitedHold\.sentence\}<\/div>\}/);
+    expect(card).toMatch(/\{limited && !limitedHold && <div>\{LIMITED_VERIFICATION\.noPrintedTotals\}<\/div>\}/);
+    expect(card).toMatch(/\{!limitedHold && <div style=\{\{ fontWeight: 600, color: T\.text \}\}>\{headline\}<\/div>\}/);
+    expect(holdSentence('transaction_check_unavailable', null, { originalWithinRetention: false }).sentence)
+      .toMatch(/^The totals match your statement's printed totals, but Byte couldn't check the individual transactions/);
+  });
   it('a limited card shows an unavailable transaction check prominently', () => {
-    expect(card).toMatch(/\{limited && readiness\.evidence\.transactionMatch && readiness\.evidence\.transactionMatch\.current !== "pass" && \(/);
+    expect(card).toMatch(/\{limited && !limitedHold && readiness\.evidence\.transactionMatch && readiness\.evidence\.transactionMatch\.current !== "pass" && \(/);
   });
   it('uses the shared confirmation labels, not its own copy', () => {
-    expect(card).toMatch(/import \{ holdSentence, HOLD_ACTION_LABELS, CONFIRMATION_LABELS \} from "@\/shared\/importHoldSentences";/);
+    expect(card).toMatch(/import \{ holdSentence, HOLD_ACTION_LABELS \} from "@\/shared\/importHoldSentences";/);
+    expect(card).toMatch(/currencyLine, CONFIRMATION_LABELS,/);
     expect(card).not.toMatch(/export const CONFIRMATION_LABELS/);
   });
   it('the transaction-level line only for a passed E4 where every row matched', () => {
