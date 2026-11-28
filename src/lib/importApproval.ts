@@ -1,0 +1,182 @@
+/**
+ * Browser client for the shared import approval (owner GO "SHARED IMPORT APPROVAL", confirmed
+ * directly to UI/UX 2026-11-28; plan §8.3 / §8.8 / §8.12).
+ *
+ * - import-readiness: the server's current evaluation of a statement (owner-scoped), and the list
+ *   of statements waiting for approval after a reload.
+ * - approve-statement: the customer's ONE approval of exactly the evaluation the card showed.
+ * - commit-import: commits only a customer-approved statement; the server re-checks everything.
+ * - tag-categorize-committed: the card's follow-up while Tag hasn't finished (at most 5 calls).
+ *
+ * The browser never decides readiness, never retries an approval on its own and never sends rows:
+ * every result below is the server's.
+ */
+
+export type ReadinessState = 'ready' | 'limited' | 'held';
+export type ReadinessVerification = 'independent' | 'same_source' | 'limited' | 'failed' | null;
+
+export interface StagedTotals {
+  deposits: { amount: number; cents: number; count?: number };
+  withdrawals: { amount: number; cents: number; count?: number };
+  netCashFlow?: { amount: number; cents: number };
+  labels?: { deposits?: string; withdrawals?: string; netCashFlow?: string };
+  count?: number;
+  complete: boolean;
+}
+
+export interface ImportReadiness {
+  state: ReadinessState;
+  verification: ReadinessVerification;
+  reason: string;
+  evidence: {
+    pages: { read: number | null; total: number | null };
+    stagedRowCount: number;
+    printedTotalsComparison: string | null;
+    decidedBy: string | null;
+    method: string | null;
+    periodCheck: string | null;
+    currency: { code: string | null; basis: string | null };
+    held: { code: string; details: unknown } | null;
+    stagedTotals: unknown;
+    /** E4, once served. */
+    secondReading?: { matched: number; total: number } | null;
+  };
+  rowsFingerprint: string;
+  evaluationId: string;
+  version: string;
+}
+
+export type TagStatus = 'finished' | 'pending' | 'incomplete' | 'failed' | 'timeout' | 'not_started';
+export interface PostCommit { tag?: { status: TagStatus; updated?: number | null; total?: number | null } | null }
+
+export interface ReadinessItem {
+  importId: string;
+  status: string;
+  readiness: ImportReadiness;
+  approvedCurrent: boolean;
+  postCommit?: PostCommit | null;
+}
+
+const FN = '/.netlify/functions';
+const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+async function body(res: Response): Promise<Record<string, unknown>> {
+  try { const b = await res.json(); return b && typeof b === 'object' ? b as Record<string, unknown> : {}; } catch { return {}; }
+}
+
+/** The served staged totals, only when every staged row was counted AND every page was read. */
+export function displayableStagedTotals(r: ImportReadiness | null | undefined): StagedTotals | null {
+  if (!r) return null;
+  const t = r.evidence.stagedTotals as StagedTotals | null | undefined;
+  const p = r.evidence.pages;
+  const pagesComplete = p && p.read != null && p.total != null && p.total > 0 && p.read === p.total;
+  if (!t || t.complete !== true || !pagesComplete) return null;
+  if (!t.deposits || !t.withdrawals || typeof t.deposits.amount !== 'number' || typeof t.withdrawals.amount !== 'number') return null;
+  return t;
+}
+
+export type ReadResult =
+  | { kind: 'ok'; item: ReadinessItem }
+  | { kind: 'not_found' }
+  | { kind: 'unavailable' };
+
+export async function getReadiness(importId: string, token: string): Promise<ReadResult> {
+  try {
+    const res = await fetch(`${FN}/import-readiness?importId=${encodeURIComponent(importId)}`, { headers: auth(token) });
+    const b = await body(res);
+    if (res.status === 404) return { kind: 'not_found' };
+    if (!res.ok || !b.item) return { kind: 'unavailable' };
+    return { kind: 'ok', item: b.item as ReadinessItem };
+  } catch { return { kind: 'unavailable' }; }
+}
+
+export type ListResult = { kind: 'ok'; items: ReadinessItem[] } | { kind: 'unavailable' };
+
+/** The caller's statements that aren't committed yet (newest first), each with its evaluation. */
+export async function listWaiting(token: string): Promise<ListResult> {
+  try {
+    const res = await fetch(`${FN}/import-readiness`, { headers: auth(token) });
+    const b = await body(res);
+    if (!res.ok || !Array.isArray(b.items)) return { kind: 'unavailable' };
+    // Items that couldn't be evaluated carry an error; they are not shown as approvable.
+    return { kind: 'ok', items: (b.items as Array<ReadinessItem & { error?: string }>).filter(i => !i.error && i.readiness) };
+  } catch { return { kind: 'unavailable' }; }
+}
+
+export type ApproveResult =
+  | { kind: 'approved'; readiness?: ImportReadiness }
+  | { kind: 'already_committed' }
+  | { kind: 'stale'; readiness?: ImportReadiness }
+  | { kind: 'not_approvable'; readiness?: ImportReadiness }
+  | { kind: 'unavailable'; retryable: boolean }
+  | { kind: 'error'; code: string };
+
+export async function approveStatement(
+  args: { importId: string; evaluationId: string; rowsFingerprint: string; acknowledgement?: 'looked_over_transactions' },
+  token: string,
+): Promise<ApproveResult> {
+  try {
+    const res = await fetch(`${FN}/approve-statement`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth(token) },
+      body: JSON.stringify(args),
+    });
+    const b = await body(res);
+    const readiness = b.readiness as ImportReadiness | undefined;
+    if (res.ok && b.error === 'already_committed') return { kind: 'already_committed' };
+    if (res.ok && b.approved === true) return { kind: 'approved', readiness };
+    if (res.status === 409 && b.error === 'approval_stale') return { kind: 'stale', readiness };
+    if (res.status === 409 && b.error === 'not_approvable') return { kind: 'not_approvable', readiness };
+    if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
+    return { kind: 'error', code: String(b.error || res.status) };
+  } catch { return { kind: 'unavailable', retryable: true }; }
+}
+
+export type CommitResult =
+  | { kind: 'committed'; insertedCount: number | null; postCommit: PostCommit | null }
+  | { kind: 'already_committed'; postCommit: PostCommit | null }
+  | { kind: 'approval_required' }
+  | { kind: 'stale'; readiness?: ImportReadiness }
+  | { kind: 'held'; code: string; readiness?: ImportReadiness }
+  | { kind: 'unavailable'; retryable: boolean }
+  | { kind: 'error'; code: string };
+
+export async function commitApproved(importId: string, token: string): Promise<CommitResult> {
+  try {
+    const res = await fetch(`${FN}/commit-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth(token) },
+      body: JSON.stringify({ importId }),
+    });
+    const b = await body(res);
+    const postCommit = (b.postCommit as PostCommit | undefined) ?? null;
+    if (res.ok && b.error === 'already_committed') return { kind: 'already_committed', postCommit };
+    if (res.ok && b.ok === true) return { kind: 'committed', insertedCount: typeof b.insertedCount === 'number' ? b.insertedCount : null, postCommit };
+    if (res.status === 409 && b.error === 'approval_required') return { kind: 'approval_required' };
+    if (res.status === 409 && (b.error === 'approval_stale' || b.error === 'not_approvable')) return { kind: 'stale', readiness: b.readiness as ImportReadiness | undefined };
+    if (res.status === 422) return { kind: 'held', code: String(b.error || 'not_approvable'), readiness: b.readiness as ImportReadiness | undefined };
+    if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
+    return { kind: 'error', code: String(b.error || res.status) };
+  } catch { return { kind: 'unavailable', retryable: true }; }
+}
+
+/** Tag is done only when the server recorded 'finished'. */
+export function tagFinished(pc: PostCommit | null | undefined): boolean {
+  return pc?.tag?.status === 'finished';
+}
+
+/** Prime HQ §8.12: while Tag hasn't finished, the card asks Tag again, at most this many times. */
+export const MAX_TAG_FOLLOW_UPS = 5;
+
+/** One customer-JWT Tag pass for this import. Returns true only when Tag reports ok && complete. */
+export async function tagFollowUp(importId: string, token: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${FN}/tag-categorize-committed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth(token) },
+      body: JSON.stringify({ importId }),
+    });
+    const b = await body(res);
+    return res.ok && b.ok === true && b.complete === true;
+  } catch { return false; }
+}
