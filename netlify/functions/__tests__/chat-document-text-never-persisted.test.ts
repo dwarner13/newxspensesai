@@ -31,7 +31,8 @@ describe('chat-document text never persisted or logged (chat.ts)', () => {
         .replace(/!!(attachmentContext|userMessageContent)/g, '')
         .replace(/(attachmentContext|userMessageContent)\s*\?\s*\1\.length\s*:\s*0/g, '')
         .replace(/(attachmentContext|userMessageContent)\.length/g, '');
-      expect(stripped, l.slice(0, 120)).not.toMatch(/\b(attachmentContext|userMessageContent)\b/);
+      // a property NAME (e.g. `attachmentContext: Boolean(attachmentContext)`) is fine; a value is not
+      expect(stripped, l.slice(0, 120)).not.toMatch(/\b(attachmentContext|userMessageContent)\b(?!\s*:)/);
     }
   });
 });
