@@ -21,7 +21,7 @@ export interface ChipPresentation {
 }
 
 /** null = render nothing (the user cancelled the upload). */
-export function chipPresentation(view: ChatAttachmentView, opts: { canRetry?: boolean } = {}): ChipPresentation | null {
+export function chipPresentation(view: ChatAttachmentView, opts: { canRetry?: boolean; canReattach?: boolean } = {}): ChipPresentation | null {
   const pages = view.pageCount && view.status !== 'removed' ? `${view.pageCount} page${view.pageCount === 1 ? '' : 's'}` : null;
   switch (view.status) {
     case 'uploading':
@@ -33,8 +33,9 @@ export function chipPresentation(view: ChatAttachmentView, opts: { canRetry?: bo
     case 'removed':
       return { label: 'File removed', tone: 'muted', detail: null, showRemove: false, showRetry: false };
     case 'expired':
-      // Placeholder wording; UI/UX Studio owns the final text (owner: 72 h maximum for document text).
-      return { label: 'Text no longer available', tone: 'muted', detail: null, showRemove: false, showRetry: false };
+      // UI/UX Studio wording (owner: 72 h read limit, never described as deletion; no hours on the chip).
+      // The re-attach hint only while chat documents are on (server sends can_reattach).
+      return { label: 'Text no longer available', tone: 'muted', detail: opts.canReattach ? 'Attach the file again to ask about it.' : null, showRemove: false, showRetry: false };
     case 'unreadable': {
       const reason = view.failureReason ?? null;
       if (reason === 'aborted') return null;

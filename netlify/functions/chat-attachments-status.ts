@@ -12,6 +12,7 @@ import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { authenticateUser } from './_shared/internalJobAuth.js';
 import { resolveAttachmentStatuses } from './_shared/chatAttachments.js';
+import { chatDocumentModeEnabled } from './_shared/documentPurpose.js';
 
 const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
 const reply = (statusCode: number, body: unknown) => ({ statusCode, headers, body: JSON.stringify(body) });
@@ -36,7 +37,8 @@ export const handler: Handler = async (event) => {
 
   try {
     const items = await resolveAttachmentStatuses(admin(), userId, body.documentIds);
-    return reply(200, { ok: true, items });
+    // can_reattach: whether the 'expired' chip may suggest attaching the file again (chat documents on).
+    return reply(200, { ok: true, items, can_reattach: chatDocumentModeEnabled() });
   } catch {
     console.error('[chat-attachments-status] lookup failed');
     return reply(503, { ok: false, retryable: true, error: 'Status temporarily unavailable' });
