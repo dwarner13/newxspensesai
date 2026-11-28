@@ -20,18 +20,28 @@ interface SecurityMessage {
   uploadId?: string;
 }
 
-const MESSAGE_TEMPLATES: Record<SecurityMessageEvent, (uploadId?: string) => string> = {
+export interface SecurityMessageOptions {
+  /** delete-upload reported original_file: 'removal_failed' (Attachments HQ 20f813ca). */
+  originalFileKept?: boolean;
+}
+
+// Facts only (owner "PRIVACY DISCLOSURE APPROVAL" 2026-11-27): the full statement file goes to the
+// AI services that read it; delete-upload keeps extracted data (extracted_data_retained); nothing
+// is claimed as not imported or cleared without checking.
+const MESSAGE_TEMPLATES: Record<SecurityMessageEvent, (uploadId?: string, opts?: SecurityMessageOptions) => string> = {
   upload_processing_started: () =>
-    '🛡️ Secure processing is active. Sensitive details are protected while Byte reads this.',
-  
+    'Byte is reading this statement now. The full file is sent to the AI services that read it; the Upload page explains how your statement is handled.',
+
   upload_failed_or_canceled: () =>
-    'That upload didn\'t complete. Nothing was saved, and temporary data was cleared.',
-  
-  upload_discard_success: () =>
-    'Done - I removed that upload and cleared extracted data.',
-  
+    'That upload didn\'t complete. Check your statement history to see what was imported.',
+
+  upload_discard_success: (_uploadId, opts) =>
+    opts?.originalFileKept
+      ? 'This upload was removed from your account. Its original file couldn\'t be removed yet.'
+      : 'Done - I removed that upload from your account. Its extracted text is still stored for now.',
+
   upload_discard_failed: () =>
-    'I stopped processing and blocked access, but couldn\'t fully remove it yet. Please retry or contact support.',
+    'I couldn\'t remove that upload. Please try again or contact support.',
 };
 
 /**
@@ -45,10 +55,11 @@ const MESSAGE_TEMPLATES: Record<SecurityMessageEvent, (uploadId?: string) => str
 export async function emitSecurityMessage(
   userId: string,
   event: SecurityMessageEvent,
-  uploadId?: string
+  uploadId?: string,
+  opts?: SecurityMessageOptions
 ): Promise<boolean> {
   try {
-    const message = MESSAGE_TEMPLATES[event](uploadId);
+    const message = MESSAGE_TEMPLATES[event](uploadId, opts);
 
     // Dispatch custom event that UnifiedAssistantChat can listen to
     // This allows Prime chat to show the message without direct coupling

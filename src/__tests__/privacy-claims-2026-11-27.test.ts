@@ -67,6 +67,27 @@ describe('Statement history removal wording', () => {
   });
 });
 
+describe('upload removal and Prime security messages', () => {
+  const msgs = read('src/lib/primeSecurityMessages.ts');
+  it('claims no cleared data, protection or blocked access', () => {
+    expect(msgs).not.toMatch(/cleared extracted data|Sensitive details are protected|Nothing was saved|blocked access|temporary data was cleared/);
+  });
+  it('callers show the owner-approved line when the original file could not be removed', () => {
+    const line = "This upload was removed from your account. Its original file couldn't be removed yet.";
+    const unescape = (s: string) => s.replace(/\\'/g, "'");
+    expect(unescape(msgs)).toContain(line);
+    for (const p of ['src/pages/UploadV2/UploadPageV2.tsx', 'src/components/chat/ByteUploadPanel.tsx']) {
+      const s = unescape(read(p));
+      expect(s).toMatch(/original_file === 'removal_failed'/);
+      expect(s).toContain(line);
+      expect(s).not.toMatch(/queued for deletion/i);
+    }
+  });
+  it('Byte panel discard does not claim extracted data is removed', () => {
+    expect(read('src/components/chat/ByteUploadPanel.tsx')).not.toMatch(/and any extracted data/);
+  });
+});
+
 const LIVE = [
   'index.html',
   'src/pages/AuthV2/LoginPageV2.tsx',

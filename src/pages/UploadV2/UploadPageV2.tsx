@@ -890,6 +890,12 @@ export default function UploadPageV2() {
         body: JSON.stringify({ uploadId: orphanedDocId }),
       });
       if (!delRes.ok) throw new Error(`Couldn't remove this upload: ${await delRes.text()}`);
+      // delete-upload reports original_file: 'removed' | 'removal_failed' | 'not_stored'
+      // (Attachments HQ 20f813ca). Owner GO 2026-11-27: say so when the file couldn't be removed.
+      const delBody = await delRes.json().catch(() => null) as { original_file?: string } | null;
+      if (delBody?.original_file === 'removal_failed') {
+        toast("This upload was removed from your account. Its original file couldn't be removed yet.");
+      }
       setRecoveryStep('Starting fresh import\u2026');
       updateItem(queueItemId, { status: "queued", error: undefined });
       processingRef.current = false;
