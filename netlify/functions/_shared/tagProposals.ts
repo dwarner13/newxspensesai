@@ -354,7 +354,7 @@ const CHUNK = 200;
 export type HistoryContext = { action: string; receiptRef: string | null };
 type HistoryResult = { count: number; ids: string[]; error: boolean; historyFailed: boolean; voidFailed: number };
 
-async function historyFirstUpdate(
+export async function historyFirstUpdate(
   sb: SupabaseClient, userId: string, ids: string[], payload: Record<string, unknown>,
   opts: { gapOnly?: boolean },
   history: HistoryContext,
@@ -417,7 +417,7 @@ async function readRevertScope(sb: SupabaseClient, userId: string, receiptRef: s
   const recs = new Map<string, RevertRecord>();
   for (const h of hist.rows) {
     const src = String(h.change_source ?? '');
-    if (!h.transaction_id || !src.endsWith('.row') || src === 'user_edit.row' || src.startsWith(`${TAG_REVERT_ACTION}.`)) continue;
+    if (!h.transaction_id || !src.endsWith('.row') || src === 'user_edit.row' || src === 'type_fix.row' || src.startsWith(`${TAG_REVERT_ACTION}.`)) continue;
     const ps = /prev_source=([^);\s]+)/.exec(String(h.change_note ?? ''));
     recs.set(String(h.transaction_id), {
       transaction_id: String(h.transaction_id), previous_category: h.previous_category, previous_subcategory: h.previous_subcategory,

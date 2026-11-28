@@ -26,7 +26,7 @@ import {
 } from './_shared/conversation-platform.js';
 import { resolveCategoryRequest } from './_shared/tagCategories.js';
 import { TAG_SINGLE_ACTION, UUID_RE, loadOwnedTransaction, buildSingleProposal, catLabel } from './_shared/tagSingleTransaction.js';
-import { TAG_PROPOSAL_ACTIONS, TAG_RULE_ACTION, TAG_SUGGESTIONS_ACTION, sameProposalSubject, executeActionProposal, buildActionProposal, buildImportSuggestionsProposal, type ProposalSubject, type TagActivityEntry, toActivityRow, TAG_BULK_ACTION, TAG_REVERT_ACTION, buildRevertProposal } from './_shared/tagProposals.js';
+import { TAG_PROPOSAL_ACTIONS, TAG_RULE_ACTION, TAG_SUGGESTIONS_ACTION, sameProposalSubject, executeActionProposal, buildActionProposal, buildImportSuggestionsProposal, type ProposalSubject, type TagActivityEntry, toActivityRow, TAG_BULK_ACTION, TAG_REVERT_ACTION, buildRevertProposal, historyFirstUpdate } from './_shared/tagProposals.js';
 import { isAutoWritable, AUTO_UPDATE_CATEGORY_FILTER, AUTO_UPDATE_SOURCE_FILTER } from './_shared/categorySource.js';
 
 const CORS = {
@@ -588,28 +588,37 @@ export const handler: Handler = async (event) => {
     if (!Array.isArray(groups)) return err('Missing groups array');
     let total = 0;
     let skippedProtected = 0;
+    let historyFailed = false;
     for (const group of groups.slice(0, 200)) {
       if (!Array.isArray(group?.ids) || !group.category) continue;
       const resolved = resolveCategoryRequest(String(group.category));
       if (resolved.status !== 'exact') continue;
       const ids = group.ids.map(String).slice(0, 1000);
-      const { data: current } = await supabase.from('transactions').select('id, category, category_source').in('id', ids).eq('user_id', userId);
-      const writable = (current ?? []).filter((r: { category: string | null; category_source: string | null }) => isAutoWritable(r)).map((r: { id: string }) => String(r.id));
+      const { data: current } = await supabase.from('transactions').select('id, category, subcategory, category_source').in('id', ids).eq('user_id', userId);
+      const rowsNow = (current ?? []) as Array<{ id: string; category: string | null; subcategory: string | null; category_source: string | null }>;
+      const writable = rowsNow.filter(r => isAutoWritable(r)).map(r => String(r.id));
       skippedProtected += ids.length - writable.length;
       if (writable.length === 0) continue;
       const updatePayload: Record<string, unknown> = { category: resolved.category, category_source: 'tag_rule', updated_at: new Date().toISOString() };
       const sub = group.subcategory ? String(group.subcategory) : resolved.subcategory;
       if (sub) { updatePayload.subcategory = sub; updatePayload.subcategory_source = 'tag_rule'; }
-      const { data: done, error } = await supabase.from('transactions').update(updatePayload)
-        .in('id', writable).eq('user_id', userId)
-        .or(AUTO_UPDATE_CATEGORY_FILTER).or(AUTO_UPDATE_SOURCE_FILTER)
-        .select('id');
-      if (!error && Array.isArray(done)) total += done.length;
+      // Owner ruling (correction-history integrity): history FIRST, fail closed, voided when unapplied —
+      // the same guarded write as Tag's confirmed changes (gap-only + protected sources re-checked).
+      const before = new Map(rowsNow.map(r => [String(r.id), r]));
+      const res = await historyFirstUpdate(supabase, userId, writable, updatePayload, { gapOnly: true }, { action: 'bulk_apply_legacy', receiptRef: null }, id => {
+        const b = before.get(id);
+        return { transaction_id: id, previous_category: b?.category ?? null, previous_subcategory: b?.subcategory ?? null, previous_source: b?.category_source ?? null, new_category: resolved.category, new_subcategory: sub ?? (b?.subcategory ?? null) };
+      });
+      total += res.count;
+      if (res.historyFailed) { historyFailed = true; break; }
+    }
+    if (historyFailed && total === 0) {
+      return err("We couldn't save the record of this change, so nothing was changed. Please try again.", 503);
     }
     if (total > 0) {
       await logTagActivity(supabase, userId, { change_source: 'bulk_apply_legacy', merchant_name: null, previous_category: null, new_category: null, change_note: `Applied ${total} suggestions (legacy button; protected rows skipped: ${skippedProtected})` });
     }
-    return ok({ ok: true, intent: 'bulk_apply', applied: total, skippedProtected });
+    return ok({ ok: true, intent: 'bulk_apply', applied: total, skippedProtected, ...(historyFailed ? { stoppedEarly: 'history_not_saved' } : {}) });
   }
 
   // ── UNDO / FIX_TYPE_BULK / BULK_NORMALIZE_SUBCATEGORY: RETIRED (owner GO 2026-11-25) ──
@@ -628,10 +637,11 @@ export const handler: Handler = async (event) => {
     try {
       const { data: current } = await supabase
         .from('transactions')
-        .select('type, merchant_name, amount, category')
+        .select('type, merchant_name, amount, category, subcategory, category_source')
         .eq('id', transactionId)
         .eq('user_id', userId)
         .single();
+      if (!current) return err('Transaction not found', 404);
 
       const oldType = (current?.type || 'expense').toLowerCase();
 
@@ -643,21 +653,28 @@ export const handler: Handler = async (event) => {
         updatePayload.category = 'Income';
         updatePayload.category_source = 'user_type_fix';
       }
-      const { error } = await supabase
+      // Owner ruling (correction-history integrity): the type change (a DIRECTION change) is recorded
+      // FIRST; no record → no change; voided if the update does not apply.
+      const { data: rec, error: recErr } = await supabase.from('tag_activity_log').insert(toActivityRow(userId, {
+        change_source: 'type_fix.row', merchant_name: current?.merchant_name || null, transaction_id: String(transactionId),
+        previous_category: current?.category ?? null, previous_subcategory: current?.subcategory ?? null,
+        new_category: newType === 'income' ? 'Income' : (current?.category ?? null), new_subcategory: current?.subcategory ?? null,
+        change_note: `Type changed: ${oldType} → ${newType}${newType === 'income' ? ' (category set to Income)' : ''} (receipt none; prev_source=${current?.category_source ?? 'none'}; type=${oldType}->${newType}); customer edit`,
+      })).select('id').maybeSingle();
+      const recId = !recErr && rec && (rec as { id?: unknown }).id !== undefined ? String((rec as { id: unknown }).id) : null;
+      if (!recId) return err("We couldn't save the record of this change, so nothing was changed. Please try again.", 503);
+      const { data: changed, error } = await supabase
         .from('transactions')
         .update(updatePayload)
         .eq('id', transactionId)
-        .eq('user_id', userId);
-      if (error) return err(error.message, 500);
-
-      await logTagActivity(supabase, userId, {
-        change_source: 'type_fix',
-        merchant_name: current?.merchant_name || null,
-        transaction_id: transactionId,
-        previous_category: null,
-        new_category: newType === 'income' ? 'Income' : null,
-        change_note: `Type changed: ${oldType} → ${newType}${newType === 'income' ? ' (category set to Income)' : ''}`,
-      });
+        .eq('user_id', userId)
+        .select('id');
+      if (error || !Array.isArray(changed) || changed.length !== 1) {
+        const { error: voidErr } = await supabase.from('tag_activity_log')
+          .update({ change_source: 'type_fix.row.void', change_note: 'Not applied (row unchanged); kept for the record' }).eq('id', recId).eq('user_id', userId);
+        if (voidErr) console.warn('[tag-action] could not void an unapplied change record');
+        return err(error ? 'Could not change the type; nothing was changed.' : 'Transaction not found', error ? 500 : 404);
+      }
 
       safeLog('tag-action.fix_type', { userId, transactionId, oldType, newType });
       return ok({ ok: true, intent: 'fix_type', transactionId, oldType, newType });

@@ -370,15 +370,24 @@ describe('tag-action audit log (non-blocking)', () => {
     expect(res.statusCode).toBe(200);
     expect(json).toMatchObject({ ok: true, intent: 'fix_type', newType: 'income' });
     expect(tx('t1')).toMatchObject({ type: 'income', category: 'Income', category_source: 'user_type_fix' });
+    // Owner ruling (correction-history integrity): one record of the type change, written FIRST.
     expect(db.tag_activity_log).toHaveLength(1);
-    expect(db.tag_activity_log[0]).toMatchObject({ user_id: ALICE, change_source: 'type_fix', transaction_id: 't1' });
+    expect(db.tag_activity_log[0]).toMatchObject({ user_id: ALICE, change_source: 'type_fix.row', transaction_id: 't1' });
+    expect(String(db.tag_activity_log[0].change_note)).toMatch(/type=expense->income/);
   });
-  it("a failed log write never fails the customer's change", async () => {
+  it('no record → no change: if the record cannot be saved, the type is not changed and the customer is told so', async () => {
     faults.activityLog = true;
+    const before = tx('t2').type;
     const { res, json } = await act({ intent: 'fix_type', transactionId: 't2', newType: 'income' });
-    expect(res.statusCode).toBe(200);
-    expect(json.ok).toBe(true);
-    expect(tx('t2').type).toBe('income');
+    expect(res.statusCode).toBe(503);
+    expect(String(json.error)).toMatch(/nothing was changed/);
+    expect(tx('t2').type).toBe(before);
+  });
+  it('the update fails after the record → the record is voided', async () => {
+    faults.txUpdate = true;
+    const { res } = await act({ intent: 'fix_type', transactionId: 't2', newType: 'income' });
+    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect((db.tag_activity_log ?? []).map(x => x.change_source)).toEqual(['type_fix.row.void']);
   });
   it('no Supabase query in tag-action chains .catch() (builders are thenables without catch)', () => {
     const src = readFileSync(resolve(__dirname, '../tag-action.ts'), 'utf8');

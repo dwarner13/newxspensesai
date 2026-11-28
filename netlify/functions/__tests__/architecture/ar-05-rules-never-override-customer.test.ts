@@ -276,6 +276,18 @@ describe('Part 2 §9 — no change ships without its record (history first, fail
     expect(history().map(h => h.transaction_id)).toEqual(['ar5-ai']);
     expect(voided()).toHaveLength(0);
   });
+  it('the interim bulk_apply (Upload "Apply all") is history-first and fail-closed too', async () => {
+    faults.activityLog = true;
+    const r1 = await act({ intent: 'bulk_apply', groups: [{ ids: ['ar5-gap'], category: 'Groceries' }] });
+    expect(r1.res.statusCode).toBe(503);
+    expect(t('ar5-gap').category).toBe('Uncategorized');
+    faults.activityLog = false;
+    const r2 = await act({ intent: 'bulk_apply', groups: [{ ids: ['ar5-gap', 'ar5-edit'], category: 'Groceries' }] });
+    expect(r2.json).toMatchObject({ ok: true, applied: 1, skippedProtected: 1 });
+    expect(t('ar5-gap').category).toBe('Groceries');
+    expect(t('ar5-edit').category_source).toBe('user_edit');
+    expect((db.tag_activity_log ?? []).filter(x => x.change_source === 'bulk_apply_legacy.row').map(x => [x.transaction_id, x.previous_category])).toEqual([['ar5-gap', 'Uncategorized']]);
+  });
   it('a single-transaction confirmation is fail-closed too', async () => {
     db.transactions.push(r('eeeeeeee-0000-4000-8000-0000000000a5', 'Uncategorized', null));
     const pre = await act({ intent: 'preview_single', transactionId: 'eeeeeeee-0000-4000-8000-0000000000a5', targetPhrase: 'groceries', ...convo('make this groceries', 'msg_ar5_0109') });
@@ -295,7 +307,7 @@ describe('Safeguard 5 (c) — every rule / automation path is classified and gua
   /** Every server file that updates the transactions table, and how it is allowed to. */
   const WRITERS: Record<string, { kind: 'proposal_commit' | 'automatic_guarded' | 'customer_direct' | 'not_category' | 'retired'; must: RegExp[] }> = {
     'netlify/functions/_shared/tagProposals.ts': { kind: 'proposal_commit', must: [/q = q\.or\(AUTO_UPDATE_SOURCE_FILTER\)/, /reason: 'stale'/] },
-    'netlify/functions/tag-action.ts': { kind: 'proposal_commit', must: [/isAutoWritable/, /\.or\(AUTO_UPDATE_SOURCE_FILTER\)/, /proposalMatches/] },
+    'netlify/functions/tag-action.ts': { kind: 'proposal_commit', must: [/isAutoWritable/, /historyFirstUpdate\(/, /proposalMatches/, /type_fix\.row/] },
     'netlify/functions/apply-category-rules.ts': { kind: 'automatic_guarded', must: [/AUTO_UPDATE_SOURCE_FILTER|IMPORT_UPDATE_CATEGORY_FILTER/] },
     'netlify/functions/tag-categorize-committed.ts': { kind: 'automatic_guarded', must: [/AUTO_UPDATE_SOURCE_FILTER/, /partitionAutoWritable|isAutoWritable/] },
     'netlify/functions/tag-reclassify-other.ts': { kind: 'automatic_guarded', must: [/AUTO_UPDATE_SOURCE_FILTER|isAutoWritable|partitionAutoWritable/] },

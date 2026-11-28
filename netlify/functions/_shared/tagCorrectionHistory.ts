@@ -25,6 +25,9 @@ export type CorrectionEntry = {
   newSubcategory: string | null;
   /** The confirmation the change belongs to (client message id of the proposal turn), when recorded. */
   receiptRef: string | null;
+  /** A type (direction) change: income / expense before and after. */
+  previousType?: string;
+  newType?: string;
 };
 
 export type CorrectionHistory = { complete: boolean; entries: CorrectionEntry[] };
@@ -39,19 +42,20 @@ type Raw = {
 export function entryFromRecord(r: Raw): CorrectionEntry | null {
   const src = String(r.change_source ?? '');
   if (!src || src.endsWith('.void')) return null;
-  const isCustomer = src === 'user_edit.row';
+  const isCustomer = src === 'user_edit.row' || src === 'type_fix.row';
   const isTagRow = src.endsWith('.row') && !isCustomer;
   if (!isCustomer && !isTagRow && src !== SINGLE) return null;
   const receipt = /receipt ([^)\s;]+)/.exec(String(r.change_note ?? ''));
   return {
     at: r.created_at ?? null,
     by: isCustomer ? 'customer' : 'tag_confirmed_by_customer',
-    action: isTagRow ? src.slice(0, -'.row'.length) : isCustomer ? 'customer_edit' : SINGLE,
+    action: src === 'type_fix.row' ? 'type_fix' : isTagRow ? src.slice(0, -'.row'.length) : isCustomer ? 'customer_edit' : SINGLE,
     previousCategory: r.previous_category ?? null,
     previousSubcategory: r.previous_subcategory ?? null,
     newCategory: r.new_category ?? null,
     newSubcategory: r.new_subcategory ?? null,
-    receiptRef: receipt && receipt[1] !== 'unknown' ? receipt[1] : null,
+    receiptRef: receipt && receipt[1] !== 'unknown' && receipt[1] !== 'none' ? receipt[1] : null,
+    ...(() => { const m = /type=([a-z]+)->([a-z]+)/.exec(String(r.change_note ?? '')); return m ? { previousType: m[1], newType: m[2] } : {}; })(),
   };
 }
 
