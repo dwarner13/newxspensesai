@@ -108,3 +108,12 @@ export const HOLD_CODES = [
   'coverage_check_unavailable', 'approval_check_unavailable', 'approval_stale', 'not_approvable',
   'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient',
 ] as const;
+
+/**
+ * The checkbox label for each confirmation code the server can require (P4; one source for the card).
+ * A code not listed here means the card offers no Approve.
+ */
+export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
+  transactions_reviewed: "I've looked over these transactions",
+  currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
+};

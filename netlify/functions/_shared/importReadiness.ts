@@ -10,6 +10,7 @@ import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from '
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
 import { readFlag } from '../../../src/shared/env-flags';
+import { transactionMatchHolds, type MatchableRow } from './transactionMatch.js';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -306,6 +307,8 @@ export type ImportReadiness = {
     stagedTotals: unknown;
     /** For a statement without printed totals: the section 3 evidence (E1-E4) and whether it suffices. */
     limitedEvidence?: LimitedEvidence | null;
+    /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
+    transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' } | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -366,9 +369,10 @@ export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; 
     const expected = owed ? open + out - inn : open - out + inn;
     e1 = Math.abs(round2(expected) - close) <= E1_TOLERANCE ? 'pass' : 'fail';
   }
-  // E2 / E4: not built yet (Step 6 / running-balance reader) → unavailable, which is never a pass.
+  // E2 (running-balance reader) is not built → unavailable, never a pass. E4: the sealed one-to-one match,
+  // re-checked against the CURRENT staged rows (an edited row loses its match).
   const e2: LimitedEvidence['e2'] = 'unavailable';
-  const e4: LimitedEvidence['e4'] = 'unavailable';
+  const e4: LimitedEvidence['e4'] = transactionMatchHolds(input.sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow));
   const sufficient = input.coverageComplete && e1 === 'pass' && (e2 === 'pass' || e4 === 'pass');
   return { e3: input.coverageComplete, e1, e2, e4, sufficient };
 }
@@ -473,6 +477,12 @@ export function evaluateReadinessFromInputs(input: {
     if (!limitedApproval) state = 'held';
   }
   evidence.limitedEvidence = limitedEvidence;
+  {
+    const tm = sbd.transactionMatch as { rows?: unknown; matched?: unknown } | undefined;
+    evidence.transactionMatch = tm && seal === 'ok'
+      ? { rows: Number(tm.rows) || 0, matched: Number(tm.matched) || 0, current: transactionMatchHolds(tm, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) }
+      : null;
+  }
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
     la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence,
@@ -542,7 +552,8 @@ export function approvalSignatureValid(a: unknown): a is CustomerApproval {
 }
 
 export function approvalKindFor(r: ImportReadiness): ApprovalKind | null {
-  if (r.state === 'ready') return r.verification === 'independent' ? 'verified_independent' : 'verified_same_source';
+  // Explicit (Arch nit): only the two known verifications; anything else is not approvable.
+  if (r.state === 'ready') return r.verification === 'independent' ? 'verified_independent' : r.verification === 'same_source' ? 'verified_same_source' : null;
   // 'limited' only with the server's own decision of which limited approval applies; 'held' never.
   if (r.state === 'limited' && (r.limitedApproval === 'limited' || r.limitedApproval === 'customer_attested')) return r.limitedApproval;
   return null;
@@ -680,7 +691,7 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
 
 export const EVIDENCE_SBD_KEYS = [
   'statementTotals', 'printedTotalsSources', 'printedTotalsCheck', 'reconciliationBasis', 'printedPeriodFromText',
-  'statementCurrency', 'totalsProvenance', 'calculatedTotals', 'attestedBalances', 'flatTextTotals',
+  'statementCurrency', 'totalsProvenance', 'calculatedTotals', 'attestedBalances', 'flatTextTotals', 'transactionMatch',
 ] as const;
 const EVIDENCE_CONTEXT = 'xspensesai/import-evidence/v1';
 

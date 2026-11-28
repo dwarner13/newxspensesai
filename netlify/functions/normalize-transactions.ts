@@ -10,7 +10,8 @@
 import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
-import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
+import { buildReconciliationBasis, detectAccountClass } from './_shared/accountReconciliation.js';
+import { matchTransactions } from './_shared/transactionMatch.js';
 import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
 import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
@@ -2022,6 +2023,28 @@ async function processNormalizationInBackground(
     }
 
     console.log(`[normalize-transactions] Successfully normalized ${stagingRows.length} transactions for import ${importRecord.id}`);
+    // E4 (Step 6; joint review 9.9): every staged row found again, one-to-one, in the statement's own text (a
+    // channel other than the row extractor). Evidence from memory (memBase), sealed with the rest; hashes only.
+    try {
+      const tm = matchTransactions({
+        rows: dedupedStagingRows.map((r) => r.data_json),
+        statementText: guardedOcrInputText,
+        rowsSource: rowsSourceFromViaMethod(viaMethod),
+        accountClass: detectAccountClass(guardedOcrInputText),
+      });
+      if (tm) {
+        const { data: tmRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();
+        const tmPayload = {
+          ...memBase(tmRow?.statement_breakdown_json && typeof tmRow.statement_breakdown_json === 'object' ? (tmRow.statement_breakdown_json as Record<string, unknown>) : {}),
+          transactionMatch: tm,
+        };
+        await sb.from('imports').update({ statement_breakdown_json: tmPayload, updated_at: new Date().toISOString() }).eq('id', importRecord.id);
+        noteEvidence(tmPayload);
+      }
+    } catch (tmErr: unknown) {
+      // Unavailable is never a pass: without the record E4 stays 'unavailable'.
+      console.warn('[normalize-transactions] transaction match not recorded (non-fatal)', { importId: importRecord.id, code: (tmErr as { code?: string } | null)?.code || null });
+    }
     // Owner decision 3 (option B): the server writer signs the verification evidence it wrote, bound to the
     // customer, the import, the exact staged rows and the rules version. Missing secret → unsealed → held.
     try {
