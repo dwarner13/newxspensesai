@@ -1287,9 +1287,13 @@ function parseBmoEverydayStatement(text: string): Array<{
     }
   }
   const dateHeadRegex = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*(\d{1,2})\b/i;
-  const amountRegex = /\d{1,3}(?:,\d{3})*\.\d{2}/g;
+  // A balance can be NEGATIVE (overdraft, printed "-109.58", often glued to the amount column:
+  // "248.92-109.58"). The minus counts only when it starts a figure (line start, whitespace, or right
+  // after another figure's digits), never a hyphen inside words like "E-TRANSFER". Dropping it made
+  // every row after an overdraft take the wrong direction from the balance delta (owner step 2).
+  const amountRegex = /(?:(?<=^|[\s\d])-)?\d{1,3}(?:,\d{3})*\.\d{2}/g;
   const parseAmount = (raw: string): number => Number(raw.replace(/,/g, ''));
-  const singleAmountLine = /^\s*\$?(\d{1,3}(?:,\d{3})*\.\d{2})\s*$/;
+  const singleAmountLine = /^\s*\$?(-?\d{1,3}(?:,\d{3})*\.\d{2})\s*$/;
   const isDescriptionLine = (l: string): boolean =>
     l.trim().length > 0 &&
     !singleAmountLine.test(l) &&
@@ -1308,7 +1312,8 @@ function parseBmoEverydayStatement(text: string): Array<{
     // BMO has columns: Amounts deducted ($) | Amounts added ($) | Balance ($)
     // When 3+ amounts present, first is deducted/added, last is balance
     // When exactly 2, second-to-last is amount, last is balance
-    const amount = parseAmount(amounts[amounts.length - 2]);
+    // The amount column is a magnitude (direction comes from the balance delta); only the balance is signed.
+    const amount = Math.abs(parseAmount(amounts[amounts.length - 2]));
     const balance = parseAmount(amounts[amounts.length - 1]);
     if (!isFinite(amount) || !isFinite(balance)) return null;
     // Sanity check: if parsed amount > $9,999 it is almost certainly the balance column
@@ -1319,9 +1324,10 @@ function parseBmoEverydayStatement(text: string): Array<{
     // Note: amount validation is now done at the caller via balance-delta comparison.
     // The delta from previous balance is mathematically the source of truth.
 
-    // Remove trailing amount columns from the description part.
+    // Remove trailing amount columns from the description part, spaced ("300.00 700.00") or glued
+    // ("190.44813.00", "248.92-109.58", as pdf-parse / PDF.js emit touching columns).
     const description = body
-      .replace(/\d{1,3}(?:,\d{3})*(?:\.\d{2})(?:\s+\d{1,3}(?:,\d{3})*(?:\.\d{2}))+$/i, '')
+      .replace(/\d{1,3}(?:,\d{3})*(?:\.\d{2})(?:\s*-?\d{1,3}(?:,\d{3})*(?:\.\d{2}))+$/i, '')
       .replace(/\s+/g, ' ')
       .trim();
     if (!description) return null;
@@ -1353,7 +1359,7 @@ function parseBmoEverydayStatement(text: string): Array<{
       const amts = line.match(amountRegex);
       if (amts && amts.length >= 1) {
         const bal = parseAmount(amts[amts.length - 1]);
-        if (isFinite(bal) && bal > 0) lastBalance = bal;
+        if (isFinite(bal)) lastBalance = bal; // an opening balance can be zero or overdrawn
       }
       break;
     }
