@@ -10,7 +10,8 @@
  */
 import type { ChatDocumentFailure } from './uploadChatDocument';
 
-export type AttachmentChipStatus = 'uploading' | 'processing' | 'ready' | 'unreadable' | 'removed';
+// 'expired' (owner 2026-11-27): the server reports a chat document's text as no longer readable after 72 h.
+export type AttachmentChipStatus = 'uploading' | 'processing' | 'ready' | 'unreadable' | 'removed' | 'expired';
 
 export type ChatAttachmentView = {
   documentId: string;
@@ -79,7 +80,7 @@ export async function fetchAttachmentStatuses(
     for (const item of Array.isArray(body?.items) ? body.items : []) {
       const id = typeof item?.document_id === 'string' ? item.document_id : '';
       const s = item?.status;
-      if (!ids.includes(id) || (s !== 'processing' && s !== 'ready' && s !== 'unreadable' && s !== 'removed')) continue;
+      if (!ids.includes(id) || (s !== 'processing' && s !== 'ready' && s !== 'unreadable' && s !== 'removed' && s !== 'expired')) continue;
       const pages = Number(item.pages);
       out.set(id, { status: s, pages: Number.isInteger(pages) && pages > 0 ? pages : null });
     }
@@ -94,7 +95,7 @@ export function applyAttachmentStatuses(list: ChatAttachmentView[], statuses: At
   return list.map((a) => {
     const s = statuses.get(a.documentId);
     if (!s) return a;
-    return { ...a, status: s.status, pageCount: s.status === 'removed' ? null : s.pages ?? a.pageCount };
+    return { ...a, status: s.status, pageCount: s.status === 'removed' || s.status === 'expired' ? null : s.pages ?? a.pageCount };
   });
 }
 

@@ -15,8 +15,14 @@
  *  - Document text is framed as untrusted data, separate from committed transactions. A document
  *    that matches an already-imported file is flagged so it is not counted twice.
  *  - Nothing here logs text.
+ *  - Owner decision 2026-11-27: a chat document's full extracted text is readable for at most
+ *    72 hours after upload (ORIGINAL_RETENTION_HOURS, src/shared/document-access.ts). After that it
+ *    is treated as unavailable at read time (skipped 'expired'), with no deletion job. Prime is told
+ *    the text is no longer available, never what it contained. A missing or invalid date counts as
+ *    expired (fail closed).
  */
 import { maskPII } from './pii.js';
+import { isOriginalWithinRetention, ORIGINAL_RETENTION_HOURS } from '../../../src/shared/document-access';
 
 export const CHAT_DOCUMENT_CONTEXT_BUDGET = 12_000;
 const BEGIN = '<<<BEGIN UNTRUSTED DOCUMENT CONTENT>>>';
@@ -37,8 +43,13 @@ export type ChatDocumentContextDoc = {
 export type ChatDocumentContext = {
   text: string | null;
   documents: ChatDocumentContextDoc[];
-  skipped: Array<{ id: string; reason: 'not_found' | 'not_chat_document' | 'not_ready' | 'no_text' }>;
+  skipped: Array<{ id: string; reason: 'not_found' | 'not_chat_document' | 'not_ready' | 'no_text' | 'expired' }>;
 };
+
+/** Whether a chat document's extracted text may still be read (fails closed on a missing/bad date). */
+export function chatDocumentTextReadable(createdAt: string | null | undefined, now: Date = new Date()): boolean {
+  return isOriginalWithinRetention(createdAt ?? null, now);
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Supabase service-role query builder
 type Sb = { from: (table: string) => any };
@@ -111,7 +122,7 @@ export async function buildChatDocumentContext(
   sb: Sb,
   userId: string,
   documentIds: string[],
-  opts: { question?: string; budget?: number } = {},
+  opts: { question?: string; budget?: number; now?: Date } = {},
 ): Promise<ChatDocumentContext> {
   const budget = opts.budget ?? CHAT_DOCUMENT_CONTEXT_BUDGET;
   const ids = Array.from(new Set((documentIds || []).filter((d) => typeof d === 'string' && d.length > 0 && d.length <= 64))).slice(0, 10);
@@ -120,7 +131,7 @@ export async function buildChatDocumentContext(
 
   const { data, error } = await sb
     .from('user_documents')
-    .select('id, user_id, original_name, mime_type, status, purpose, content_hash, ocr_text, extracted_data')
+    .select('id, user_id, original_name, mime_type, status, purpose, content_hash, ocr_text, extracted_data, created_at')
     .eq('user_id', userId)
     .in('id', ids);
   if (error) return result;
@@ -130,14 +141,28 @@ export async function buildChatDocumentContext(
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- loose DB rows
   const usable: any[] = [];
+  const expiredNames: string[] = [];
   for (const id of ids) {
     const r = byId.get(id);
     if (!r) result.skipped.push({ id, reason: 'not_found' });
     else if (r.purpose !== 'chat_document') result.skipped.push({ id, reason: 'not_chat_document' });
     else if (r.status !== 'ready') result.skipped.push({ id, reason: 'not_ready' });
-    else usable.push(r);
+    else if (!chatDocumentTextReadable(r.created_at, opts.now)) {
+      // The text is never read once the window has passed: neither page_texts nor ocr_text.
+      result.skipped.push({ id, reason: 'expired' });
+      expiredNames.push(clean(String(r.original_name || 'document')).slice(0, 120) || 'document');
+    } else usable.push(r);
   }
-  if (!usable.length) return result;
+  const expiredNotice = expiredNames.length
+    ? [
+        `ATTACHMENT TEXT NO LONGER AVAILABLE: ${expiredNames.map((n) => `"${n}"`).join(', ')}.`,
+        `Attached documents can be read for ${ORIGINAL_RETENTION_HOURS} hours after upload. Tell the user this file's text is no longer available and that they can attach it again. Do not guess, recall or describe what it contained.`,
+      ].join('\n')
+    : null;
+  if (!usable.length) {
+    result.text = expiredNotice;
+    return result;
+  }
 
   const imported = await alreadyImportedIds(sb, userId, usable);
   const qs = terms(opts.question || '');
@@ -178,7 +203,10 @@ export async function buildChatDocumentContext(
       : 'Figures in this document are NOT part of the user\'s committed transactions unless they were imported separately.';
     blocks.push(`Document: "${name}"\n${coverage}\n${importNote}\n${BEGIN}\n${body}\n${END}`);
   }
-  if (!blocks.length) return result;
+  if (!blocks.length) {
+    result.text = expiredNotice;
+    return result;
+  }
 
   result.text = [
     'USER-UPLOADED DOCUMENTS (attached for discussion; not imported).',
@@ -186,6 +214,7 @@ export async function buildChatDocumentContext(
     'Cite pages only with the [p.N] labels shown; never invent page numbers. Keep document figures separate from committed transaction data.',
     '',
     blocks.join('\n\n'),
+    ...(expiredNotice ? ['', expiredNotice] : []),
   ].join('\n');
   return result;
 }

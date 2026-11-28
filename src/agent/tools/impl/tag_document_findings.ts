@@ -24,7 +24,7 @@ export const inputSchema = z.object({
 const provenance = z.enum(['verified_customer', 'protected_unverified', 'automatic', 'needs_review', 'unknown']);
 
 export const outputSchema = z.object({
-  status: z.enum(['ok', 'partial_extraction', 'no_amount_lines', 'document_not_ready', 'document_unavailable', 'no_documents_in_conversation', 'query_error']),
+  status: z.enum(['ok', 'partial_extraction', 'no_amount_lines', 'document_not_ready', 'document_unavailable', 'document_expired', 'no_documents_in_conversation', 'query_error']),
   documents: z.array(z.object({
     documentId: z.string(),
     name: z.string(),

@@ -21,7 +21,7 @@ const IMPORT_DOC = 'a0a0a0a0-0000-4000-8000-000000000001';
 function db(): Record<string, Row[]> {
   return {
     user_documents: [
-      { id: CHAT, user_id: A, purpose: 'chat_document', status: 'ready', original_name: 'private-lease-name.pdf', extracted_data: { page_texts: [{ page: 1, text: 'Rent is $1,850 per month.' }] } },
+      { id: CHAT, user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'ready', original_name: 'private-lease-name.pdf', extracted_data: { page_texts: [{ page: 1, text: 'Rent is $1,850 per month.' }] } },
       { id: IMPORT_DOC, user_id: A, purpose: 'import', status: 'ready', original_name: 'stmt.pdf', mime_type: 'application/pdf', ocr_text_length: 10, ocr_text_hash: 'h' },
     ],
     imports: [{ id: 'imp', user_id: A, document_id: IMPORT_DOC, status: 'completed', created_at: '2026-11-01', statement_breakdown_json: { statement_meta: { issuer: 'Owner Bank' } } }],

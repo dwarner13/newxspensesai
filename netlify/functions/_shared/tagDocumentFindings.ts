@@ -37,6 +37,7 @@ export type FindingsStatus =
   | 'no_amount_lines'
   | 'document_not_ready'
   | 'document_unavailable'
+  | 'document_expired' // owner 2026-11-27: chat-document text is readable for 72 h at most
   | 'no_documents_in_conversation'
   | 'query_error';
 
@@ -165,10 +166,15 @@ export async function getTagDocumentFindings(
   } catch {
     return { ...base, status: 'query_error', skipped };
   }
-  skipped.push(...ctx.skipped.map((s) => ({ documentId: s.id, reason: s.reason === 'not_ready' ? 'document_not_ready' : s.reason === 'no_text' ? 'no_readable_text' : 'document_unavailable' })));
+  skipped.push(...ctx.skipped.map((s) => ({
+    documentId: s.id,
+    reason: s.reason === 'not_ready' ? 'document_not_ready' : s.reason === 'no_text' ? 'no_readable_text' : s.reason === 'expired' ? 'document_expired' : 'document_unavailable',
+  })));
   if (!ctx.text || !ctx.documents.length) {
     const anyNotReady = ctx.skipped.some((s) => s.reason === 'not_ready');
-    return { ...base, status: anyNotReady ? 'document_not_ready' : 'document_unavailable', skipped };
+    const allExpired = ctx.skipped.length > 0 && ctx.skipped.every((s) => s.reason === 'expired');
+    // No excerpts are returned for expired documents: their text is never read.
+    return { ...base, status: anyNotReady ? 'document_not_ready' : allExpired ? 'document_expired' : 'document_unavailable', skipped };
   }
 
   const documents = ctx.documents.map((d) => ({
