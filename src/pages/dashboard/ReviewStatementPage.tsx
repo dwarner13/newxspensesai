@@ -7,6 +7,7 @@
  * When gate passes (reconciled: true), the Import button unlocks.
  */
 
+import { approveStatement, commitApproved, getReadiness } from '@/lib/importApproval';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
@@ -267,24 +268,32 @@ export default function ReviewStatementPage() {
     setCommitting(true);
     setCommitError(null);
     try {
-      // First approve
-      await fetch('/.netlify/functions/approve-import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${session.access_token}` },
-        body: JSON.stringify({ importId }),
-      });
-      // Then commit
-      const res = await fetch('/.netlify/functions/commit-import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-id': userId || '', 'Authorization': `Bearer ${session.access_token}` },
-        body: JSON.stringify({ importId }),
-      });
-      const data = await res.json().catch(() => null);
-      if (data?.idempotent === true || data?.error === 'already_committed') {
+      // Shared import approval (owner GO 2026-11-28; plan §8.9 C5): after the customer's edits the server
+      // re-evaluates; only a statement that is now ready is approved (the customer's click here is the
+      // approval of exactly this evaluation), then committed. A statement that is still held shows the
+      // server's hold sentence.
+      const token = session.access_token as string;
+      const read = await getReadiness(importId, token);
+      if (read.kind !== 'ok') { setCommitError("Couldn't check this statement right now, so nothing was added. Please try again."); return; }
+      const { readiness, hold } = read.item;
+      if (readiness.state !== 'ready') {
+        setCommitError(hold?.sentence ?? "This statement still needs your review, so nothing was added.");
+        return;
+      }
+      const approval = await approveStatement({ importId, evaluationId: readiness.evaluationId, rowsFingerprint: readiness.rowsFingerprint }, token);
+      if (approval.kind === 'already_committed') { setAlreadyImported(true); return; }
+      if (approval.kind !== 'approved') {
+        setCommitError(approval.kind === 'stale'
+          ? "This statement changed since you opened it. Check it again, then add it."
+          : "This statement couldn't be approved, so nothing was added. Please try again.");
+        return;
+      }
+      const commit = await commitApproved(importId, token);
+      if (commit.kind === 'already_committed') {
         // Committed earlier: nothing was imported again.
         setAlreadyImported(true);
-      } else if (res.ok && (data?.ok || data?.success) && typeof data?.insertedCount === 'number') {
-        setCommittedCount(data.insertedCount);
+      } else if (commit.kind === 'committed' && typeof commit.insertedCount === 'number') {
+        setCommittedCount(commit.insertedCount);
         setCommitted(true);
         setTimeout(() => navigate(`/dashboard/transactions?import_id=${importId}`), 2000);
       } else {

@@ -16,11 +16,19 @@ describe('ReviewStatementPage — already imported and honest results', () => {
   });
 
   it('an already-committed server answer (idempotent / 409) is shown as already imported', () => {
-    expect(page).toMatch(/if \(data\?\.idempotent === true \|\| data\?\.error === 'already_committed'\) \{\s*\/\/[^\n]*\n\s*setAlreadyImported\(true\);/);
+    // Shared import approval (2026-11-28): commit-import is reached through approve-statement.
+    expect(page).toMatch(/if \(commit\.kind === 'already_committed'\) \{\s*\/\/[^\n]*\n\s*setAlreadyImported\(true\);/);
+    expect(page).toMatch(/if \(approval\.kind === 'already_committed'\) \{ setAlreadyImported\(true\); return; \}/);
+  });
+
+  it('commits only after approve-statement accepted exactly the evaluation it read', () => {
+    expect(page).toMatch(/approveStatement\(\{ importId, evaluationId: readiness\.evaluationId, rowsFingerprint: readiness\.rowsFingerprint \}, token\)/);
+    expect(page).toMatch(/if \(readiness\.state !== 'ready'\) \{\s*setCommitError\(hold\?\.sentence/);
+    expect(page).not.toMatch(/functions\/approve-import/);
   });
 
   it('success shows the server insertedCount, never the on-screen row count', () => {
-    expect(page).toMatch(/typeof data\?\.insertedCount === 'number'\) \{\s*setCommittedCount\(data\.insertedCount\);/);
+    expect(page).toMatch(/commit\.kind === 'committed' && typeof commit\.insertedCount === 'number'\) \{\s*setCommittedCount\(commit\.insertedCount\);/);
     expect(page).not.toMatch(/Imported \{rows\.length\} transactions/);
   });
 
