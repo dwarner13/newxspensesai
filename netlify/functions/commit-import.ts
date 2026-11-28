@@ -824,6 +824,8 @@ async function runReconciliationGate(
 ): Promise<{
   gated: boolean;
   reason: string;
+  /** independent | same_source | limited | failed (absent on other early holds). */
+  verification?: 'independent' | 'same_source' | 'limited' | 'failed';
   details?: {
     bank_total_deducted: number;
     bank_total_added: number;
@@ -899,10 +901,18 @@ async function runReconciliationGate(
       }
     }
     console.warn('[CommitImport][Gate] HELD — no statementTotals and no attested balances', { importId });
-    return { gated: true, reason: 'no_statement_totals' };
+    return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
   }
 
   const totalsObj = stmtTotals as Record<string, unknown>;
+  // Batch 1 (owner 2026-11-28): a total that is not printed is null (normalize records only figures
+  // found in the statement's own text), never 0. Without BOTH printed totals there is nothing
+  // independent to compare against: limited verification, held, never reported as reconciled.
+  const absent = (v: unknown) => v === null || v === undefined;
+  if (absent(totalsObj.totalDeducted) || absent(totalsObj.totalAdded)) {
+    console.warn('[CommitImport][Gate] HELD — printed totals not found on the statement (limited verification)', { importId });
+    return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
+  }
   const bankDeducted = Number(totalsObj.totalDeducted);
   const bankAdded = Number(totalsObj.totalAdded);
 
@@ -948,10 +958,20 @@ async function runReconciliationGate(
   });
 
   const failed = deltaDeducted > TOLERANCE || deltaAdded > TOLERANCE;
+  // Recorded separately from the gate decision (owner: keep extraction accuracy, independent
+  // verification and import readiness apart). 'independent' only when the printed totals came from a
+  // different channel than the rows (AR-1c §C5); totals read by the same reader as the rows are
+  // 'same_source', never called independent.
+  const check = (sbd as Record<string, unknown>)?.printedTotalsCheck as { rowsSource?: string } | undefined;
+  const totalsChannel = source === 'claude_vision' ? 'claude_vision' : 'ocr_text';
+  const verification = failed
+    ? 'failed'
+    : check?.rowsSource && check.rowsSource !== totalsChannel ? 'independent' : 'same_source';
 
   return {
     gated: failed,
     reason: failed ? 'reconciliation_failed' : 'reconciled',
+    verification,
     details: {
       bank_total_deducted: bankDeducted,
       bank_total_added: bankAdded,
@@ -1679,7 +1699,13 @@ export const handler: Handler = async (event, context) => {
           ok: false,
           success: false,
           error: 'reconciliation_failed',
-          message: 'Row totals do not match printed statement totals. Import marked parsed_unreconciled.',
+          // Batch 1: the precise hold reason and verification state are reported separately; a
+          // statement without printed totals is never described as a mismatch.
+          reason: gateResult.reason,
+          verification: gateResult.verification ?? null,
+          message: gateResult.reason === 'no_statement_totals'
+            ? "We couldn't check this statement against printed totals because none were found on it, so it wasn't imported."
+            : 'Row totals do not match printed statement totals. Import marked parsed_unreconciled.',
           importId,
           status: 'parsed_unreconciled',
           reconciliation: gateResult.details,
@@ -1687,8 +1713,23 @@ export const handler: Handler = async (event, context) => {
       };
     }
 
+    // Batch 1: record HOW the statement was verified ('independent' or 'same_source'), kept apart from
+    // the gate decision. Best effort: it describes the evidence and never changes whether to commit.
+    if (gateResult.verification) {
+      try {
+        const { data: vRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userIdText).maybeSingle();
+        const vSbd = vRow?.statement_breakdown_json && typeof vRow.statement_breakdown_json === 'object' ? vRow.statement_breakdown_json : {};
+        await sb.from('imports')
+          .update({ statement_breakdown_json: { ...vSbd, reconciliationVerification: { state: gateResult.verification, reason: gateResult.reason, recordedAt: new Date().toISOString() } } })
+          .eq('id', importId)
+          .eq('user_id', userIdText);
+      } catch (vErr: unknown) {
+        console.warn('[CommitImport][Gate] could not record the verification state (non-blocking)', { importId, error: vErr instanceof Error ? vErr.message : String(vErr) });
+      }
+    }
+
     // The unique constraint on transactions table will prevent duplicates
-    console.log('[CommitImport] Inserting transactions into final table', { 
+    console.log('[CommitImport] Inserting transactions into final table', {
       count: transactionsToInsert.length,
       user_id: userIdText,
       import_id: importId,

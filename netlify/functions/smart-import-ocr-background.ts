@@ -27,6 +27,7 @@ import { logUserEvent, recalcFluency } from '../../src/lib/ai/userActivity.js';
 import { extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
+import { parseClaudeVisionReply } from './_shared/visionReply.js';
 import {
   ocrPageImage,
   retryOcrPageFallback,
@@ -148,6 +149,8 @@ export type ClaudeVisionFailure =
   | 'api_error'
   | 'output_limit_reached'
   | 'unreadable_response'
+  | 'ambiguous_response'
+  | 'schema_invalid'
   | 'no_transactions_array'
   | 'error';
 
@@ -158,6 +161,8 @@ export type ClaudeVisionOutcome = {
   outputTokens?: number;
   /** Set whenever result is null: why Claude Vision produced nothing usable. */
   failure?: ClaudeVisionFailure;
+  /** 'recovered_from_prose' when the single JSON answer was surrounded by text. */
+  parseNote?: 'clean' | 'recovered_from_prose';
 };
 
 /** Pre-flight limits check (pure). Returns the failure reason, or null when the file may be sent. */
@@ -245,18 +250,14 @@ export async function runClaudeVisionExtraction(
       return fail(stopFailure, { inputTokens, outputTokens });
     }
     const rawJson = data?.content?.[0]?.text ?? '';
-    const cleaned = rawJson.replace(/^```[\w]*\n?/m, '').replace(/```$/m, '').trim();
-    let parsed: any;
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      console.warn('[Vision] response was not valid JSON', { docId, durationMs });
-      return fail('unreadable_response', { inputTokens, outputTokens });
+    // Batch 1 (owner 2026-11-28): strict parse + schema. Prose around a single JSON answer is
+    // tolerated and recorded; ambiguous or incomplete replies are rejected whole.
+    const reply = parseClaudeVisionReply(rawJson);
+    if (!reply.ok) {
+      console.warn('[Vision] reply rejected', { docId, failure: reply.failure, detail: reply.detail ?? null, durationMs });
+      return fail(reply.failure, { inputTokens, outputTokens });
     }
-    if (!parsed || !Array.isArray(parsed.transactions)) {
-      console.warn('[Vision] Response missing transactions array', { docId, durationMs });
-      return fail('no_transactions_array', { inputTokens, outputTokens });
-    }
+    const parsed = reply.result;
     console.log('[Vision] extraction succeeded', {
       docId,
       transactionCount: parsed.transactions.length,
@@ -266,7 +267,7 @@ export async function runClaudeVisionExtraction(
       inputTokens,
       outputTokens,
     });
-    return { result: parsed, durationMs, inputTokens, outputTokens };
+    return { result: parsed, durationMs, inputTokens, outputTokens, parseNote: reply.parseNote };
   } catch (err: any) {
     const durationMs = Date.now() - startMs;
     const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
@@ -3993,6 +3994,7 @@ export const handler: Handler = async (event, context) => {
           outputTokens: visionOutcome.outputTokens,
           extractedAt: new Date().toISOString(),
           ocrFailed: false,
+          parseNote: visionOutcome.parseNote ?? 'clean',
         };
         console.log('[Vision] Merged Vision result into extracted_data (OCR+Vision success)', {
           docId,
