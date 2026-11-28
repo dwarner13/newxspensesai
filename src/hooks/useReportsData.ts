@@ -26,6 +26,8 @@ export interface StatementSummary {
   totalIncome: number | null;
   /** Server "Money in — purpose not confirmed" for this statement (owner O-C7-1); null when not served. */
   unconfirmedMoneyIn: number | null;
+  /** Server income suggested by category, not confirmed (owner AR-1c two-tier); null when not served. */
+  incomeSuggested: number | null;
   /** First / last TRANSACTION dates in the statement (G5: not the printed statement period). */
   earliestDate: string | null;
   latestDate: string | null;
@@ -121,6 +123,7 @@ export function useReportsData(): ReportsData {
         totalSpent: p ? p.actualSpending : null,
         totalIncome: p ? p.actualIncome : null,
         unconfirmedMoneyIn: p && typeof p.unconfirmedMoneyIn === 'number' ? p.unconfirmedMoneyIn : null,
+        incomeSuggested: p && typeof p.incomeSuggested === 'number' ? p.incomeSuggested : null,
         earliestDate: p?.periodStart ?? null,
         latestDate: p?.periodEnd ?? null,
       };

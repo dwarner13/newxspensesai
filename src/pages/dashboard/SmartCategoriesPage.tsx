@@ -17,6 +17,7 @@ import { useFinancialSummary } from '@/hooks/useFinancialSummary';
 import { allTimeRange } from '@/lib/financialSummary';
 import { hasFigures, formatMoney } from '@/components/finance/FinancialState';
 import { FINANCIAL_LABELS } from '@/lib/financialLabels';
+import { SuggestedIncomeLine } from '@/components/finance/SuggestedIncome';
 import { categoryTrend, insightText } from '@/lib/insightWording';
 import { classifyCashFlow } from '@/shared/financial-taxonomy';
 import { FinancialStateNotice } from '@/components/finance/FinancialState';
@@ -791,6 +792,7 @@ const SmartCategoriesPage: React.FC = () => {
               <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
                 <div className="text-[11px] text-slate-400">{FINANCIAL_LABELS.actualIncome}</div>
                 <div className="mt-1 text-sm font-semibold text-emerald-300">{primeSum ? formatMoney(primeSum.labels.actualIncome.amount, pageCurrency) : '-'}</div>
+                <SuggestedIncomeLine summary={primeSum} currency={pageCurrency} fontSize={11} />
               </div>
               <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
                 <div className="text-[11px] text-slate-400">{FINANCIAL_LABELS.netCashFlow}</div>

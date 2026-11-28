@@ -14,6 +14,7 @@ import { useFinancialSummary } from "@/hooks/useFinancialSummary";
 import { allTimeRange, type FinancialSummary } from "@/lib/financialSummary";
 import { hasFigures, formatMoney } from "@/components/finance/FinancialState";
 import { FINANCIAL_LABELS } from "@/lib/financialLabels";
+import { suggestedIncomeText } from "@/components/finance/SuggestedIncome";
 import { insightText, spendingClaim, needsReviewText, POSSIBLE_BUSINESS_EXPENSES_TEXT } from "@/lib/insightWording";
 import { classifyCashFlow } from "@/shared/financial-taxonomy";
 
@@ -137,6 +138,8 @@ export function buildSummaryText(d: PrimeBriefingData): string {
   const money = (n: number) => formatMoney(n, d.currency);
   const parts: string[] = [];
   parts.push(`Across ${d.statementCount} statement${d.statementCount !== 1 ? "s" : ""}: ${FINANCIAL_LABELS.actualSpending} ${money(d.totalSpent)}, ${FINANCIAL_LABELS.actualIncome} ${money(d.totalIncome)}, ${FINANCIAL_LABELS.netCashFlow} ${d.netCashFlow > 0 ? "+" : ""}${money(d.netCashFlow)}.`);
+  const suggested = suggestedIncomeText(d.summary, d.currency);
+  if (suggested) parts.push(`${suggested}.`);
   if (d.summary.dataQuality && d.summary.dataQuality.statementCoverage !== "complete") parts.push(d.summary.dataQuality.totalsLabel);
   if (d.topCategoryText) parts.push(d.topCategoryText);
   if (d.spendingClaimText) parts.push(d.spendingClaimText);

@@ -14,6 +14,7 @@ import { useTypewriter } from "../PrimeChatV2/useTypewriter";
 import { CrystalCopilotPanel } from "./CrystalCopilotPanel";
 import { FinancialStateNotice, formatMoney } from "@/components/finance/FinancialState";
 import { FINANCIAL_LABELS } from "@/lib/financialLabels";
+import { suggestedIncomeText } from "@/components/finance/SuggestedIncome";
 import { POSSIBLE_BUSINESS_EXPENSES_TEXT } from "@/lib/insightWording";
 
 export default function MyFinancialStoryV2() {
@@ -119,7 +120,7 @@ export default function MyFinancialStoryV2() {
               { label: FINANCIAL_LABELS.deposits, value: formatMoney(sum.labels.deposits.amount, cur), color: "#34d399", sub: `${sum.labels.deposits.count ?? 0} transactions` },
               { label: FINANCIAL_LABELS.withdrawals, value: formatMoney(sum.labels.withdrawals.amount, cur), color: "#f87171", sub: `${sum.labels.withdrawals.count ?? 0} transactions` },
               { label: FINANCIAL_LABELS.netCashFlow, value: `${sum.labels.netCashFlow.amount > 0 ? "+" : ""}${formatMoney(sum.labels.netCashFlow.amount, cur)}`, color: sum.labels.netCashFlow.amount >= 0 ? "#34d399" : "#fb923c", sub: "Deposits minus withdrawals" },
-              { label: FINANCIAL_LABELS.actualIncome, value: formatMoney(sum.labels.actualIncome.amount, cur), color: "#34d399", sub: "Excludes transfers and refunds" },
+              { label: FINANCIAL_LABELS.actualIncome, value: formatMoney(sum.labels.actualIncome.amount, cur), color: "#34d399", sub: suggestedIncomeText(sum, cur) ?? "Excludes transfers and refunds" },
               { label: FINANCIAL_LABELS.actualSpending, value: formatMoney(sum.labels.actualSpending.amount, cur), color: "#f87171", sub: "Excludes transfers, debt and savings" },
               { label: FINANCIAL_LABELS.possibleBusinessExpenses, value: formatMoney(sum.possibleBusinessExpenses.amount, cur), color: THEME.accent, sub: `${sum.possibleBusinessExpenses.count} transaction${sum.possibleBusinessExpenses.count === 1 ? "" : "s"} \u00b7 requires review by your accountant` },
             ].map((s, i) => (

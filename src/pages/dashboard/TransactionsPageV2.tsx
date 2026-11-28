@@ -33,6 +33,7 @@ import { useFinancialSummary } from '@/hooks/useFinancialSummary';
 import { allTimeRange, yearRange, type SummaryRequest } from '@/lib/financialSummary';
 import { FinancialStateNotice, hasFigures, formatMoney } from '@/components/finance/FinancialState';
 import { FINANCIAL_LABELS } from '@/lib/financialLabels';
+import { suggestedIncomeText } from '@/components/finance/SuggestedIncome';
 import { classifyCashFlow } from '@/shared/financial-taxonomy';
 import { needsReviewText } from '@/lib/insightWording';
 
@@ -1113,7 +1114,7 @@ export default function TransactionsPageV2() {
               <>
                 <div className="flex flex-wrap gap-x-6 gap-y-1 text-[14px] text-slate-300">
                   <span>{FINANCIAL_LABELS.netCashFlow} <strong className={`tabular-nums ${sum.labels.netCashFlow.amount >= 0 ? 'text-emerald-300' : 'text-amber-300'}`}>{sum.labels.netCashFlow.amount > 0 ? '+' : ''}{formatMoney(sum.labels.netCashFlow.amount, sum.scope.currency)}</strong></span>
-                  <span>{FINANCIAL_LABELS.actualIncome} <strong className="text-white tabular-nums">{formatMoney(sum.labels.actualIncome.amount, sum.scope.currency)}</strong></span>
+                  <span>{FINANCIAL_LABELS.actualIncome} <strong className="text-white tabular-nums">{formatMoney(sum.labels.actualIncome.amount, sum.scope.currency)}</strong>{suggestedIncomeText(sum, sum.scope.currency) ? <span className="text-slate-400"> ({suggestedIncomeText(sum, sum.scope.currency)})</span> : null}</span>
                   <span>{FINANCIAL_LABELS.actualSpending} <strong className="text-white tabular-nums">{formatMoney(sum.labels.actualSpending.amount, sum.scope.currency)}</strong></span>
                 </div>
                 {sum.spendingByCategory.length > 0 && (

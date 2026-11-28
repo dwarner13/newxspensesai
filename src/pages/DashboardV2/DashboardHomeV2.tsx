@@ -16,6 +16,7 @@ import { CompactScoreRing } from "../XspenseScore/ScoreRing";
 import { WithXspenseScore } from "../XspenseScore/WithXspenseScore";
 import toast from "react-hot-toast";
 import { FinancialStateNotice, formatMoney } from "@/components/finance/FinancialState";
+import { suggestedIncomeText } from "@/components/finance/SuggestedIncome";
 import { FINANCIAL_LABELS } from "@/lib/financialLabels";
 import { insightText, spendingClaim, needsReviewText } from "@/lib/insightWording";
 
@@ -196,7 +197,7 @@ export default function DashboardHomeV2() {
               : `${FINANCIAL_LABELS.netCashFlow}: ${sum.labels.netCashFlow.amount > 0 ? "+" : ""}${formatMoney(sum.labels.netCashFlow.amount, cur)}`}
             body={!sum
               ? "Upload statements to see your financial overview."
-              : `${FINANCIAL_LABELS.actualIncome} ${formatMoney(sum.labels.actualIncome.amount, cur)} \u00b7 ${FINANCIAL_LABELS.actualSpending} ${formatMoney(sum.labels.actualSpending.amount, cur)}.${topCat ? ` ${insightText(topCat, sum.wording) ?? ""}` : ""}`}
+              : `${FINANCIAL_LABELS.actualIncome} ${formatMoney(sum.labels.actualIncome.amount, cur)}${suggestedIncomeText(sum, cur) ? ` (${suggestedIncomeText(sum, cur)})` : ""} \u00b7 ${FINANCIAL_LABELS.actualSpending} ${formatMoney(sum.labels.actualSpending.amount, cur)}.${topCat ? ` ${insightText(topCat, sum.wording) ?? ""}` : ""}`}
             cta="Open Full Briefing"
             onCtaClick={() => setIsPrimeBriefingOpen(true)}
           />

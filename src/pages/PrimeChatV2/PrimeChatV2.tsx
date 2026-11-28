@@ -29,6 +29,7 @@ import {
   buildThoughtsText,
 } from "./usePrimeBriefingData";
 import { FINANCIAL_LABELS } from "@/lib/financialLabels";
+import { suggestedIncomeText } from "@/components/finance/SuggestedIncome";
 import { formatMoney } from "@/components/finance/FinancialState";
 import type { ChatMessage } from "@/hooks/usePrimeChat";
 import { ConfirmationCard } from "@/components/chat/ConfirmationCard";
@@ -1046,7 +1047,7 @@ export function PrimeChatV2Content({ onClose }: PrimeChatV2ContentProps) {
               </div>
               <div style={{ fontSize: 11, color: THEME.textMuted }}>
                 {data.summary
-                  ? <>{FINANCIAL_LABELS.actualIncome} {formatMoney(data.totalIncome, data.currency)} · {FINANCIAL_LABELS.actualSpending} {formatMoney(data.totalSpent, data.currency)} · {data.transactionCount} transactions</>
+                  ? <>{FINANCIAL_LABELS.actualIncome} {formatMoney(data.totalIncome, data.currency)}{suggestedIncomeText(data.summary, data.currency) ? ` (${suggestedIncomeText(data.summary, data.currency)})` : ''} · {FINANCIAL_LABELS.actualSpending} {formatMoney(data.totalSpent, data.currency)} · {data.transactionCount} transactions</>
                   : 'Figures unavailable right now'}
               </div>
             </div>
