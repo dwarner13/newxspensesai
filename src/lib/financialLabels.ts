@@ -9,6 +9,8 @@ export const FINANCIAL_LABELS = {
   actualIncome: 'Actual Income',
   actualSpending: 'Actual Spending',
   refunds: 'Refunds',
+  // Owner O-C7-1 (2026-11-27): included in Deposits; never income, refunds or transfers.
+  unconfirmedMoneyIn: 'Money in — purpose not confirmed',
   netExcludingTransfersAndSavings: 'Net Excluding Transfers and Savings',
   possibleBusinessExpenses: 'Possible business expenses',
   possibleBusinessExpensesSub: 'Needs your review (not a tax decision)',
@@ -20,6 +22,7 @@ export const FINANCIAL_LABEL_HELP = {
   deposits: 'Every amount that came into your accounts.',
   withdrawals: 'Every amount that left your accounts.',
   netCashFlow: 'Deposits minus withdrawals.',
-  actualIncome: 'Pay, business and other income. Excludes transfers in, refunds and card or loan payments received.',
+  actualIncome: 'Confirmed income only: pay, business and other income. Excludes transfers in, refunds, card or loan payments received, and money in whose purpose is not confirmed.',
+  unconfirmedMoneyIn: 'Money that came in but whose purpose is not confirmed yet (for example an e-Transfer or an uncategorized deposit). It is part of Deposits, and is not counted as income, a refund or a transfer until you or Tag confirm it.',
   actualSpending: 'Everyday spending. Excludes transfers, cash withdrawals, debt payments (including mortgage) and savings.',
 } as const;

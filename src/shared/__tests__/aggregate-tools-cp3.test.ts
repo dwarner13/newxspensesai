@@ -136,6 +136,7 @@ describe('cash_flow_summary — authoritative period aggregate', () => {
     expect(r.queryStatus).toBe('verified');
     expect(r.cents).toEqual({
       income: 302500, refunds: 0,                // 3000 + |−25|
+      unconfirmedInflow: 0,          // AR-1c §C7: none in this fixture
       spending: 21099,               // 120.55 + 80.45 + 0 + 9.99
       transferIn: 50000,
       transferOut: 45500,            // 400 + 40 ATM + 15 Points Redemption

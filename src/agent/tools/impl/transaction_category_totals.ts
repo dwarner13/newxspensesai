@@ -25,7 +25,7 @@ export const inputSchema = z.object({
 });
 
 const PURPOSES = [
-  'income', 'spending', 'transfer_in', 'debt_repayment_in', 'transfer_out', 'debt_payment',
+  'income', 'refund', 'unconfirmed_inflow', 'spending', 'transfer_in', 'debt_repayment_in', 'transfer_out', 'debt_payment',
   'savings_investment', 'other_non_spend', 'classification_conflict',
 ] as const;
 type Purpose = typeof PURPOSES[number];
@@ -128,6 +128,7 @@ export function toCategoryTotalsOutput(input: Input, agg: PeriodAggregate): Outp
   let last: string | null = null;
   for (const e of entries) {
     const bucket = totalsByPurpose[e.purpose as Purpose];
+    if (!bucket) throw new Error(`transaction_category_totals: unhandled purpose ${e.purpose}`); // fail loudly, never mis-total
     bucket.totalCents += e.totalCents;
     bucket.count += e.count;
     grandCents += e.totalCents;

@@ -174,6 +174,7 @@ describe('buildPeriodAggregate', () => {
   it('buckets: income excludes transfer-in; spending excludes transfers, debt, savings, other non-spend and conflicts', () => {
     expect(agg.cents).toEqual({
       income: 302500, refunds: 0,                 // 3000 (Employment Income inflow) + |−25| (negative inflow, unchanged rule)
+      unconfirmedInflow: 0,           // AR-1c §C7: no inflow in this fixture lacks a confirmed purpose
       spending: 20100,                // 120.55 + 80.45 + 0
       transferIn: 57000,              // 500 Transfers + 70 E-Transfer subcategory
       transferOut: 44000,             // 400 Transfers + 40 ATM Withdrawal subcategory (canonically a transfer)
@@ -216,7 +217,7 @@ describe('buildPeriodAggregate', () => {
     expect(c.totalInflow).toBe(c.income + c.transferIn);
     expect(c.totalOutflow).toBe(c.spending + c.transferOut + c.debtPayments + c.savingsInvestment + c.otherNonSpend + c.classificationConflict);
     expect(agg.counts).toEqual({
-      included: 16, income: 2, refunds: 0, spending: 3, transferIn: 2, transferOut: 2,
+      included: 16, income: 2, refunds: 0, unconfirmedInflow: 0, spending: 3, transferIn: 2, transferOut: 2,
       debtPayments: 2, debtRepaymentsIn: 0, savingsInvestment: 2, otherNonSpend: 0, classificationConflict: 3,
     });
   });

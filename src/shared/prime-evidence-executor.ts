@@ -782,6 +782,8 @@ const RAW_CATEGORY_GRAND_TOTAL_LABEL =
 /** Model-facing names for the classified purposes (V1-A CP3). */
 const PURPOSE_LABEL: Readonly<Record<string, string>> = {
   income: 'Income (excluding transfers in)',
+  refund: 'Refunds (money back on spending categories)',
+  unconfirmed_inflow: 'Money in, purpose not confirmed (not income)',
   spending: 'Ordinary spending',
   transfer_in: 'Transfers in',
   debt_repayment_in: 'Card/loan payments received (internal, not income)',
