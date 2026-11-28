@@ -42,6 +42,10 @@ let storageFiles: Record<string, Buffer> = {};
 let removedPaths: string[] = [];
 let statusMarks: Array<{ docId: string; status: string }> = [];
 let noPurposeColumn = false;
+/** Simulates a unique(upload_hash) constraint on user_documents (the live schema may have one; not in git). */
+let uniqueUploadHash = false;
+/** One-shot: the next user_documents select by upload_hash sees nothing (a concurrent request inserts after it). */
+let hideNextUploadHashSelect = false;
 // E8: response of the claim_chat_document_upload RPC (null data + error = migration not applied)
 let quotaResponse: { data: unknown; error: unknown } = { data: { allowed: true }, error: null };
 let rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
@@ -87,11 +91,21 @@ function query(table: string) {
         return { data: null, error: { code: 'PGRST204', message: "Could not find the 'purpose' column of 'user_documents' in the schema cache" } };
       }
     }
+    if (hideNextUploadHashSelect && op === 'select' && table === 'user_documents' && filters.some(([k]) => k === 'upload_hash')) {
+      hideNextUploadHashSelect = false;
+      return { data: [], error: null, count: 0 };
+    }
     const rows = matches();
     if (op === 'update') { rows.forEach((r) => Object.assign(r, payload)); return { data: rows, error: null }; }
     if (op === 'delete') { db[table] = (db[table] || []).filter((r) => !rows.includes(r)); return { data: rows, error: null }; }
     if (op === 'insert' || op === 'upsert') {
       const list = Array.isArray(payload) ? payload : [payload];
+      if (uniqueUploadHash && table === 'user_documents') {
+        const clash = list.some((p) => (p as Row)?.upload_hash && (db[table] || []).some((r) => r.upload_hash === (p as Row).upload_hash));
+        // Neutral constraint name on purpose: a message containing "upload_hash" is caught earlier by the
+        // handler's missing-column fallback (it also inserts a fresh row). This exercises the race path.
+        if (clash) return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "user_documents_dedupe_key"' } };
+      }
       const inserted = list.map((p, i) => ({ id: (p as Row)?.id ?? `${table}-${(db[table] || []).length + i + 1}`, ...(p as Row) }));
       (db[table] ||= []).push(...inserted);
       return { data: inserted, error: null };
@@ -216,6 +230,8 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a
 let logSpies: Array<ReturnType<typeof vi.spyOn>> = [];
 beforeEach(() => {
   seed();
+  uniqueUploadHash = false;
+  hideNextUploadHashSelect = false;
   dbCalls = []; fnCalls = []; storageFiles = {}; removedPaths = []; statusMarks = [];
   noPurposeColumn = false;
   quotaResponse = { data: { allowed: true }, error: null };
@@ -377,6 +393,39 @@ describe('smart-import-init — purpose is decided server-side', () => {
       expect(db.user_documents.length).toBe(before + 1);
       expect(created().id).not.toBe(old.id);
       expect(old.created_at).toBeNull();
+    });
+
+    // AI Architecture HQ gap: with a unique(upload_hash) constraint, the insert of an expired CSV's
+    // re-upload collides (23505). The race recovery must then insert a fresh row (no upload_hash),
+    // not fail, and must still reuse a raced row that IS inside the window.
+    it('unique(upload_hash) + expired CSV row → fresh row without upload_hash (no failure)', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      const oldCreatedAt = hoursAgo(73);
+      old.created_at = oldCreatedAt;
+      uniqueUploadHash = true;
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before + 1);
+      const fresh = created();
+      expect(fresh.id).not.toBe(old.id);
+      expect(fresh.upload_hash).toBeUndefined(); // duplicate-upload detection for it relies on content_hash
+      expect(String(fresh.storage_path).startsWith(`${USER_A}/${fresh.id}/`)).toBe(true);
+      expect(old.created_at).toBe(oldCreatedAt);
+    });
+
+    it('unique(upload_hash) + raced CSV row inside 72 h → that row is reused', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const raced = created();
+      raced.created_at = hoursAgo(1);
+      uniqueUploadHash = true;
+      hideNextUploadHashSelect = true; // the first lookup misses it (a concurrent request created it)
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before);
+      expect(r.json.status).toBe('reused');
     });
 
     it('isReusableExistingDocument: ownership AND retention are both required', () => {

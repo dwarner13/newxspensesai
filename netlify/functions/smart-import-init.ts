@@ -508,9 +508,13 @@ export const handler: Handler = async (event) => {
         .limit(1)
         .maybeSingle();
       if (racedDoc?.id) {
-        if (isOcrLikeMime(effectiveMime) || isOcrLikeFileName(fileName)) {
-          // Keep going so we insert a fresh row without upload_hash (fallback below),
-          // rather than reusing a raced OCR document.
+        const racedReusable = isReusableExistingDocument(racedDoc, userId) && effectivePurpose(racedDoc) === purpose;
+        if (isOcrLikeMime(effectiveMime) || isOcrLikeFileName(fileName) || !racedReusable) {
+          // Insert a fresh row without upload_hash rather than reusing the raced row when it is an OCR
+          // document, OR when the raced row may not be reused (U-A: original past the 72-hour window,
+          // not the user's folder, or another purpose). Otherwise a re-upload of the same CSV after
+          // 72 h would fail outright on a unique(upload_hash) constraint. Duplicate-upload detection for
+          // such a row then relies on content_hash; transaction de-duplication is downstream and unchanged.
           delete insertPayload.upload_hash;
           ({ data: insertedDoc, error: insertError } = await sb
             .from('user_documents')
