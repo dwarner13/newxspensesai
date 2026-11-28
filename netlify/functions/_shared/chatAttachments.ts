@@ -14,11 +14,14 @@
  * Nothing here reads or logs document text.
  */
 
+import { isOriginalWithinRetention } from '../../../src/shared/document-access';
+
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 export const MAX_ACTIVE_DOCUMENTS_PER_CONVERSATION = 10;
 
 export type ChatAttachmentRef = { document_id: string; name: string; mime: string | null; pages: number | null };
-export type ChatAttachmentStatus = 'processing' | 'ready' | 'unreadable' | 'removed';
+/** 'expired': owner 2026-11-27, a ready chat document's text is readable for 72 h at most (read-time). */
+export type ChatAttachmentStatus = 'processing' | 'ready' | 'unreadable' | 'removed' | 'expired';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Supabase service-role query builder
 type Sb = { from: (table: string) => any };
@@ -161,7 +164,7 @@ export async function resolveAttachmentStatuses(
   if (!userId || !ids.length) return [];
   const { data, error } = await sb
     .from('user_documents')
-    .select('id, user_id, purpose, status, pages_detected')
+    .select('id, user_id, purpose, status, pages_detected, created_at')
     .eq('user_id', userId)
     .in('id', ids);
   if (error) throw new Error('status_lookup_failed');
@@ -171,8 +174,10 @@ export async function resolveAttachmentStatuses(
     const r = byId.get(id);
     if (!r || r.purpose !== 'chat_document') return { document_id: id, status: 'removed' as const, pages: null };
     const s = String(r.status || '').toLowerCase();
-    const status: ChatAttachmentStatus =
+    const base: ChatAttachmentStatus =
       s === 'ready' ? 'ready' : s === 'purged' || s === 'deleted' ? 'removed' : s === 'rejected' || s === 'failed' ? 'unreadable' : 'processing';
+    // A ready document past the 72 h window is reported as 'expired' (fails closed on a missing date).
+    const status: ChatAttachmentStatus = base === 'ready' && !isOriginalWithinRetention(r.created_at ?? null) ? 'expired' : base;
     const pages = Number(r.pages_detected);
     return { document_id: id, status, pages: status === 'removed' ? null : Number.isInteger(pages) && pages > 0 ? pages : null };
   });

@@ -31,12 +31,12 @@ let db: Record<string, Row[]> = {};
 function seed() {
   db = {
     user_documents: [
-      { id: CHAT_READY, user_id: A, purpose: 'chat_document', status: 'ready', original_name: 'lease.pdf', mime_type: 'application/pdf', pages_detected: 3, ocr_text: 'SECRET TEXT' },
-      { id: CHAT_PROC, user_id: A, purpose: 'chat_document', status: 'ocr_processing', original_name: 'scan.png', mime_type: 'image/png' },
-      { id: CHAT_REJ, user_id: A, purpose: 'chat_document', status: 'rejected', original_name: 'bad.pdf', mime_type: 'application/pdf' },
-      { id: CHAT_PURGED, user_id: A, purpose: 'chat_document', status: 'purged', original_name: 'old.pdf', mime_type: 'application/pdf', pages_detected: 9 },
+      { id: CHAT_READY, user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'ready', original_name: 'lease.pdf', mime_type: 'application/pdf', pages_detected: 3, ocr_text: 'SECRET TEXT' },
+      { id: CHAT_PROC, user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'ocr_processing', original_name: 'scan.png', mime_type: 'image/png' },
+      { id: CHAT_REJ, user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'rejected', original_name: 'bad.pdf', mime_type: 'application/pdf' },
+      { id: CHAT_PURGED, user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'purged', original_name: 'old.pdf', mime_type: 'application/pdf', pages_detected: 9 },
       { id: IMPORT_DOC, user_id: A, purpose: 'import', status: 'ready', original_name: 'stmt.pdf' },
-      { id: CHAT_B, user_id: B, purpose: 'chat_document', status: 'ready', original_name: 'b-secret-name.pdf' },
+      { id: CHAT_B, user_id: B, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'ready', original_name: 'b-secret-name.pdf' },
     ],
     chat_messages: [],
   };
@@ -93,7 +93,7 @@ describe('attachment references on messages', () => {
   });
 
   it('caps at 10 per message', async () => {
-    for (let i = 10; i < 25; i++) db.user_documents.push({ id: d(i), user_id: A, purpose: 'chat_document', status: 'ready', original_name: `f${i}.pdf` });
+    for (let i = 10; i < 25; i++) db.user_documents.push({ id: d(i), user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'ready', original_name: `f${i}.pdf` });
     const refs = await lib.resolveAttachmentRefs(makeSb(), A, Array.from({ length: 15 }, (_, i) => d(i + 10)));
     expect(refs).toHaveLength(10);
   });
@@ -223,7 +223,7 @@ describe('follow-up questions keep document context (chat.ts buildAttachmentCont
   });
 
   it('several attachments across messages are all available, most recent first', async () => {
-    db.user_documents.push({ id: d(50), user_id: A, purpose: 'chat_document', status: 'ready', original_name: 'two.pdf', extracted_data: { page_texts: [{ page: 1, text: 'Second document text.' }] } });
+    db.user_documents.push({ id: d(50), user_id: A, purpose: 'chat_document', created_at: new Date().toISOString(), status: 'ready', original_name: 'two.pdf', extracted_data: { page_texts: [{ page: 1, text: 'Second document text.' }] } });
     withPages();
     db.chat_messages = [
       { session_id: S1, user_id: A, role: 'user', created_at: '2026-11-23T10:00:00Z', metadata: { attachments: [{ document_id: CHAT_READY }] } },

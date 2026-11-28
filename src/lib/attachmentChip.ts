@@ -32,6 +32,9 @@ export function chipPresentation(view: ChatAttachmentView, opts: { canRetry?: bo
       return { label: 'Ready', tone: 'ok', detail: pages, showRemove: true, showRetry: false };
     case 'removed':
       return { label: 'File removed', tone: 'muted', detail: null, showRemove: false, showRetry: false };
+    case 'expired':
+      // Placeholder wording; UI/UX Studio owns the final text (owner: 72 h maximum for document text).
+      return { label: 'Text no longer available', tone: 'muted', detail: null, showRemove: false, showRetry: false };
     case 'unreadable': {
       const reason = view.failureReason ?? null;
       if (reason === 'aborted') return null;
