@@ -73,10 +73,14 @@ export function containsBannedVerificationWord(text: string): boolean {
  */
 export function verificationHeadline(input: { state: ServerReadinessState; verification: ServerVerification }): string {
   const { state, verification } = input;
+  // Prime HQ review: a statement can reconcile and still be HELD for something else (evidence not
+  // verified, incomplete read, page coverage, currency). A held statement never gets a positive
+  // headline; the server's hold sentence is the primary line on its card.
+  if (state === 'held') return verification === 'failed' ? VERIFICATION_PHRASES.needsReview : VERIFICATION_PHRASES.couldNotCheck;
+  if (state === 'limited') return LIMITED_VERIFICATION.headline;
   if (verification === 'independent') return VERIFICATION_PHRASES.independent;
   if (verification === 'same_source') return VERIFICATION_PHRASES.sameSource;
   if (verification === 'failed') return VERIFICATION_PHRASES.needsReview;
-  if (verification === 'limited' && state === 'limited') return LIMITED_VERIFICATION.headline;
   return VERIFICATION_PHRASES.couldNotCheck;
 }
 

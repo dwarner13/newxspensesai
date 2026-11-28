@@ -18,6 +18,13 @@ describe('verification wording (§16A + plan §4)', () => {
     expect(verificationHeadline({ state: 'held', verification: null })).toBe("Couldn't check this statement");
   });
 
+  it('a held statement never gets a positive headline, even when its totals reconciled (Prime HQ)', () => {
+    expect(verificationHeadline({ state: 'held', verification: 'independent' })).toBe("Couldn't check this statement");
+    expect(verificationHeadline({ state: 'held', verification: 'same_source' })).toBe("Couldn't check this statement");
+    expect(verificationHeadline({ state: 'held', verification: 'independent' })).not.toBe(VERIFICATION_PHRASES.independent);
+    expect(verificationHeadline({ state: 'limited', verification: 'independent' })).toBe(LIMITED_VERIFICATION.headline);
+  });
+
   it('keeps the §16A phrases verbatim', () => {
     expect(VERIFICATION_PHRASES.independent).toBe("Totals match your statement's printed totals (checked against a separate reading)");
     expect(VERIFICATION_PHRASES.sameSource).toBe("Totals add up, but weren't checked against a separate reading");
