@@ -89,6 +89,12 @@ describe('printed versus calculated totals', () => {
     expect(c.has(442100)).toBe(false);
   });
 
+  it('an OCR misread of the thousands comma as ";" still counts (live benchmark: "Total debits : 1;070.12")', () => {
+    const ocrTail = ['153.52', '7,706.08', 'Total debits', ': 1;070.12', 'Total credits', 'CLOSING BALANCE', '1,176.20', '7,706.08'].join('\n');
+    const p = classifyTotalsProvenance({ totalDeducted: 1070.12, totalAdded: 1176.2 }, ocrTail);
+    expect(p.fields).toMatchObject({ totalDeducted: 'printed', totalAdded: 'printed' });
+  });
+
   it('a figure on the statement is printed; a figure the model computed is not', () => {
     const p = classifyTotalsProvenance({ totalDeducted: 18.51, totalAdded: 0, openingBalance: 900, closingBalance: 881.49 }, TEXT);
     // 18.51 appears only as a transaction amount, not as a total, but it is in the text. That

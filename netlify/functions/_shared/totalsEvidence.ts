@@ -35,9 +35,11 @@ export type FieldProvenance = 'printed' | 'not_in_text' | 'absent' | 'no_text';
 export function moneyCentsInText(text: string): Set<number> {
   const out = new Set<number>();
   const s = String(text || '');
-  // English: thousands with comma or nothing, '.' decimals.
-  for (const m of s.matchAll(/(?<![\d.,])\d{1,3}(?:,\d{3})+\.\d{2}(?!\d)|(?<![\d.,])\d+\.\d{2}(?!\d)/g)) {
-    out.add(Math.round(Number(m[0].replace(/,/g, '')) * 100));
+  // English: thousands with comma or nothing, '.' decimals. OCR of a scan can read the thousands comma
+  // as ';' (seen in the live benchmark: "1,070.12" read as "1;070.12"), so ';' is accepted there. That
+  // can only make a figure count as printed; the rows must still add up to it.
+  for (const m of s.matchAll(/(?<![\d.,;])\d{1,3}(?:[,;]\d{3})+\.\d{2}(?!\d)|(?<![\d.,;])\d+\.\d{2}(?!\d)/g)) {
+    out.add(Math.round(Number(m[0].replace(/[,;]/g, '')) * 100));
   }
   // French Canadian: space / no-break space (\s covers both Unicode spaces) / '.' thousands, ',' decimals.
   for (const m of s.matchAll(/(?<![\d.,])\d{1,3}(?:[\s.]\d{3})+,\d{2}(?!\d)|(?<![\d.,])\d+,\d{2}(?!\d)/g)) {
