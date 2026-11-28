@@ -14,6 +14,7 @@ import StatementProcessingOverlay, { StatementImportResult } from "@/components/
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
 import JSZip from "jszip";
 import { UploadPrivacyNotice } from "./UploadPrivacyNotice";
+import { countUploads, byteStatusLine, tagStatusLine, primeStatusLine, panelStatus } from "./uploadStatus";
 import { blocksReupload, liveImport, type ImportForDuplicateCheck } from "./duplicateRelease";
 
 function buildStatementLabel(filename: string): string {
@@ -935,9 +936,11 @@ export default function UploadPageV2() {
   };
 
   const hasHeld = stats.held > 0;
-  const byteStatus = stats.processing > 0 ? `Processing ${stats.complete + 1} of ${stats.total}...` : stats.total === 0 ? "Idle — waiting for files" : allDone ? (hasHeld ? `${stats.held} needs review` : "All done!") : "Ready";
-  const tagStatus = queue.some(q => q.status === "categorizing") ? "Categorizing..." : stats.processing > 0 ? "Waiting for Byte..." : allDone ? (hasHeld ? "Review required" : "All categorized!") : "Standing by";
-  const primeStatus = allDone ? (hasHeld ? "Waiting for review" : "Ready for briefing") : stats.processing > 0 ? "Waiting..." : "Standing by";
+  // Owner live defect 2026-11-27: statuses come only from each item's actual result (uploadStatus.ts).
+  const uploadCounts = countUploads(queue);
+  const byteStatus = byteStatusLine(uploadCounts);
+  const tagStatus = tagStatusLine(uploadCounts);
+  const primeStatus = primeStatusLine(uploadCounts);
 
   return (
     <>
@@ -1356,24 +1359,16 @@ export default function UploadPageV2() {
           };
           // Pipeline state
           const active = stats.processing > 0;
-          const isCategorizing = queue.some(q => q.status === 'categorizing');
-          const step: 0 | 1 | 2 | 3 =
-            allDone ? 3 :
-            isCategorizing ? 2 :
-            active ? 1 :
-            0;
+          const panel = panelStatus(uploadCounts);
+          const step: 0 | 1 | 2 | 3 = panel.step;
           const stepState = (idx: 1 | 2 | 3): 'idle' | 'active' | 'done' =>
             step === 0 ? 'idle' :
             step > idx ? 'done' :
             step === idx ? 'active' : 'idle';
-          const statusLine =
-            active ? `Processing ${stats.complete + 1} of ${stats.total}...` :
-            allDone ? 'All done' :
-            stats.total === 0 ? 'Idle - waiting for files' :
-            'Ready';
+          const statusLine = panel.line;
 
           const steps: Array<{ letter: string; label: string; color: string; state: 'idle' | 'active' | 'done'; status: string }> = [
-            { letter: 'B', label: 'Extract', color: tok.green, state: stepState(1), status: stepState(1) === 'done' ? 'Complete' : stepState(1) === 'active' ? 'Processing' : 'Ready' },
+            { letter: 'B', label: 'Extract', color: tok.green, state: stepState(1), status: panel.stopped ? 'Not imported' : stepState(1) === 'done' ? 'Complete' : stepState(1) === 'active' ? 'Processing' : 'Ready' },
             { letter: 'T', label: 'Categorize', color: tok.cyan, state: stepState(2), status: stepState(2) === 'done' ? 'Complete' : stepState(2) === 'active' ? 'Processing' : 'Standing by' },
             { letter: 'P', label: 'Review', color: tok.gold, state: stepState(3), status: stepState(3) === 'done' ? 'Complete' : stepState(3) === 'active' ? 'Processing' : 'Standing by' },
           ];
@@ -1538,7 +1533,7 @@ export default function UploadPageV2() {
                 </div>
                 {/* Guardrails footer */}
                 <div style={{ padding: '8px 16px', borderTop: `1px solid ${tok.border}`, flexShrink: 0, textAlign: 'center' }}>
-                  <span style={{ fontSize: 9, color: tok.muted, letterSpacing: '0.05em' }}>- Byte AI - Import engine active - PII protection on</span>
+                  <span style={{ fontSize: 9, color: tok.muted, letterSpacing: '0.05em' }}>- Byte AI - Import engine</span>
                 </div>
               </aside>
             </>
