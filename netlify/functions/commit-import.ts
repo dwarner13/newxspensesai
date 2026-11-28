@@ -809,10 +809,10 @@ export function pageCoverageHold(extractedData: unknown): PageCoverageHold | nul
   // (Importing what was read, with the missing pages acknowledged, would be an owner decision.)
   const message =
     reason === 'pages_failed' || pagesRead >= pagesTotal
-      ? `Only ${pagesRead} of ${pagesTotal} pages of this statement could be read, so it wasn't imported. Upload a clearer copy of the full statement so every page can be read.`
+      ? `Only ${pagesRead} of ${pagesTotal} pages of this statement could be read, so it wasn't imported. You can upload a clearer copy of the full statement to try reading every page.`
       : pagesTotal === pagesRead + 1
-        ? `Page ${pagesTotal} of this statement wasn't read, so it wasn't imported. Upload the full statement again so every page can be read.`
-        : `Pages ${pagesRead + 1}–${pagesTotal} of this statement weren't read, so it wasn't imported. Upload the full statement again so every page can be read.`;
+        ? `Page ${pagesTotal} of this statement wasn't read, so it wasn't imported. You can upload the full statement again to try reading every page.`
+        : `Pages ${pagesRead + 1}–${pagesTotal} of this statement weren't read, so it wasn't imported. You can upload the full statement again to try reading every page.`;
   return { reason, pagesRead, pagesTotal, message };
 }
 
