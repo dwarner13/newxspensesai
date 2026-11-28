@@ -604,7 +604,9 @@ returns jsonb language sql stable security definer set search_path = public, pg_
   select jsonb_build_object(
     -- Only 'O' (origin, the default) and 'A' (always) fire in normal operation. 'R' (ENABLE REPLICA
     -- TRIGGER) fires only in replica mode, so the guarantee would silently stop: reported, never ok.
-    'ok', bool_and(tgenabled in ('O', 'A')),
+    -- A missing trigger (tgenabled NULL) must count as unhealthy: bool_and ignores NULLs, so coalesce
+    -- each value to false, and the aggregate itself to false (never NULL).
+    'ok', coalesce(bool_and(coalesce(tgenabled in ('O', 'A'), false)), false),
     'problems', coalesce(jsonb_agg(jsonb_build_object('table', tbl, 'trigger', name, 'state',
                            case when tgenabled is null then 'missing' when tgenabled = 'D' then 'disabled' when tgenabled = 'R' then 'replica_only' else 'unknown' end))
                          filter (where tgenabled is null or tgenabled not in ('O', 'A')), '[]'::jsonb))

@@ -719,6 +719,16 @@ await test('V', 'R1: the health check reports every guarding trigger; a disabled
   await admin.query('alter table public.transactions enable trigger transaction_owner_immutable');
   eq(ha.ok, true, "'always' is healthy");
   eq((await s.query('select public.transaction_history_health() h')).rows[0].h.ok, true, 'healthy again');
+  // MISSING: drop one guarding trigger (all others healthy) → ok:false, state missing; then restore it
+  await admin.query('drop trigger tcc_no_truncate on public.transaction_correction_confirmations');
+  const hm = (await s.query('select public.transaction_history_health() h')).rows[0].h;
+  await admin.query('create trigger tcc_no_truncate before truncate on public.transaction_correction_confirmations for each statement execute function public.tch_block_mutation()');
+  eq([hm.ok, hm.problems.length, hm.problems[0].trigger, hm.problems[0].state], [false, 1, 'tcc_no_truncate', 'missing'], 'missing reported, ok false');
+  // ALL MISSING: the same check over a list where nothing exists is false, never NULL
+  const allMissing = (await admin.query("select coalesce(bool_and(coalesce(t.tgenabled in ('O', 'A'), false)), false) ok from (values ('nope_1'), ('nope_2')) w(name) left join pg_trigger t on t.tgname = w.name")).rows[0].ok;
+  const empty = (await admin.query("select coalesce(bool_and(coalesce(t.tgenabled in ('O', 'A'), false)), false) ok from (select null::text name where false) w left join pg_trigger t on t.tgname = w.name")).rows[0].ok;
+  eq([allMissing, empty], [false, false], 'all-missing and empty are false');
+  eq((await s.query('select public.transaction_history_health() h')).rows[0].h.ok, true, 'healthy after restore');
   const cl = await client(ALICE); assert(/permission denied/.test(await errOf(cl.query('select public.transaction_history_health()')) || ''), 'browser'); await cl.end();
   await s.end();
 });
