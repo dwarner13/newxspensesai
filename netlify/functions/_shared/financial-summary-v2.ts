@@ -7,7 +7,7 @@
  *   · TAX_SECTIONS (possible business expenses, needs review only).
  * Contract: Desktop/xspensesai-security-evidence/FST2_SUMMARY_2_CONTRACT.md.
  */
-import { buildPeriodAggregate, type AggregateRow, type PeriodAggregate } from '../../../src/shared/period-aggregate';
+import { buildPeriodAggregate, type AggregateRow, type PeriodAggregate, type AggregateFetchCompleteness } from '../../../src/shared/period-aggregate';
 import { buildStatementBreakdown } from '../../../src/shared/statement-breakdown';
 import { toBreakdownOutput } from '../../../src/agent/tools/impl/cash_flow_summary';
 import type { StatementCoverage } from '../../../src/shared/statement-coverage';
@@ -96,8 +96,10 @@ function labelsOf(agg: PeriodAggregate) {
  * confirmed before import, so Actual Income / Spending / Refunds are deliberately absent here.
  * `rows` must be read server-side from the database (never posted by the browser).
  */
-export function stagedStatementTotals(rows: ReadonlyArray<AggregateRow>) {
-  const agg = buildPeriodAggregate(rows, { fetch: { complete: true, truncated: false, rowsFetched: rows.length } });
+export function stagedStatementTotals(rows: ReadonlyArray<AggregateRow>, fetch: AggregateFetchCompleteness) {
+  // AI Arch: the caller's read completeness (e.g. pagedSelectAll) — staged rows can exceed the 1,000-row
+  // cap, and a truncated read must never be shown as the statement's totals.
+  const agg = buildPeriodAggregate(rows, { fetch });
   const l = labelsOf(agg);
   const ex = agg.completeness.excluded;
   const excluded = ex.missingAmount + ex.missingDate + ex.unclassifiedType;
@@ -106,7 +108,8 @@ export function stagedStatementTotals(rows: ReadonlyArray<AggregateRow>) {
     labels: { deposits: SUMMARY_WORDING.labels.deposits, withdrawals: SUMMARY_WORDING.labels.withdrawals, netCashFlow: SUMMARY_WORDING.labels.netCashFlow },
     count: agg.counts.included,
     // Every staged row must be counted; otherwise the card must not show these as the statement's totals.
-    complete: excluded === 0,
+    complete: fetch.complete === true && fetch.truncated !== true && excluded === 0,
+    readComplete: fetch.complete === true && fetch.truncated !== true,
     excluded,
   };
 }
