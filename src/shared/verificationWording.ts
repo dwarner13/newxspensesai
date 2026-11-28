@@ -1,0 +1,106 @@
+/**
+ * One code-owned vocabulary for statement verification wording, shared by the approval card and
+ * Byte's replies (Prime HQ wires byte_import_status to it).
+ *
+ * Sources (owner-approved): FINANCIAL_DISCREPANCY_DIAGNOSTICS_DESIGN.md §16A (corrects
+ * BYTE_INDEPENDENT_RECONCILIATION_DESIGN_INPUT §10), the states of AR-1c §C6, and the shared import
+ * approval plan §4 (limited verification, with UI/UX corrections). Authored by UI/UX Studio at Prime
+ * HQ's request (2026-11-28).
+ *
+ * Rules:
+ * - The input is ALWAYS the server's verification result (importReadiness.verification + state +
+ *   reason), never a guess made in the browser.
+ * - Page coverage, transaction-level matching and totals reconciliation are separate lines and
+ *   never merged into one claim. Coverage never implies every transaction was found.
+ * - Only an independent reconciliation may say the totals match the statement.
+ * - The transaction-level line ("N of M transactions matched to a second reading") is produced only
+ *   from served second-reading counts (E4); it is never filled from staged totals or row counts.
+ * - Hold-reason sentences are NOT here: they come from the server's code → sentence function
+ *   (Attachments HQ).
+ */
+
+export type ServerVerification = 'independent' | 'same_source' | 'limited' | 'failed' | null;
+export type ServerReadinessState = 'ready' | 'limited' | 'held';
+
+/** §16A phrases, verbatim. */
+export const VERIFICATION_PHRASES = {
+  independent: "Totals match your statement's printed totals (checked against a separate reading)",
+  sameSource: "Totals add up, but weren't checked against a separate reading",
+  couldNotCheck: "Couldn't check this statement",
+  needsReview: 'Needs your review',
+} as const;
+
+/** Plan §4: a statement without printed totals that has sufficient other evidence (P4). */
+export const LIMITED_VERIFICATION = {
+  headline: "Couldn't check this statement against printed totals",
+  noPrintedTotals: "This statement doesn't print totals.",
+  balancesAgree: 'The opening and closing balances add up with the transactions read.',
+  action: 'Please look over the transactions before approving.',
+  acknowledgement: "I've looked over these transactions",
+  /** The value approve-statement expects for the acknowledgement. */
+  acknowledgementValue: 'looked_over_transactions',
+} as const;
+
+/** Action line on a card that can be approved with one confirmation. */
+export const APPROVE_ACTION = 'Approve to add these transactions.';
+
+/** §16A footer, verbatim; shown with every verification line. */
+export const VERIFICATION_FOOTER =
+  'These are automated checks of your uploaded documents. They are not an audit, review, certification or assurance opinion.';
+
+/**
+ * Words that must never appear in customer-facing verification wording (test-enforced). The footer
+ * is the one exception: it names them only to deny them.
+ */
+export const BANNED_VERIFICATION_WORDS: readonly RegExp[] = Object.freeze([
+  /\baudit(ed)?\b/i,
+  /\bcertifi(ed|cation)\b/i,
+  /\bassur(ance|ed)\b/i,
+  /\bguarantee(d)?\b/i,
+  /100\s*%\s*accurate/i,
+  /verified correct/i,
+  /\bverified\b/i,
+]);
+
+export function containsBannedVerificationWord(text: string): boolean {
+  return BANNED_VERIFICATION_WORDS.some(re => re.test(text));
+}
+
+/**
+ * The verification headline for a server result. Returns the §16A phrase for the server's
+ * verification state; a limited-verification statement that is ready for approval gets the plan §4
+ * headline.
+ */
+export function verificationHeadline(input: { state: ServerReadinessState; verification: ServerVerification }): string {
+  const { state, verification } = input;
+  if (verification === 'independent') return VERIFICATION_PHRASES.independent;
+  if (verification === 'same_source') return VERIFICATION_PHRASES.sameSource;
+  if (verification === 'failed') return VERIFICATION_PHRASES.needsReview;
+  if (verification === 'limited' && state === 'limited') return LIMITED_VERIFICATION.headline;
+  return VERIFICATION_PHRASES.couldNotCheck;
+}
+
+/** "All 6 pages read", only when the server reports every page read; otherwise no line. */
+export function pagesReadLine(pages: { read: number | null; total: number | null } | null | undefined): string | null {
+  if (!pages || pages.read == null || pages.total == null || pages.total <= 0) return null;
+  if (pages.read !== pages.total) return null;
+  return pages.total === 1 ? 'The 1 page was read' : `All ${pages.total} pages read`;
+}
+
+/**
+ * "84 of 84 transactions matched to a second reading". Only from served second-reading counts (E4).
+ * Returns null when they are not served, so the line is not rendered.
+ */
+export function secondReadingLine(secondReading: { matched: number; total: number } | null | undefined): string | null {
+  if (!secondReading) return null;
+  const { matched, total } = secondReading;
+  if (!Number.isInteger(matched) || !Number.isInteger(total) || total <= 0 || matched < 0 || matched > total) return null;
+  return `${matched} of ${total} transaction${total === 1 ? '' : 's'} matched to a second reading`;
+}
+
+/** The period line from the server's periodCheck; an estimated window is never an exact check. */
+export function periodLine(periodCheck: string | null | undefined): string | null {
+  if (periodCheck === 'passed (printed period)') return 'Transactions fall within the printed statement period';
+  if (periodCheck === 'passed (estimated window, not exact)') return "Transactions fall within the statement's estimated dates (not an exact period check)";
+  return null;
+}
