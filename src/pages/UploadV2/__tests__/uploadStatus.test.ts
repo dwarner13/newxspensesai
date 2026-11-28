@@ -119,8 +119,13 @@ describe('Upload page uses these rules', () => {
     expect(page).toMatch(/const panel = panelStatus\(uploadCounts\);/);
   });
   it('reads financial-summary once per finished batch, scoped to its committed imports', () => {
-    expect(page).toMatch(/fetchFinancialSummary\(\{ \.\.\.allTimeRange\(\), importIds: batchImportKey\.split\(','\) \}\)/);
+    expect(page).toMatch(/fetchFinancialSummary\(\{ \.\.\.allTimeRange\(\), importIds: ids \}\)/);
     expect(page).toMatch(/if \(batchKeyRef\.current === batchImportKey\) return;/);
+  });
+  it('reads only after each import\'s delayed second category pass has settled (Tag HQ)', () => {
+    expect(page).toMatch(/Promise\.all\(ids\.map\(id => secondPassRef\.current\.get\(id\) \?\? Promise\.resolve\(\)\)\)\s*\.then\(\(\) => fetchFinancialSummary/);
+    expect(page).toMatch(/if \(importId\) secondPassRef\.current\.set\(importId, secondPass\);/);
+    expect(page).toMatch(/resolve\(\);\s*\}, 10000\)\);/);
   });
   it('records the rules call as confirmed only for 200 with ok === true', () => {
     expect(page).toMatch(/rulesOk = !!importId && \(rulesData as \{ ok\?: unknown \}\)\.ok === true;/);
