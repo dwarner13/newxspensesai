@@ -110,7 +110,9 @@ export const handler: Handler = async (event) => {
         // Rows no section claims: their type has no direction (e.g. 'Credit'); disclosed, never guessed.
         unsectionedCount: txns.length - sectioned,
         // Reconciliation with the shared engine (same rows, same definitions as every other surface).
-        engine: { incomeCents: agg.cents.income, spendingCents: agg.cents.spending, debtRepaymentsInCents: agg.cents.debtRepaymentsIn, transferInCents: agg.cents.transferIn, transferOutCents: agg.cents.transferOut, debtPaymentsCents: agg.cents.debtPayments, savingsInvestmentCents: agg.cents.savingsInvestment },
+        // Owner two-tier rule (2026-11-28): incomeCents is CONFIRMED income (same as every other surface's
+        // Actual Income); automatic-label income is served apart as a suggestion, never added in.
+        engine: { incomeCents: agg.confirmed.cents.income, incomeSuggestedCents: agg.cents.income - agg.confirmed.cents.income, unconfirmedMoneyInCents: agg.cents.unconfirmedInflow, spendingCents: agg.cents.spending, debtRepaymentsInCents: agg.cents.debtRepaymentsIn, transferInCents: agg.cents.transferIn, transferOutCents: agg.cents.transferOut, debtPaymentsCents: agg.cents.debtPayments, savingsInvestmentCents: agg.cents.savingsInvestment },
         countVerified: read.countVerified,
         notice: 'Organized for your accountant. Not tax advice; deductibility is not determined.',
         queryStatus: 'verified',

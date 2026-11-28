@@ -271,7 +271,10 @@ describe('S3 tax-summary and tax report', () => {
     }
     expect(b.sections[0].id).toBe('internal');
     expect(b.unsectionedCount).toBe(o.unsectioned);
-    expect(b.engine.incomeCents).toBe(o.cents.income);
+    // owner two-tier rule: this generator's rows are automatically labelled ('ai') → no confirmed income;
+    // the by-category amount is served only as the suggestion (same as every other surface)
+    expect(b.engine.incomeCents).toBe(0);
+    expect(b.engine.incomeSuggestedCents).toBe(o.cents.income);
     expect(b.engine.debtRepaymentsInCents).toBe(o.cents.debtRepaymentsIn);
   });
 
