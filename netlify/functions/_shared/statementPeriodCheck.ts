@@ -116,9 +116,31 @@ export type PeriodCheck =
   | { status: 'ok'; period: PrintedPeriod; graceDays: number }
   | { status: 'rows_outside_period'; period: PrintedPeriod; graceDays: number; outside: number; undated: number };
 
-export function checkRowsWithinPeriod(period: PrintedPeriod | null | undefined, rowDates: readonly unknown[]): PeriodCheck {
+/**
+ * Owed accounts (credit card / line of credit) get a wider START grace: a card period runs by posting
+ * date, while the row date is often the transaction date, and hotel / car-rental / pre-authorised charges
+ * can be dated 5–10 days before the period starts (Prime HQ P5 note: avoids incorrect holds). The end grace
+ * stays 3 days.
+ */
+export const OWED_START_GRACE_DAYS = 10;
+
+/** How the evidence is described (owner: an actual printed period vs the estimated window). */
+export function describePeriodCheck(c: PeriodCheck): string {
+  if (c.status === 'unavailable') return 'unavailable (not checked; never counts as passed)';
+  const basis = c.period.kind === 'ending' ? 'estimated window from the printed statement date' : 'printed statement period';
+  return c.status === 'ok'
+    ? `passed: ${basis}`
+    : `rows_outside_period: ${basis} (${c.outside} outside, ${c.undated} undated)`;
+}
+
+export function checkRowsWithinPeriod(
+  period: PrintedPeriod | null | undefined,
+  rowDates: readonly unknown[],
+  opts: { owedAccount?: boolean } = {},
+): PeriodCheck {
   if (!period || !period.start || !period.end) return { status: 'unavailable' };
-  const lo = toDay(period.start) - PERIOD_GRACE_DAYS;
+  const startGrace = opts.owedAccount ? OWED_START_GRACE_DAYS : PERIOD_GRACE_DAYS;
+  const lo = toDay(period.start) - startGrace;
   const hi = toDay(period.end) + PERIOD_GRACE_DAYS;
   let outside = 0;
   let undated = 0;

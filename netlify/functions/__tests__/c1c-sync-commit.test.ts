@@ -467,9 +467,9 @@ describe('commit-import — ownership', () => {
 
   // Step 6 (E4) first check: rows must sit inside the printed statement period (staged rows are dated 2026-10-01).
   it.each([
-    ['inside the printed period', { start: '2026-09-15', end: '2026-10-14' }, 200, 'ok'],
+    ['inside the printed period', { start: '2026-09-15', end: '2026-10-14' }, 200, 'passed: printed statement period'],
     ['outside the printed period → held, never independent', { start: '2026-08-01', end: '2026-08-31' }, 422, null],
-    ['no readable period → unavailable, recorded, no effect', null, 200, 'unavailable'],
+    ['no readable period → unavailable, recorded, no effect, never a pass', null, 200, 'unavailable (not checked; never counts as passed)'],
   ])('%s', async (_l, period, status, recorded) => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = {
