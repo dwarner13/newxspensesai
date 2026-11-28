@@ -39,6 +39,12 @@ export const LIMITED_VERIFICATION = {
   balancesAgree: 'The opening and closing balances add up with the transactions read.',
   action: 'Please look over the transactions before approving.',
   acknowledgement: "I've looked over these transactions",
+  /**
+   * Owner 2026-11-28 (via Prime HQ): limited approval when transaction evidence is unavailable needs
+   * this separate, explicit confirmation (server code 'limited_verification_confirmed').
+   */
+  evidenceUnavailableAcknowledgement:
+    "I understand Byte couldn't check each transaction against independent statement evidence, so this statement's checks are limited",
   /** The value approve-statement expects for the acknowledgement. */
   acknowledgementValue: 'looked_over_transactions',
 } as const;
@@ -111,13 +117,28 @@ export type TransactionMatchResult = { rows: number; matched: number; current: '
  * The transaction-check line for any served E4 result, including a failed or unavailable check
  * (owner 2026-11-28: explained honestly, never hidden when it affects import readiness).
  */
+export const TRANSACTION_CHECK = {
+  unavailable: "Byte couldn't check the transactions against independent statement evidence",
+  failed: 'Byte found a problem matching the transactions against independent statement evidence',
+} as const;
+
+/**
+ * Prime HQ review: 'fail' ALWAYS renders a failure line (never the pass line, never null); an unknown
+ * `current` is treated as unavailable (never a pass); only a pass with every row matched reads as one.
+ */
 export function transactionCheckLine(m: TransactionMatchResult | null | undefined): string | null {
   if (!m) return null;
-  if (m.current === 'unavailable') return "Byte couldn't check the transactions against independent statement evidence";
-  if (!Number.isInteger(m.rows) || m.rows <= 0 || !Number.isInteger(m.matched) || m.matched < 0 || m.matched > m.rows) return null;
-  const line = secondReadingLine({ matched: m.matched, total: m.rows });
-  if (m.current === 'pass' && m.matched === m.rows) return line;
-  return m.matched === m.rows ? line : `${line}; ${m.rows - m.matched} didn't match`;
+  const validCounts = Number.isInteger(m.rows) && m.rows > 0 && Number.isInteger(m.matched) && m.matched >= 0 && m.matched <= m.rows;
+  if (m.current === 'pass') {
+    if (!validCounts) return TRANSACTION_CHECK.unavailable;
+    const line = secondReadingLine({ matched: m.matched, total: m.rows }) as string;
+    return m.matched === m.rows ? line : `${line}; ${m.rows - m.matched} didn't match`;
+  }
+  if (m.current === 'fail') {
+    if (!validCounts || m.matched === m.rows) return TRANSACTION_CHECK.failed;
+    return `${secondReadingLine({ matched: m.matched, total: m.rows })}; ${m.rows - m.matched} didn't match`;
+  }
+  return TRANSACTION_CHECK.unavailable;
 }
 
 const CURRENCY_NAMES: Readonly<Record<string, string>> = { CAD: 'Canadian dollars', USD: 'US dollars' };

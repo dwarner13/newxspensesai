@@ -220,7 +220,11 @@ export function StatementApprovalCard({
     ? holdSentence(readiness.notApprovableReason, null, { originalWithinRetention })
     : null;
   const required = readiness.requiredConfirmations ?? [];
-  const confirmable = required.every(c => CONFIRMATION_LABELS[c]);
+  // Checkbox wording: the shared confirmation labels, plus the limited-verification acknowledgement
+  // from the shared verification vocabulary (owner 2026-11-28, agreed with Prime HQ).
+  const labelFor = (code: string): string | undefined =>
+    code === "limited_verification_confirmed" ? LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement : CONFIRMATION_LABELS[code];
+  const confirmable = required.every(c => labelFor(c));
   const allConfirmed = required.every(c => confirmed[c] === true);
   const canApprove = !held && !imported && serverAllows && (!limited || (required.length > 0 && confirmable && allConfirmed)) && (phase === "idle");
 
@@ -238,6 +242,9 @@ export function StatementApprovalCard({
         </div>
         <div role="status" style={{ fontSize: 14, fontWeight: 700, marginTop: 4, color: stateColor }}>{stateText}</div>
         {shownHold && <div style={{ fontSize: 13.5, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{shownHold.sentence}</div>}
+        {limited && readiness.evidence.transactionMatch && readiness.evidence.transactionMatch.current !== "pass" && (
+          <div style={{ fontSize: 13.5, color: T.amber, marginTop: 4, lineHeight: 1.5 }}>{transactionCheckLine(readiness.evidence.transactionMatch)}</div>
+        )}
         {totals && (
           <div style={{ display: "flex", gap: 18, marginTop: 10, flexWrap: "wrap" }}>
             <Figure label={totals.labels?.deposits ?? "Deposits"} value={formatMoney(totals.deposits.amount, currency)} color={T.in} />
@@ -281,10 +288,10 @@ export function StatementApprovalCard({
           ) : limited ? (
             <>
               <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{LIMITED_VERIFICATION.action}</div>
-              {required.filter(c => CONFIRMATION_LABELS[c]).map(c => (
+              {required.filter(c => labelFor(c)).map(c => (
                 <label key={c} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14, color: T.text, minHeight: 44 }}>
                   <input type="checkbox" checked={confirmed[c] === true} onChange={e => setConfirmed(prev => ({ ...prev, [c]: e.target.checked }))} style={{ width: 20, height: 20 }} />
-                  {CONFIRMATION_LABELS[c]}
+                  {labelFor(c)}
                 </label>
               ))}
             </>

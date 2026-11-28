@@ -50,7 +50,13 @@ describe('approval card wording', () => {
     expect(CONFIRMATION_LABELS.transactions_reviewed).toBe("I've looked over these transactions");
   });
   it('an unknown confirmation code means no Approve (fails closed)', () => {
-    expect(card).toMatch(/const confirmable = required\.every\(c => CONFIRMATION_LABELS\[c\]\);/);
+    expect(card).toMatch(/const confirmable = required\.every\(c => labelFor\(c\)\);/);
+  });
+  it('the limited-verification acknowledgement is its own checkbox, worded from the shared vocabulary', () => {
+    expect(card).toMatch(/code === "limited_verification_confirmed" \? LIMITED_VERIFICATION\.evidenceUnavailableAcknowledgement : CONFIRMATION_LABELS\[code\]/);
+  });
+  it('a limited card shows an unavailable or failed transaction check prominently', () => {
+    expect(card).toMatch(/\{limited && readiness\.evidence\.transactionMatch && readiness\.evidence\.transactionMatch\.current !== "pass" && \(/);
   });
   it('uses the shared confirmation labels, not its own copy', () => {
     expect(card).toMatch(/import \{ holdSentence, HOLD_ACTION_LABELS, CONFIRMATION_LABELS \} from "@\/shared\/importHoldSentences";/);

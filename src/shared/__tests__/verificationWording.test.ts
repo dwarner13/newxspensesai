@@ -72,6 +72,22 @@ describe('verification wording (§16A + plan §4)', () => {
     expect(transactionCheckLine({ rows: 84, matched: 0, current: 'unavailable' })).toBe("Byte couldn't check the transactions against independent statement evidence");
     expect(transactionCheckLine(null)).toBeNull();
   });
+  it('a failed check never reads as a pass and is never hidden (Prime HQ review)', () => {
+    const failed = 'Byte found a problem matching the transactions against independent statement evidence';
+    expect(transactionCheckLine({ rows: 84, matched: 84, current: 'fail' })).toBe(failed);
+    expect(transactionCheckLine({ rows: 0, matched: 0, current: 'fail' })).toBe(failed);
+    expect(transactionCheckLine({ rows: NaN, matched: 3, current: 'fail' } as never)).toBe(failed);
+    for (const m of [{ rows: 84, matched: 84, current: 'fail' }, { rows: 84, matched: 80, current: 'fail' }]) {
+      expect(transactionCheckLine(m as never)).not.toBe('84 of 84 transactions matched against independent statement evidence');
+    }
+  });
+  it('an unknown result is treated as unavailable, never a pass', () => {
+    expect(transactionCheckLine({ rows: 84, matched: 84, current: 'maybe' } as never)).toBe("Byte couldn't check the transactions against independent statement evidence");
+    expect(transactionCheckLine({ rows: 0, matched: 0, current: 'pass' })).toBe("Byte couldn't check the transactions against independent statement evidence");
+  });
+  it('the evidence-unavailable acknowledgement has no banned word', () => {
+    expect(containsBannedVerificationWord(LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement)).toBe(false);
+  });
   it('currency says whether it was read or assumed (owner 2026-11-28)', () => {
     expect(currencyLine({ code: 'CAD', basis: 'printed' })).toBe('Currency: Canadian dollars (CAD), read from the statement');
     expect(currencyLine({ code: 'CAD', basis: 'assumed_default' })).toBe("Currency: assumed to be Canadian dollars (CAD); it isn't printed on the statement");
