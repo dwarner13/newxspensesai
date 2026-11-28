@@ -32,6 +32,8 @@ const DEPLOY = 'https://deploy-c1c--xspensesai-staging.netlify.app';
 
 let db: Record<string, Row[]> = {};
 let dbCalls: DbCall[] = [];
+/** When true, a user_documents read of extracted_data (the page-coverage check) returns a DB error. */
+let failCoverageRead = false;
 let fnCalls: FnCall[] = [];
 
 function stagingRow(id: string, importId: string, userId: string, amount: number) {
@@ -72,10 +74,12 @@ function query(table: string) {
   let payload: Row | Row[] | null = null;
   let limit = Infinity;
   let wantCount = false;
+  let selectCols = '';
   const matches = () =>
     (db[table] || []).filter((r) =>
       filters.every(([k, v]) => (k.startsWith('in:') ? (v as unknown[]).includes(r[k.slice(3)]) : r[k] === v))
     );
+  const coverageReadFails = () => failCoverageRead && table === 'user_documents' && op === 'select' && selectCols === 'extracted_data';
   const run = () => {
     dbCalls.push({ table, op, filters: [...filters] });
     const rows = matches();
@@ -91,7 +95,7 @@ function query(table: string) {
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- chainable query-builder stand-in
   const q: any = {
-    select: (_c?: string, opts?: { count?: string }) => { if (opts?.count) wantCount = true; return q; },
+    select: (c?: string, opts?: { count?: string }) => { selectCols = String(c || ''); if (opts?.count) wantCount = true; return q; },
     update: (p: Row) => { op = 'update'; payload = p; return q; },
     insert: (p: Row | Row[]) => { op = 'insert'; payload = p; return q; },
     upsert: (p: Row | Row[]) => { op = 'upsert'; payload = p; return q; },
@@ -103,7 +107,11 @@ function query(table: string) {
     range: () => q,
     limit: (n: number) => { limit = n; return q; },
     single: async () => { const r = run(); const row = (r.data as Row[])[0]; return row ? { data: row, error: null } : { data: null, error: { message: 'no rows', code: 'PGRST116' } }; },
-    maybeSingle: async () => { const r = run(); return { data: (r.data as Row[])[0] ?? null, error: null }; },
+    maybeSingle: async () => {
+      if (coverageReadFails()) return { data: null, error: { message: 'simulated read failure', code: '08006' } };
+      const r = run();
+      return { data: (r.data as Row[])[0] ?? null, error: null };
+    },
     then: (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) => Promise.resolve(run()).then(res, rej),
   };
   return q;
@@ -193,6 +201,7 @@ let logSpies: Array<ReturnType<typeof vi.spyOn>> = [];
 
 beforeEach(() => {
   seed();
+  failCoverageRead = false;
   dbCalls = []; fnCalls = [];
   paid.categorize.mockClear(); paid.openai.mockClear();
   process.env.INTERNAL_JOB_SIGNING_SECRET = SECRET;
@@ -284,7 +293,7 @@ describe('commit-import — ownership', () => {
     const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
     expect(r.statusCode).toBe(422);
     expect(r.json.error).toBe('pages_not_read');
-    expect(r.json.message).toBe("Pages 11–14 of this statement weren't read, so it wasn't imported. Upload those pages, or review it before importing.");
+    expect(r.json.message).toBe("Pages 11–14 of this statement weren't read, so it wasn't imported. Upload the full statement again so every page can be read.");
     expect(db.transactions).toHaveLength(0);
     expect(db.imports.find((i) => i.id === IMP_A)?.status).toBe('parsed_unreconciled');
   });
@@ -301,9 +310,21 @@ describe('commit-import — ownership', () => {
     expect(commit.pageCoverageHold(null)).toBeNull();
     expect(commit.pageCoverageHold({ pageCoverage: { incomplete: false } })).toBeNull();
     expect(commit.pageCoverageHold({ pageCoverage: { incomplete: true, reason: 'early_stop', pagesRead: 3, pagesTotal: 4 } })?.message)
-      .toBe("Page 4 of this statement wasn't read, so it wasn't imported. Upload that page, or review it before importing.");
+      .toBe("Page 4 of this statement wasn't read, so it wasn't imported. Upload the full statement again so every page can be read.");
     expect(commit.pageCoverageHold({ pageCoverage: { incomplete: true, reason: 'pages_failed', pagesRead: 11, pagesTotal: 12 } })?.message)
-      .toBe("Only 11 of 12 pages of this statement could be read, so it wasn't imported. Upload a clearer copy, or review it before importing.");
+      .toBe("Only 11 of 12 pages of this statement could be read, so it wasn't imported. Upload a clearer copy of the full statement so every page can be read.");
+    // No dead ends: never offer a "review" path, since every commit of this import is refused.
+    for (const reason of ['page_cap', 'early_stop', 'pages_failed']) {
+      expect(commit.pageCoverageHold({ pageCoverage: { incomplete: true, reason, pagesRead: 3, pagesTotal: 9 } })?.message).not.toMatch(/review/i);
+    }
+  });
+
+  it('if page coverage cannot be read, the commit fails CLOSED (503 retryable, nothing committed)', async () => {
+    failCoverageRead = true;
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(503);
+    expect(r.json).toMatchObject({ error: 'coverage_check_unavailable', retryable: true });
+    expect(db.transactions).toHaveLength(0);
   });
 });
 

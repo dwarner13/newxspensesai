@@ -803,12 +803,15 @@ export function pageCoverageHold(extractedData: unknown): PageCoverageHold | nul
   const pagesRead = Number(cov.pagesRead) || 0;
   const pagesTotal = Number(cov.pagesTotal) || 0;
   const reason = String(cov.reason || 'incomplete');
+  // Only real options: while coverage is incomplete every commit of this import is refused, and no path
+  // merges separately uploaded pages, so the customer's action is a fresh upload of the whole statement.
+  // (Importing what was read, with the missing pages acknowledged, would be an owner decision.)
   const message =
     reason === 'pages_failed' || pagesRead >= pagesTotal
-      ? `Only ${pagesRead} of ${pagesTotal} pages of this statement could be read, so it wasn't imported. Upload a clearer copy, or review it before importing.`
+      ? `Only ${pagesRead} of ${pagesTotal} pages of this statement could be read, so it wasn't imported. Upload a clearer copy of the full statement so every page can be read.`
       : pagesTotal === pagesRead + 1
-        ? `Page ${pagesTotal} of this statement wasn't read, so it wasn't imported. Upload that page, or review it before importing.`
-        : `Pages ${pagesRead + 1}–${pagesTotal} of this statement weren't read, so it wasn't imported. Upload those pages, or review it before importing.`;
+        ? `Page ${pagesTotal} of this statement wasn't read, so it wasn't imported. Upload the full statement again so every page can be read.`
+        : `Pages ${pagesRead + 1}–${pagesTotal} of this statement weren't read, so it wasn't imported. Upload the full statement again so every page can be read.`;
   return { reason, pagesRead, pagesTotal, message };
 }
 
@@ -1345,12 +1348,21 @@ export const handler: Handler = async (event, context) => {
 
       // Owner 2026-11-27: no silent page truncation. A statement whose pages were not all read is
       // never committed as if complete. It is held with the same status the totals gate uses.
-      const { data: coverageDoc } = await sb
+      const { data: coverageDoc, error: coverageReadErr } = await sb
         .from('user_documents')
         .select('extracted_data')
         .eq('id', String(documentId))
         .eq('user_id', userIdText)
         .maybeSingle();
+      if (coverageReadErr) {
+        // Fail CLOSED: if coverage can't be checked, don't commit (retryable, as documentImportBlock does).
+        console.warn('[CommitImport][Gate] HELD — page coverage could not be read', { importId });
+        return {
+          statusCode: 503,
+          headers,
+          body: JSON.stringify({ ok: false, error: 'coverage_check_unavailable', retryable: true, importId }),
+        };
+      }
       const coverageHold = pageCoverageHold(coverageDoc?.extracted_data);
       if (coverageHold) {
         console.warn('[CommitImport][Gate] HELD — not every statement page was read', {
