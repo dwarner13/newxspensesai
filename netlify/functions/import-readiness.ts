@@ -1,0 +1,77 @@
+/**
+ * GET /.netlify/functions/import-readiness: the approval card's read (owner GO "SHARED IMPORT APPROVAL";
+ * design §8.8-3, requested by UI/UX Studio).
+ *
+ *   ?importId=<id>  → that statement's current evaluation (owner only)
+ *   (no id)         → the caller's statements that are not committed yet, each with its evaluation
+ *                     (newest first, at most 20), so the Upload Centre and Statement history can list
+ *                     "Waiting for your approval" after a reload.
+ *
+ * - Only a user JWT (the internal job token → 401). Every read is scoped to the caller's user id.
+ * - It evaluates NOW from server reads (never rows posted by the browser). Untouched, server-signed evidence
+ *   is re-bound to rows the customer edited since; forged evidence stays unverified (held).
+ * - It never approves and never commits.
+ */
+import type { Handler } from '@netlify/functions';
+import { admin } from './_shared/supabase.js';
+import { verifyAuth } from './_shared/verifyAuth.js';
+import { JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
+import { evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
+
+const headers = {
+  'Content-Type': 'application/json',
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+};
+const reply = (statusCode: number, body: Record<string, unknown>) => ({ statusCode, headers, body: JSON.stringify(body) });
+const ID = /^[0-9a-f-]{8,64}$/i;
+const MAX_LIST = 20;
+
+export const handler: Handler = async (event) => {
+  if (event.httpMethod === 'OPTIONS') return { statusCode: 200, headers, body: '' };
+  if (event.httpMethod !== 'GET') return reply(405, { ok: false, error: 'method_not_allowed' });
+  const hasJobToken = Object.entries(event.headers || {}).some(([k, v]) => k.toLowerCase() === JOB_TOKEN_HEADER && Boolean(v));
+  if (hasJobToken) return reply(401, { ok: false, error: 'Unauthorized' });
+  const auth = await verifyAuth(event);
+  if (auth.error || !auth.userId) return reply(401, { ok: false, error: 'Unauthorized' });
+  const userId = String(auth.userId);
+  const sb = admin();
+
+  const evaluateOne = async (importId: string) => {
+    const loaded = await loadReadinessInputs(sb, importId, userId);
+    if (!loaded.ok) return { importId, error: loaded.error };
+    const inputs = await refreshSealIfRowsChanged(sb, loaded.inputs, importId, userId);
+    const readiness = evaluateReadinessFromInputs({
+      extractedData: inputs.extractedData, sbd: inputs.importRow.statement_breakdown_json, stagedRows: inputs.stagedRows, importId, userId,
+    });
+    const approval = ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).customerApproval as { evaluationId?: string } | undefined;
+    return {
+      importId,
+      status: inputs.importRow.status,
+      readiness,
+      // Approved for THIS evaluation (the card then only needs to commit); never shown as approved otherwise.
+      approvedCurrent: Boolean(approval && approval.evaluationId === readiness.evaluationId),
+    };
+  };
+
+  const one = String(event.queryStringParameters?.importId || '').trim();
+  if (one) {
+    if (!ID.test(one)) return reply(400, { ok: false, error: 'invalid_import_id' });
+    const r = await evaluateOne(one);
+    if ('error' in r) return r.error === 'not_found' ? reply(404, { ok: false, error: 'not_found' }) : reply(503, { ok: false, error: 'readiness_unavailable', retryable: true });
+    return reply(200, { ok: true, item: r });
+  }
+
+  const { data: rows, error } = await sb.from('imports')
+    .select('id, status, created_at')
+    .eq('user_id', userId)
+    .in('status', ['parsed', 'parsed_unreconciled'])
+    .is('deleted_at', null)
+    .order('created_at', { ascending: false })
+    .limit(MAX_LIST);
+  if (error) return reply(503, { ok: false, error: 'readiness_unavailable', retryable: true });
+  const items = [];
+  for (const row of rows || []) items.push(await evaluateOne(String(row.id)));
+  return reply(200, { ok: true, items });
+};

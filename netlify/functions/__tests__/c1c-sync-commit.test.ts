@@ -188,6 +188,7 @@ async function invoke(h: any, headers: Record<string, string>, body: Row) {
 }
 const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
 const approveStatement = await import('../approve-statement');
+const readinessFn = await import('../import-readiness');
 const readinessLib = await import('../_shared/importReadiness');
 /**
  * Owner GO "SHARED IMPORT APPROVAL": a statement reaches the ledger only after the customer approves it.
@@ -724,6 +725,38 @@ describe('shared import approval: one signed customer approval per statement (ow
       const r = await commitAsCustomer(IMP_A);
       expect(r.statusCode, JSON.stringify(sbd)).toBe(expected);
     }
+  });
+});
+
+describe('import-readiness: the owner-scoped read behind the approval card (design §8.8-3)', () => {
+  const get = async (headers: Record<string, string>, qs: Record<string, string> = {}) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Netlify handler shape
+    const res = await (readinessFn.handler as any)({ httpMethod: 'GET', headers, queryStringParameters: qs, body: null }, {});
+    return { statusCode: res.statusCode as number, json: JSON.parse(res.body || '{}') };
+  };
+  it('one statement: the current evaluation, owner only; never approves or commits', async () => {
+    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' } };
+    await sealAsServer(IMP_A);
+    const r = await get(bearer(TOKEN_A), { importId: IMP_A });
+    expect(r.statusCode).toBe(200);
+    expect(r.json.item.readiness).toMatchObject({ state: 'ready', version: 'import-readiness/v1' });
+    expect(r.json.item.approvedCurrent).toBe(false);
+    expect(db.transactions).toHaveLength(0);
+    expect(db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json.customerApproval).toBeUndefined();
+    const other = await get(bearer(TOKEN_A), { importId: IMP_B });
+    expect(other.statusCode).toBe(404); // another customer's import is never visible
+  });
+  it('list: only uncommitted statements of the caller', async () => {
+    const r = await get(bearer(TOKEN_A));
+    expect(r.statusCode).toBe(200);
+    const ids = r.json.items.map((i: { importId: string }) => i.importId);
+    expect(ids).toContain(IMP_A);
+    expect(ids).not.toContain(IMP_B); // never another customer's
+  });
+  it('the internal job token or no token → 401', async () => {
+    const job = await jobTokenFor(DOC_A);
+    expect((await get({ [JOB_TOKEN_HEADER]: job })).statusCode).toBe(401);
+    expect((await get({})).statusCode).toBe(401);
   });
 });
 
