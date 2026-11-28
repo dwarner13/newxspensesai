@@ -438,6 +438,20 @@ describe('commit-import — ownership', () => {
     expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'independent' });
   });
 
+  it("Claude's totals disagree but the rows match the independent reading → independent, with the disagreement recorded", async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' },
+      printedTotalsSources: { claude_vision: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' }, ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
+      printedTotalsCheck: { rowsSource: 'claude_vision', comparison: 'disagree' },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({
+      state: 'independent', evidence: { decidedBy: 'universal_text_reader', method: 'totals', totalsComparison: 'disagree' },
+    });
+  });
+
   it('independent totals that DISAGREE with the rows hold, even when Claude\'s own totals agree (§C5)', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = {
