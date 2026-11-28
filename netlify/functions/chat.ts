@@ -11349,12 +11349,13 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
             .limit(20),
         ]);
 
-        const importLines = (importsResult.data || []).map((imp: any) => {
-          const bd = imp.statement_breakdown_json;
-          const txCount = bd?.total_transactions ?? '?';
-          const totalAmt = bd?.total_amount != null ? `$${Number(bd.total_amount).toLocaleString('en-CA', { minimumFractionDigits: 2 })}` : '?';
-          return `- [${imp.status}] "${imp.filename}" (${imp.via || imp.source || 'unknown'}) - ${txCount} txns, ${totalAmt} - ${imp.created_at}`;
-        });
+        // Owner BYTE CHAT DESIGN DECISIONS (2026-11-28) / AI Arch §6.2: the context block lists imports
+        // only — no counts or amounts. It used to print statement_breakdown_json.total_transactions /
+        // total_amount, fields the breakdown never defines (always "?"), and those figures bypassed the
+        // evidence registry. Byte gets recorded status from the byte_import_status tool instead.
+        const importLines = (importsResult.data || []).map((imp: any) =>
+          `- [${imp.status}] "${imp.filename}" (${imp.via || imp.source || 'unknown'}) - ${imp.created_at}`
+        );
 
         const docLines = (docsResult.data || []).map((doc: any) =>
           `- "${doc.original_name || 'document'}" (${doc.mime_type || 'unknown'}) - ${doc.created_at}`
@@ -11369,7 +11370,7 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
           `Recent documents (${docLines.length}):`,
           ...(docLines.length > 0 ? docLines : ['  (none)']),
           ``,
-          `Use this data to answer questions about upload status, processing results, transaction counts, and file history.`,
+          `This list shows which files exist. For an import's processing status, hold reason, pages read, currency, printed-totals agreement or transactions imported, call byte_import_status (recorded server status). For coverage by account, call statement_coverage. Never state a count or amount that a tool did not return; if a field is not recorded, say so.`,
           ``,
           `ESCALATION: If the user asks about financial strategy, spending analysis, tax advice, or anything beyond document processing and imports - do NOT guess. Use request_employee_handoff to escalate to prime-boss with context. Say: "That's outside my document expertise - let me bring in Prime for that."`,
         ].join('\n');

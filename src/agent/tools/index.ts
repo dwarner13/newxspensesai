@@ -35,6 +35,7 @@ import * as accountBalancesQuery from './impl/account_balances_query';
 import * as tagStatus from './impl/tag_status';
 import { authorizeCapability } from '../../shared/capabilities';
 import * as statementCoverage from './impl/statement_coverage';
+import * as byteImportStatus from './impl/byte_import_status';
 import * as tagDocumentFindings from './impl/tag_document_findings';
 import * as goalsQuery from './impl/goals_query';
 import * as createGoal from './impl/create_goal';
@@ -483,6 +484,19 @@ const toolModules: Map<string, ToolModule> = new Map([
     meta: {
       timeout: 15000,
       rateLimit: { perMinute: 30 },
+    },
+  }],
+  ['byte_import_status', {
+    id: 'byte_import_status',
+    description: 'READ-ONLY. Recorded processing status of the customer\'s statement imports (newest first, or one importId): status in plain words, whether it is held and why, pages read of total, stated currency and basis, whether the printed totals from independent sources agree, institution, last 4, statement period, and transactions imported once committed. No money amounts and no document text. A null field means "not recorded" — say so, never guess.',
+    inputSchema: byteImportStatus.inputSchema,
+    outputSchema: byteImportStatus.outputSchema,
+    run: byteImportStatus.execute,
+    meta: {
+      mutates: false,
+      requiresConfirm: false,
+      timeout: 10000,
+      rateLimit: { perMinute: 10 },
     },
   }],
   ['statement_coverage', {

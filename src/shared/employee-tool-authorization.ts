@@ -83,6 +83,8 @@ export const EMPLOYEE_TOOLS: Readonly<Record<string, EmployeeAuthorization>> = O
     tools: [
       r('get_document_by_id'), r('get_recent_documents'), r('vision_ocr_light'), r('transaction_category_totals'),
       r('transactions_query'), r('request_employee_handoff'), c('byte_rename_import'),
+      // Owner BYTE CHAT DESIGN DECISIONS (2026-11-28): read-only intelligence from existing server evidence
+      r('statement_coverage'), r('byte_import_status'),
     ],
     consults: [],
     handoffTargets: SPECIALIST_HANDOFFS,

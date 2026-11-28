@@ -55,6 +55,7 @@ export const FINANCIAL_EVIDENCE_REGISTRY: Readonly<Record<string, EvidenceClass>
   goalie_suggest_actions: 'forecast',    // suggestions/estimates (its spending figure is engine-backed prose)
   // non-financial
   statement_coverage: 'non_financial',
+  byte_import_status: 'non_financial',  // statuses, reasons, coverage — no money figures
   tag_category_brain: 'non_financial',
   tag_explain_category: 'non_financial',
   request_employee_handoff: 'non_financial',

@@ -98,7 +98,8 @@ describe('A-2 table: approved snapshot (a change here is a permission change —
       'prime-boss': 'account_balances_query,analytics_forecast,cash_flow_summary,finley_debt_payoff_forecast,finley_loan_forecast,finley_savings_forecast,goalie_list_goals,merchant_analysis_refine,merchant_totals,request_employee_handoff,select_transaction,statement_coverage,tag_document_findings,tag_status,tax_summary,transaction_category_totals,tx_get,tx_search',
       'tag-ai': 'request_employee_handoff,tag_category_brain,tag_explain_category,tag_merchant_insights,transactions_query',
       'tag-copilot': 'bulk_recategorize,rename_merchant,search_transactions,set_category_rule,update_single_transaction',
-      'byte-docs': 'byte_rename_import,get_document_by_id,get_recent_documents,request_employee_handoff,transaction_category_totals,transactions_query,vision_ocr_light',
+      // owner BYTE CHAT DESIGN DECISIONS (2026-11-28): + statement_coverage, byte_import_status (read-only)
+      'byte-docs': 'byte_import_status,byte_rename_import,get_document_by_id,get_recent_documents,request_employee_handoff,statement_coverage,transaction_category_totals,transactions_query,vision_ocr_light',
       crystal: 'crystal_summarize_expenses,crystal_summarize_income',
       custodian: '',
       'finley-ai': 'account_balances_query,finley_debt_payoff_forecast,finley_loan_forecast,finley_savings_forecast,goals_query,transactions_query',
