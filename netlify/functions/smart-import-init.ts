@@ -12,6 +12,7 @@ import {
   type DocumentPurpose,
 } from './_shared/documentPurpose.js';
 import { claimChatDocumentUpload, resolveChatDocumentLimits } from './_shared/chatDocumentQuota.js';
+import { isOriginalWithinRetention } from '../../src/shared/document-access';
 
 const MAX_FILE_NAME_LENGTH = 180;
 
@@ -41,6 +42,40 @@ export function sanitizeUploadFileName(raw: unknown): string {
 function isOwnedStoragePath(storagePath: string | null | undefined, userId: string): boolean {
   const p = String(storagePath || '');
   return p.startsWith(`${userId}/`) && !p.split('/').includes('..');
+}
+
+/**
+ * U-A (owner 2026-11-27): an existing document row may be reused for a re-upload only while its
+ * original is inside the 72-hour retention window (shared rule: src/shared/document-access.ts).
+ * Past that window a re-upload is treated as a GENUINE NEW upload: a fresh row with a new id, a new
+ * storage path and its own created_at. An old row's timestamp is never reset, so access to an
+ * expired original is never extended. A missing or invalid created_at counts as expired (fail closed).
+ */
+export function isReusableExistingDocument(
+  doc: { storage_path?: string | null; created_at?: string | null } | null | undefined,
+  userId: string,
+  now: Date = new Date(),
+): boolean {
+  if (!doc) return false;
+  return isOwnedStoragePath(doc.storage_path, userId) && isOriginalWithinRetention(doc.created_at ?? null, now);
+}
+
+/**
+ * U-A: a document whose imports were ALL removed from History (soft-deleted: deleted_at set) is not
+ * reused for a re-upload, so the new upload never reattaches to a removed import. The upload screen
+ * releases the duplicate check in that case too (src/pages/UploadV2/duplicateRelease.ts). If the
+ * imports can't be read, the answer is "removed" (no reuse → fresh row), which is safe either way.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- same untyped Supabase admin client as the other helpers here
+export async function removedFromHistory(sb: any, docId: string, userId: string): Promise<boolean> {
+  const { data, error } = await sb
+    .from('imports')
+    .select('id, deleted_at')
+    .eq('document_id', docId)
+    .eq('user_id', userId);
+  if (error) return true;
+  const list = (data as Array<{ deleted_at?: string | null }> | null) ?? [];
+  return list.length > 0 && list.every((imp) => Boolean(imp.deleted_at));
 }
 
 type ExistingDoc = {
@@ -378,12 +413,14 @@ export const handler: Handler = async (event) => {
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
-    // Only reuse a document whose storage path is inside this user's folder.
+    // Only reuse a document whose storage path is inside this user's folder AND whose original is
+    // still inside the 72-hour window; otherwise this is a genuine new upload (fresh row below).
     if (
       !existingDocError &&
       existingDocData &&
-      isOwnedStoragePath(existingDocData.storage_path, userId) &&
-      effectivePurpose(existingDocData) === purpose
+      isReusableExistingDocument(existingDocData, userId) &&
+      effectivePurpose(existingDocData) === purpose &&
+      !(await removedFromHistory(sb, existingDocData.id, userId))
     ) {
       existingByUploadHash = existingDocData;
     }
@@ -434,6 +471,8 @@ export const handler: Handler = async (event) => {
       status: 'uploading',
       upload_hash: uploadHash,
       purpose,
+      // A genuinely new row starts its own 72-hour clock (never copied from, or written to, an older row).
+      created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
     if (normalizedFileSize > 0) {
@@ -488,9 +527,16 @@ export const handler: Handler = async (event) => {
         .limit(1)
         .maybeSingle();
       if (racedDoc?.id) {
-        if (isOcrLikeMime(effectiveMime) || isOcrLikeFileName(fileName)) {
-          // Keep going so we insert a fresh row without upload_hash (fallback below),
-          // rather than reusing a raced OCR document.
+        const racedReusable =
+          isReusableExistingDocument(racedDoc, userId) &&
+          effectivePurpose(racedDoc) === purpose &&
+          !(await removedFromHistory(sb, racedDoc.id, userId));
+        if (isOcrLikeMime(effectiveMime) || isOcrLikeFileName(fileName) || !racedReusable) {
+          // Insert a fresh row without upload_hash rather than reusing the raced row when it is an OCR
+          // document, OR when the raced row may not be reused (U-A: original past the 72-hour window,
+          // not the user's folder, or another purpose). Otherwise a re-upload of the same CSV after
+          // 72 h would fail outright on a unique(upload_hash) constraint. Duplicate-upload detection for
+          // such a row then relies on content_hash; transaction de-duplication is downstream and unchanged.
           delete insertPayload.upload_hash;
           ({ data: insertedDoc, error: insertError } = await sb
             .from('user_documents')
@@ -507,8 +553,9 @@ export const handler: Handler = async (event) => {
       if (
         racedDoc?.id &&
         (!insertedDoc || insertError) &&
-        isOwnedStoragePath(racedDoc.storage_path, userId) &&
-        effectivePurpose(racedDoc) === purpose
+        isReusableExistingDocument(racedDoc, userId) &&
+        effectivePurpose(racedDoc) === purpose &&
+        !(await removedFromHistory(sb, racedDoc.id, userId))
       ) {
         console.log('[smart-import-init] doc_row_reused', {
           docId: racedDoc.id,

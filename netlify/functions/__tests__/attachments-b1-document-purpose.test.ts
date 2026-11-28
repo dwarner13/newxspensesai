@@ -42,6 +42,10 @@ let storageFiles: Record<string, Buffer> = {};
 let removedPaths: string[] = [];
 let statusMarks: Array<{ docId: string; status: string }> = [];
 let noPurposeColumn = false;
+/** Simulates a unique(upload_hash) constraint on user_documents (the live schema may have one; not in git). */
+let uniqueUploadHash = false;
+/** One-shot: the next user_documents select by upload_hash sees nothing (a concurrent request inserts after it). */
+let hideNextUploadHashSelect = false;
 // E8: response of the claim_chat_document_upload RPC (null data + error = migration not applied)
 let quotaResponse: { data: unknown; error: unknown } = { data: { allowed: true }, error: null };
 let rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
@@ -87,11 +91,21 @@ function query(table: string) {
         return { data: null, error: { code: 'PGRST204', message: "Could not find the 'purpose' column of 'user_documents' in the schema cache" } };
       }
     }
+    if (hideNextUploadHashSelect && op === 'select' && table === 'user_documents' && filters.some(([k]) => k === 'upload_hash')) {
+      hideNextUploadHashSelect = false;
+      return { data: [], error: null, count: 0 };
+    }
     const rows = matches();
     if (op === 'update') { rows.forEach((r) => Object.assign(r, payload)); return { data: rows, error: null }; }
     if (op === 'delete') { db[table] = (db[table] || []).filter((r) => !rows.includes(r)); return { data: rows, error: null }; }
     if (op === 'insert' || op === 'upsert') {
       const list = Array.isArray(payload) ? payload : [payload];
+      if (uniqueUploadHash && table === 'user_documents') {
+        const clash = list.some((p) => (p as Row)?.upload_hash && (db[table] || []).some((r) => r.upload_hash === (p as Row).upload_hash));
+        // Neutral constraint name on purpose: a message containing "upload_hash" is caught earlier by the
+        // handler's missing-column fallback (it also inserts a fresh row). This exercises the race path.
+        if (clash) return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "user_documents_dedupe_key"' } };
+      }
       const inserted = list.map((p, i) => ({ id: (p as Row)?.id ?? `${table}-${(db[table] || []).length + i + 1}`, ...(p as Row) }));
       (db[table] ||= []).push(...inserted);
       return { data: inserted, error: null };
@@ -216,6 +230,8 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a
 let logSpies: Array<ReturnType<typeof vi.spyOn>> = [];
 beforeEach(() => {
   seed();
+  uniqueUploadHash = false;
+  hideNextUploadHashSelect = false;
   dbCalls = []; fnCalls = []; storageFiles = {}; removedPaths = []; statusMarks = [];
   noPurposeColumn = false;
   quotaResponse = { data: { allowed: true }, error: null };
@@ -331,6 +347,123 @@ describe('smart-import-init — purpose is decided server-side', () => {
     expect(r.statusCode).toBe(200);
     expect(created()).toMatchObject({ user_id: USER_A, purpose: 'import', status: 'uploading' });
     expect(r.json.purpose).toBe('import');
+  });
+
+  // U-A (owner 2026-11-27): a re-upload may reuse an existing row only while its original is inside the
+  // 72-hour window. Past it, the re-upload is a GENUINE NEW upload (fresh row, new id and path, own
+  // created_at), and the old row's timestamp is never reset.
+  describe('U-A re-upload vs the 72-hour window', () => {
+    const csv = { fileName: 'stmt.csv', mimeType: 'text/csv', fileSize: 10, lastModified: 1 };
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3600 * 1000).toISOString();
+
+    it('inside 72 h → the existing row is reused (unchanged behaviour)', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const first = created();
+      first.created_at = hoursAgo(71);
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before);
+      expect(r.json.docId ?? r.json.documentId ?? r.json.id).toBe(first.id);
+    });
+
+    it('past 72 h → a fresh row (new id, new storage path, its own clock); the old row is untouched', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      const oldCreatedAt = hoursAgo(73);
+      old.created_at = oldCreatedAt;
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before + 1);
+      const fresh = created();
+      expect(fresh.id).not.toBe(old.id);
+      expect(fresh.storage_path).not.toBe(old.storage_path);
+      expect(String(fresh.storage_path).startsWith(`${USER_A}/${fresh.id}/`)).toBe(true);
+      expect(Date.now() - Date.parse(fresh.created_at)).toBeLessThan(60_000);
+      expect(old.created_at).toBe(oldCreatedAt); // never reset
+    });
+
+    it('a row with no usable created_at counts as expired (fail closed) → fresh row', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      old.created_at = null;
+      const before = db.user_documents.length;
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(db.user_documents.length).toBe(before + 1);
+      expect(created().id).not.toBe(old.id);
+      expect(old.created_at).toBeNull();
+    });
+
+    // AI Architecture HQ gap: with a unique(upload_hash) constraint, the insert of an expired CSV's
+    // re-upload collides (23505). The race recovery must then insert a fresh row (no upload_hash),
+    // not fail, and must still reuse a raced row that IS inside the window.
+    it('unique(upload_hash) + expired CSV row → fresh row without upload_hash (no failure)', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      const oldCreatedAt = hoursAgo(73);
+      old.created_at = oldCreatedAt;
+      uniqueUploadHash = true;
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before + 1);
+      const fresh = created();
+      expect(fresh.id).not.toBe(old.id);
+      expect(fresh.upload_hash).toBeUndefined(); // duplicate-upload detection for it relies on content_hash
+      expect(String(fresh.storage_path).startsWith(`${USER_A}/${fresh.id}/`)).toBe(true);
+      expect(old.created_at).toBe(oldCreatedAt);
+    });
+
+    it('unique(upload_hash) + raced CSV row inside 72 h → that row is reused', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const raced = created();
+      raced.created_at = hoursAgo(1);
+      uniqueUploadHash = true;
+      hideNextUploadHashSelect = true; // the first lookup misses it (a concurrent request created it)
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before);
+      expect(r.json.status).toBe('reused');
+    });
+
+    // AI Architecture HQ (on 6dbd47b4): once the upload screen lets a file through again after it was
+    // removed from History, the server must not reuse the old document and reattach to the removed import.
+    it('inside 72 h but every import removed from History → a fresh row, never the old document', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      old.created_at = hoursAgo(1);
+      (db.imports ||= []).push({ id: 'imp-removed-1', user_id: USER_A, document_id: old.id, status: 'committed', deleted_at: hoursAgo(0.5) });
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before + 1);
+      expect(created().id).not.toBe(old.id);
+    });
+
+    it('inside 72 h with a LIVE import → still reused (duplicate protection unchanged)', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      old.created_at = hoursAgo(1);
+      (db.imports ||= []).push({ id: 'imp-live-1', user_id: USER_A, document_id: old.id, status: 'parsed', deleted_at: null });
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(db.user_documents.length).toBe(before);
+      expect(r.json.status).toBe('reused');
+    });
+
+    it('isReusableExistingDocument: ownership AND retention are both required', () => {
+      const now = new Date('2026-11-27T12:00:00Z');
+      const at = (h: number) => new Date(now.getTime() - h * 3600 * 1000).toISOString();
+      const own = `${USER_A}/doc/x.csv`;
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: at(1) }, USER_A, now)).toBe(true);
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: at(72.01) }, USER_A, now)).toBe(false);
+      expect(init.isReusableExistingDocument({ storage_path: `other/doc/x.csv`, created_at: at(1) }, USER_A, now)).toBe(false);
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: 'not a date' }, USER_A, now)).toBe(false);
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: at(-1) }, USER_A, now)).toBe(false); // future date
+      expect(init.isReusableExistingDocument(null, USER_A, now)).toBe(false);
+    });
   });
 
   it('chat_document → created with that purpose in the verified user\'s folder', async () => {
