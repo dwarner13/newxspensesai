@@ -13,7 +13,7 @@ import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
 import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
-import { documentTextVerified, EVIDENCE_SBD_KEYS, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
+import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -783,7 +783,7 @@ async function processNormalizationInBackground(
     // with the OCR worker's signature. Otherwise the evidence is not sealed (held, 'evidence_unverified').
     let documentTextTrusted = transientTextPathActive
       ? options?.callerVia === 'job_token'
-      : documentTextVerified(String(documentId), userIdText, doc?.ocr_text, doc?.extracted_data);
+      : documentTextVerified(String(documentId), userIdText, doc?.ocr_text, await loadDocumentEvidence(sb, String(documentId), userIdText, doc?.extracted_data));
     const guardrailedInput = await sanitizePreCategorizationText(ocrInputText, userIdText, documentId);
     let guardedOcrInputText = guardrailedInput.text;
     let hasOcrText = guardedOcrInputText.trim().length > 0;
@@ -1087,7 +1087,7 @@ async function processNormalizationInBackground(
           .maybeSingle();
         const persistedOcrText = String(freshDoc?.ocr_text || '').trim();
         // The recovered text is trusted only with the OCR worker's signature over exactly this text.
-        documentTextTrusted = documentTextVerified(String(documentId), userIdText, freshDoc?.ocr_text, freshDoc?.extracted_data);
+        documentTextTrusted = documentTextVerified(String(documentId), userIdText, freshDoc?.ocr_text, await loadDocumentEvidence(sb, String(documentId), userIdText, freshDoc?.extracted_data));
         if (persistedOcrText.length > 0) {
           console.log('[normalize-transactions] Recovered persisted OCR text after lock acquisition', {
             documentId,
@@ -1110,8 +1110,19 @@ async function processNormalizationInBackground(
     // scratch and seals ONLY what it wrote. Evidence already stored (an earlier run, or written by anyone
     // else) is cleared first; each of this run's writes is recorded in memory; the seal at the end is made
     // only if the stored evidence equals that record exactly (otherwise no seal → held).
+    // AI Architecture HQ (required fix): evidence keys come ONLY from this run's memory, never from a read-back.
+    // Each write is { read-back WITHOUT any evidence key, ...evidenceWritten, <this step's computed key> }, so
+    // evidence injected into the stored JSON between the reset and any write is overwritten (or dropped) at
+    // that write, and anything injected after the last write makes the seal comparison fail (held).
     const evidenceWritten: Record<string, unknown> = {};
-    const noteEvidence = (sbdWritten: unknown) => { Object.assign(evidenceWritten, pickEvidence(sbdWritten)); };
+    const memBase = (readBack: Record<string, unknown>): Record<string, unknown> => {
+      const out: Record<string, unknown> = { ...readBack };
+      for (const k of EVIDENCE_SBD_KEYS) delete out[k];
+      return { ...out, ...evidenceWritten };
+    };
+    const noteEvidence = (sbdWritten: unknown) => {
+      for (const [k, v] of Object.entries(pickEvidence(sbdWritten))) if (v !== null && v !== undefined) evidenceWritten[k] = v;
+    };
     // Safe reprocessing (plan 8.15): a customer re-read re-stages THIS import's rows. Honoured only on the
     // job-token path (the OCR worker after a fresh read) and only while this run holds the normalizing lock,
     // which a committed import can never be in.
@@ -1148,7 +1159,7 @@ async function processNormalizationInBackground(
         const periodSbd = periodSbdRow?.statement_breakdown_json && typeof periodSbdRow.statement_breakdown_json === 'object'
           ? (periodSbdRow.statement_breakdown_json as Record<string, unknown>)
           : {};
-        const periodPayload = { ...periodSbd, printedPeriodFromText: printedPeriodEarly };
+        const periodPayload = { ...memBase(periodSbd), printedPeriodFromText: printedPeriodEarly };
         await sb.from('imports')
           .update({ statement_breakdown_json: periodPayload, updated_at: new Date().toISOString() })
           .eq('id', importRecord.id);
@@ -1167,7 +1178,7 @@ async function processNormalizationInBackground(
         // Architecture A' + AR-1c §C5 (owner GO 2026-11-26): every printed-total source is kept
         // (printedTotalsSources / flatTextTotals); flat-text totals never overwrite Vision totals.
         const mergedSbdEarly: Record<string, unknown> = {
-          ...mergePrintedTotals(existingSbdEarly, bmoTotalsEarly),
+          ...mergePrintedTotals(memBase(existingSbdEarly), bmoTotalsEarly),
           ...(printedPeriodEarly ? { printedPeriodFromText: printedPeriodEarly } : {}),
         };
         const totalsKey = (mergedSbdEarly.statementTotals as { source?: unknown } | undefined)?.source === bmoTotalsEarly.source
@@ -1211,7 +1222,7 @@ async function processNormalizationInBackground(
         importSbdRowCur?.statement_breakdown_json && typeof importSbdRowCur.statement_breakdown_json === 'object'
           ? (importSbdRowCur.statement_breakdown_json as Record<string, unknown>)
           : {};
-      const currencyPayload = { ...existingSbdCur, statementCurrency };
+      const currencyPayload = { ...memBase(existingSbdCur), statementCurrency };
       await sb
         .from('imports')
         .update({
@@ -1426,10 +1437,12 @@ async function processNormalizationInBackground(
                 .select('statement_breakdown_json')
                 .eq('id', importRecord.id)
                 .maybeSingle();
-              const existingSbd =
+              // Evidence (printedTotalsSources, totalsProvenance, calculatedTotals …) from this run's memory only.
+              const existingSbd = memBase(
                 sbdRow?.statement_breakdown_json && typeof sbdRow.statement_breakdown_json === 'object'
                   ? (sbdRow.statement_breakdown_json as Record<string, unknown>)
-                  : {};
+                  : {},
+              );
               const withEvidence: Record<string, unknown> = {
                 ...(anyPrinted ? mergePrintedTotals(existingSbd, visionTotals) : existingSbd),
                 totalsProvenance: {
@@ -1672,7 +1685,7 @@ async function processNormalizationInBackground(
           sbdRowRows?.statement_breakdown_json && typeof sbdRowRows.statement_breakdown_json === 'object'
             ? (sbdRowRows.statement_breakdown_json as Record<string, unknown>)
             : {};
-        const rowsSourcePayload = recordRowsSource(existingSbdRows, rowsSourceFromViaMethod(viaMethod));
+        const rowsSourcePayload = recordRowsSource(memBase(existingSbdRows), rowsSourceFromViaMethod(viaMethod));
         await sb
           .from('imports')
           .update({ statement_breakdown_json: rowsSourcePayload, updated_at: new Date().toISOString() })

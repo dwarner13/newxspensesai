@@ -19,7 +19,7 @@ import { admin } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import {
-  approvalKindFor, approvalSignatureValid, evaluateReadinessFromInputs, loadReadinessInputs, signApproval,
+  approvalKindFor, approvalSignatureValid, confirmationSet, evaluateReadinessFromInputs, loadReadinessInputs, sameConfirmations, signApproval,
   type CustomerApproval,
 } from './_shared/importReadiness.js';
 
@@ -66,15 +66,24 @@ export const handler: Handler = async (event) => {
   }
   const kind = approvalKindFor(readiness);
   if (!kind) return reply(409, { ok: false, error: 'not_approvable', importId, readiness });
+  // P4: a limited approval needs the customer's acknowledgement of EXACTLY what the server requires.
+  const ack = (body.acknowledgement && typeof body.acknowledgement === 'object' ? body.acknowledgement : null) as { kind?: unknown; confirms?: unknown } | null;
+  const required = readiness.requiredConfirmations;
+  const given = ack && ack.kind === 'limited_verification' && Array.isArray(ack.confirms) ? ack.confirms : [];
+  if ((required.length > 0 || kind === 'limited' || kind === 'customer_attested') && (!ack || ack.kind !== 'limited_verification' || !sameConfirmations(given, required))) {
+    return reply(409, { ok: false, error: 'confirmations_required', requiredConfirmations: required, importId, readiness });
+  }
+  const confirms = confirmationSet(required);
 
   // Idempotent: the same evaluation already approved.
   const existing = (importRow.statement_breakdown_json as Record<string, unknown> | null)?.customerApproval as CustomerApproval | undefined;
-  if (approvalSignatureValid(existing) && existing.evaluationId === evaluationId && existing.rowsFingerprint === fingerprint && existing.userId === userId && existing.importId === importId) {
+  if (approvalSignatureValid(existing) && existing.evaluationId === evaluationId && existing.rowsFingerprint === fingerprint && existing.userId === userId && existing.importId === importId
+    && existing.kind === kind && sameConfirmations(Array.isArray(existing.confirms) ? existing.confirms : [], confirms)) {
     return reply(200, { ok: true, approved: true, kind: existing.kind, importId, readiness });
   }
 
   const approvedAt = new Date().toISOString();
-  const approval = signApproval({ importId, userId, evaluationId, rowsFingerprint: fingerprint, kind, approvedAt, via: 'user_jwt' });
+  const approval = signApproval({ importId, userId, evaluationId, rowsFingerprint: fingerprint, kind, confirms, approvedAt, via: 'user_jwt' });
   if (!approval) {
     // Fails closed: without the server signing secret nothing can be approved (or committed).
     return reply(503, { ok: false, error: 'approval_unavailable', retryable: false });

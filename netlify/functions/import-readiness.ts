@@ -30,6 +30,21 @@ const reply = (statusCode: number, body: Record<string, unknown>) => ({ statusCo
 const ID = /^[0-9a-f-]{8,64}$/i;
 const MAX_LIST = 20;
 
+const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+function statementLabels(inputs: { importRow: { filename?: string | null; issuer?: string | null; created_at?: string | null; statement_breakdown_json: unknown } }) {
+  const sbd = (inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>;
+  const meta = (sbd.statement_meta && typeof sbd.statement_meta === 'object' ? sbd.statement_meta : {}) as Record<string, unknown>;
+  const start = str(meta.period_start);
+  const end = str(meta.period_end);
+  return {
+    fileName: str(inputs.importRow.filename),
+    institution: str(inputs.importRow.issuer) ?? str(meta.issuer),
+    accountLast4: str(meta.account_last4),
+    period: start || end ? { start, end } : null,
+    uploadedAt: str(inputs.importRow.created_at),
+  };
+}
+
 export const handler: Handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 200, headers, body: '' };
   if (event.httpMethod !== 'GET') return reply(405, { ok: false, error: 'method_not_allowed' });
@@ -62,6 +77,8 @@ export const handler: Handler = async (event) => {
       // Whether the stored original can still be re-read (72 h); the card's sentence and ONE action come from
       // the shared holdSentence (plan 8.16), never decided by the card.
       originalWithinRetention,
+      // Card titles (UI/UX): from the server only, never parsed in the browser (same sources as byte_import_status).
+      ...statementLabels(inputs),
       hold: readiness.evidence.held ? holdSentence(readiness.evidence.held.code, readiness.evidence.held.details as Record<string, unknown> | null, { originalWithinRetention }) : null,
     };
   };

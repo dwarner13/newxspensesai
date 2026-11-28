@@ -28,7 +28,9 @@ import { countPdfPagesWithText, extractPdfTextWithPdfParse, extractPdfTextWithLa
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
-import { documentSealValid, pathPageCoverage, signDocumentEvidence } from './_shared/importReadiness.js';
+import {
+  authoritativeRunIs, documentSealValid, loadDocumentEvidence, pathPageCoverage, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence,
+} from './_shared/importReadiness.js';
 import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
 import {
   ocrPageImage,
@@ -2467,7 +2469,7 @@ export const handler: Handler = async (event, context) => {
     const alreadyProcessed = Boolean(doc.ocr_completed_at || doc.extracted_data);
     if (skipAsAlreadyProcessed({
       alreadyProcessed, hasUsableCachedEvidence, customerReread,
-      documentSealValid: documentSealValid(String(docId), String(effectiveUserId), doc?.extracted_data),
+      documentSealValid: documentSealValid(String(docId), String(effectiveUserId), await loadDocumentEvidence(sb, String(docId), String(effectiveUserId), doc?.extracted_data)),
     })) {
       const existingMetrics = existingTextLength;
       await markCachedDocReady(sb, docId, doc?.metadata);
@@ -2497,6 +2499,8 @@ export const handler: Handler = async (event, context) => {
         }),
       };
     }
+    // Plan 8.14 CAS step 1: the authoritative run as it is BEFORE this run's paid read.
+    const runBaseline = await readRunBaseline(sb, String(docId), String(effectiveUserId));
     if (alreadyProcessed && !hasUsableCachedEvidence) {
       console.warn('[OCR] Reprocessing cached document with missing OCR evidence', {
         docId,
@@ -4083,6 +4087,19 @@ export const handler: Handler = async (event, context) => {
         normalizedForStorage.pageCoverage = null; // unavailable → the statement is never 'ready'
       }
     }
+    // Plan 8.14: one run id per read; the authoritative run record is written BEFORE the sealed document, so
+    // concurrent reads of one document fail closed (a record and a seal from different runs never verify).
+    const docSealForRun = signDocumentEvidence(
+      String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
+      `${ocrJobId ?? 'run'}:${randomUUID()}`,
+    );
+    const runRecord = await recordAuthoritativeRun(sb, String(docId), String(effectiveUserId), docSealForRun, runBaseline);
+    // CAS steps 3-4: a run superseded by a newer one writes nothing to the document and starts no normalize.
+    if (runRecord === 'superseded' || (runRecord === 'recorded' && !(await authoritativeRunIs(sb, String(docId), String(effectiveUserId), docSealForRun?.runId)))) {
+      console.warn('[smart-import-ocr] superseded_by_newer_run', { traceId });
+      return { statusCode: 200, body: JSON.stringify({ ok: true, superseded: true, docId, traceId }) };
+    }
+    if (runRecord !== 'recorded') console.warn('[smart-import-ocr] authoritative run not recorded; the import will hold', { code: runRecord, traceId });
     const baseUpdatePayload: Record<string, any> = {
       ocr_text: sanitizedText,
       ocr_status: 'ready',
@@ -4096,10 +4113,7 @@ export const handler: Handler = async (event, context) => {
       // so neither can be edited, swapped or deleted afterwards (Prime HQ P5, owner decision 3).
       extracted_data: {
         ...normalizedForStorage,
-        docSeal: signDocumentEvidence(
-          String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
-          `${ocrJobId ?? 'run'}:${randomUUID()}`,
-        ),
+        docSeal: docSealForRun,
       },
       metadata: proofMetadata,
       status: normalized.needsUserConfirmation ? 'needs_review' : (guardrailResult.ok ? 'ready' : 'needs_review'),

@@ -35,8 +35,14 @@ describe('registry matches how the code reads every flag (drift guard)', () => {
       expect([...registered].sort(), name).toEqual([...lits].sort());
     }
   });
+  // Flags read through the registry itself (readFlag('NAME')) count as used too.
+  const viaReadFlag = new Set(
+    [...execFileSync('git', ['-C', ROOT, 'grep', '-hoE', String.raw`readFlag\('[A-Z0-9_]+'`,
+      '--', 'netlify/functions', 'src', ':!**/__tests__/**', ':!**/*.test.ts', ':!src/shared/env-flags.ts'], { encoding: 'utf8' })
+      .matchAll(/readFlag\('([A-Z0-9_]+)'/g)].map((m) => m[1]),
+  );
   it('no registered flag is unused (keeps the inventory honest)', () => {
-    const unused = FLAG_REGISTRY.map(f => f.name).filter(n => !inCode.has(n)).sort();
+    const unused = FLAG_REGISTRY.map(f => f.name).filter(n => !inCode.has(n) && !viaReadFlag.has(n)).sort();
     expect(unused).toEqual([]);
   });
 });

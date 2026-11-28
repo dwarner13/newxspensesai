@@ -62,3 +62,12 @@ export function rereadableImportStatus(status: unknown): boolean {
   const s = String(status || '').toLowerCase();
   return s !== '' && s !== 'committed' && s !== 'normalizing';
 }
+
+/** A re-read that has not finished blocks another (one paid read at a time); after this long it may be retried. */
+export const REREAD_PENDING_STALE_MS = 15 * 60 * 1000;
+export function rereadPending(sbd: unknown, now: Date = new Date()): boolean {
+  const r = ((sbd && typeof sbd === 'object' ? sbd : {}) as { reread?: { pending?: unknown; requestedAt?: unknown } }).reread;
+  if (!r || r.pending !== true) return false;
+  const t = typeof r.requestedAt === 'string' ? Date.parse(r.requestedAt) : NaN;
+  return !Number.isFinite(t) || now.getTime() - t < REREAD_PENDING_STALE_MS;
+}

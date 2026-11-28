@@ -9,6 +9,7 @@ import { decideReconciliation, type ReconciliationBasis } from './accountReconci
 import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from './statementPeriodCheck.js';
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
+import { readFlag } from '../../../src/shared/env-flags';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -303,11 +304,86 @@ export type ImportReadiness = {
     held: { code: string; details: unknown } | null;
     /** Deposits / Withdrawals preview; the card hides it unless complete (and pages complete). */
     stagedTotals: unknown;
+    /** For a statement without printed totals: the section 3 evidence (E1-E4) and whether it suffices. */
+    limitedEvidence?: LimitedEvidence | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
   version: string;
+  /**
+   * P4 (plan 9.7 / 9.9): which approval this evaluation allows when its state is 'limited', or null.
+   *   'limited'            a statement whose alternative evidence meets the owner's 3 sufficiency rule
+   *                        (E3 + E1 independent + E2/E4). Not produced until those checks exist (held).
+   *   'customer_attested'  a spreadsheet whose structural checks passed (section 9), confirmed by the customer.
+   */
+  limitedApproval: 'limited' | 'customer_attested' | null;
+  /** What the customer must confirm to approve (a sorted SET, inside the evaluationId). Empty when none. */
+  requiredConfirmations: string[];
+  /**
+   * Whether approve-statement would accept this evaluation (the SAME approvalKindFor decision it uses), and when
+   * not, the code the card renders through holdSentence: 'same_source_test_only', 'limited_evidence_insufficient'
+   * or the hold's own code. The card shows Approve only when approvable === true.
+   */
+  approvable: boolean;
+  notApprovableReason: string | null;
 };
+
+/**
+ * Owner section 3 / AR-1c C8 sufficiency for a statement WITHOUT printed totals (joint review 9.9, binding):
+ * approvable 'limited' ONLY when ALL hold, otherwise HELD:
+ *   E3  complete page coverage;
+ *   E1  the opening/closing balance identity holds within $0.05, from balances identified by their LABEL and read
+ *       by a channel OTHER than the rows (the universal text reader on the statement's own text while the rows
+ *       came from Claude Vision). Claude's own balances never count;
+ *   E2  running-balance continuity where the layout prints running balances, otherwise
+ *   E4  one-to-one transaction matches from another channel (Step 6).
+ * Pages, currency, period and seal are preconditions, not evidence. E2 / E4 are not built yet, so today no
+ * statement is sufficient: they stay held. 'transactions_reviewed' is required IN ADDITION, never instead.
+ */
+export type LimitedEvidence = {
+  e3: boolean;
+  e1: 'pass' | 'fail' | 'unavailable';
+  e2: 'pass' | 'fail' | 'unavailable';
+  e4: 'pass' | 'fail' | 'unavailable';
+  sufficient: boolean;
+};
+const E1_TOLERANCE = 0.05;
+export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; stagedRows: readonly StagedRow[]; coverageComplete: boolean }): LimitedEvidence {
+  const src = ((input.sbd.printedTotalsSources || {}) as Record<string, Record<string, unknown> | undefined>).ocr_text;
+  const rowsSource = (input.sbd.printedTotalsCheck as { rowsSource?: unknown } | undefined)?.rowsSource;
+  let e1: LimitedEvidence['e1'] = 'unavailable';
+  const open = Number(src?.openingBalance);
+  const close = Number(src?.closingBalance);
+  const independent = Boolean(src) && rowsSource === 'claude_vision' && src?.source !== 'claude_vision';
+  if (independent && src?.openingBalance != null && src?.closingBalance != null && Number.isFinite(open) && Number.isFinite(close)) {
+    let out = 0;
+    let inn = 0;
+    for (const r of input.stagedRows) {
+      const a = gateRowOf(r).amount;
+      if (a < 0) out += Math.abs(a); else if (a > 0) inn += a;
+    }
+    const owed = src?.accountClass === 'owed';
+    const expected = owed ? open + out - inn : open - out + inn;
+    e1 = Math.abs(round2(expected) - close) <= E1_TOLERANCE ? 'pass' : 'fail';
+  }
+  // E2 / E4: not built yet (Step 6 / running-balance reader) → unavailable, which is never a pass.
+  const e2: LimitedEvidence['e2'] = 'unavailable';
+  const e4: LimitedEvidence['e4'] = 'unavailable';
+  const sufficient = input.coverageComplete && e1 === 'pass' && (e2 === 'pass' || e4 === 'pass');
+  return { e3: input.coverageComplete, e1, e2, e4, sufficient };
+}
+
+/** A sorted set of confirmation codes (unique, strings only). */
+export function confirmationSet(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((x): x is string => typeof x === 'string' && /^[a-z_]{1,64}$/.test(x)))].sort();
+}
+export function sameConfirmations(a: unknown, b: unknown): boolean {
+  const x = confirmationSet(a);
+  const y = confirmationSet(b);
+  return Array.isArray(a) && Array.isArray(b) && x.length === (a as unknown[]).length && y.length === (b as unknown[]).length
+    && x.length === y.length && x.every((v, i) => v === y[i]);
+}
 
 /**
  * Pure evaluation from the same inputs commit-import uses: the document's extracted_data (page coverage),
@@ -374,25 +450,61 @@ export function evaluateReadinessFromInputs(input: {
   // The evaluation id covers the rules version, the rows and everything the decision read, AND the exact OCR
   // run (its document-seal signature): a re-read voids an earlier approval even when it reads the same rows.
   const docRunSig = (input.extractedData as { docSeal?: { sig?: unknown } } | null | undefined)?.docSeal?.sig;
+  // P4 (joint review 9.9): 'limited' means approvable WITH the customer's acknowledgement, nothing else.
+  // A statement without printed totals is 'limited' only with the section 3 / C8 evidence; otherwise held.
+  // Customer-typed balances are never evidence: held. Spreadsheets (customer_attested) are added in section 9.
+  // Owner (2026-11-28): same-source reconciliation is approvable ONLY in controlled testing (server flag, default
+  // OFF). Off → held 'same_source_test_only': never ready, so approve-statement and commit-import both refuse.
+  if (state === 'ready' && verification === 'same_source' && !readFlag('IMPORT_SAME_SOURCE_APPROVAL_TEST')) {
+    state = 'held'; held = { code: 'same_source_test_only', details: null }; evidence.held = held;
+  }
+  let limitedApproval: ImportReadiness['limitedApproval'] = null;
+  const requiredConfirmations: string[] = [];
+  let limitedEvidence: LimitedEvidence | null = null;
+  if (state === 'limited') {
+    if (reason === 'no_statement_totals') {
+      limitedEvidence = statementLimitedEvidence({ sbd, stagedRows: input.stagedRows, coverageComplete: Boolean(cov) && !coverage });
+      if (limitedEvidence.sufficient) {
+        limitedApproval = 'limited';
+        requiredConfirmations.push('transactions_reviewed');
+        if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed'); // Arch C3
+      }
+    }
+    if (!limitedApproval) state = 'held';
+  }
+  evidence.limitedEvidence = limitedEvidence;
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
+    la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence,
     run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
   }));
-  return { state, verification, reason, evidence, rowsFingerprint: fp, evaluationId, version: READINESS_VERSION };
+  const result: ImportReadiness = {
+    state, verification, reason, evidence, rowsFingerprint: fp, evaluationId, version: READINESS_VERSION,
+    limitedApproval, requiredConfirmations: confirmationSet(requiredConfirmations), approvable: false, notApprovableReason: null,
+  };
+  result.approvable = approvalKindFor(result) !== null;
+  result.notApprovableReason = result.approvable ? null
+    : held?.code === 'same_source_test_only' ? 'same_source_test_only'
+      : reason === 'no_statement_totals' ? 'limited_evidence_insufficient'
+        : held?.code ?? reason ?? 'not_approvable';
+  return result;
 }
 
 // ── Signed customer approval (design §8.3 / §8.10-2) ──────────────────────────────────────────────────
 
-export type ApprovalKind = 'verified_independent' | 'verified_same_source' | 'limited';
+/** One name per meaning (Arch C2 / Prime P2): statement 'limited' is evidence-based; 'customer_attested' is a spreadsheet. */
+export type ApprovalKind = 'verified_independent' | 'verified_same_source' | 'limited' | 'customer_attested';
 export type CustomerApproval = {
   importId: string;
   userId: string;
   evaluationId: string;
   rowsFingerprint: string;
   kind: ApprovalKind;
+  /** What the customer confirmed (a sorted set; inside the signature). Empty for a 'ready' statement. */
+  confirms: string[];
   approvedAt: string;
   via: 'user_jwt';
   sig: string;
@@ -411,7 +523,7 @@ function approvalKey(): Buffer | null {
 }
 
 const approvalPayload = (a: Omit<CustomerApproval, 'sig'>) =>
-  stable({ i: a.importId, u: a.userId, e: a.evaluationId, f: a.rowsFingerprint, k: a.kind, t: a.approvedAt, v: a.via });
+  stable({ i: a.importId, u: a.userId, e: a.evaluationId, f: a.rowsFingerprint, k: a.kind, c: confirmationSet(a.confirms), t: a.approvedAt, v: a.via });
 
 export function signApproval(a: Omit<CustomerApproval, 'sig'>): CustomerApproval | null {
   const key = approvalKey();
@@ -431,7 +543,9 @@ export function approvalSignatureValid(a: unknown): a is CustomerApproval {
 
 export function approvalKindFor(r: ImportReadiness): ApprovalKind | null {
   if (r.state === 'ready') return r.verification === 'independent' ? 'verified_independent' : 'verified_same_source';
-  return null; // 'limited' is not approvable until P4's evidence (§3) exists; 'held' never.
+  // 'limited' only with the server's own decision of which limited approval applies; 'held' never.
+  if (r.state === 'limited' && (r.limitedApproval === 'limited' || r.limitedApproval === 'customer_attested')) return r.limitedApproval;
+  return null;
 }
 
 /**
@@ -449,6 +563,8 @@ export function approvalCheck(approval: unknown, current: ImportReadiness, ctx: 
   if (a.evaluationId !== current.evaluationId || a.rowsFingerprint !== current.rowsFingerprint || a.kind !== kind) {
     return { ok: false, code: 'approval_stale' };
   }
+  // P4 (Arch C2): the confirmations signed into the approval must be EXACTLY the current required set.
+  if (!sameConfirmations(Array.isArray(a.confirms) ? a.confirms : [], current.requiredConfirmations)) return { ok: false, code: 'approval_stale' };
   return { ok: true };
 }
 
@@ -459,7 +575,10 @@ type Sb = { from: (table: string) => any };
 
 export type StagedFetch = { complete: boolean; truncated: boolean; rowsFetched: number };
 export type ReadinessInputs = {
-  importRow: { id: string; user_id: string; status: string | null; document_id: string | null; statement_breakdown_json: unknown };
+  importRow: {
+    id: string; user_id: string; status: string | null; document_id: string | null; statement_breakdown_json: unknown;
+    filename?: string | null; issuer?: string | null; created_at?: string | null;
+  };
   extractedData: unknown;
   /** The document's upload time (for the 72 h re-read window); optional for older callers. */
   documentCreatedAt?: string | null;
@@ -527,7 +646,7 @@ export async function stagedTotalsFor(rows: readonly StagedRow[], fetch: StagedF
 /** Reads the import, its document's extracted_data and its staged rows for this user. Fails closed. */
 export async function loadReadinessInputs(sb: Sb, importId: string, userId: string): Promise<{ ok: true; inputs: ReadinessInputs } | { ok: false; error: 'not_found' | 'read_failed' }> {
   const { data: imp, error: impErr } = await sb.from('imports')
-    .select('id, user_id, status, document_id, statement_breakdown_json')
+    .select('id, user_id, status, document_id, statement_breakdown_json, filename, issuer, created_at')
     .eq('id', importId).eq('user_id', userId).maybeSingle();
   if (impErr) return { ok: false, error: 'read_failed' };
   if (!imp) return { ok: false, error: 'not_found' };
@@ -537,7 +656,7 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
     const { data: doc, error: docErr } = await sb.from('user_documents')
       .select('extracted_data, created_at').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle();
     if (docErr) return { ok: false, error: 'read_failed' };
-    extractedData = doc?.extracted_data ?? null;
+    extractedData = await loadDocumentEvidence(sb, String(imp.document_id), userId, doc?.extracted_data ?? null);
     documentCreatedAt = typeof doc?.created_at === 'string' ? doc.created_at : null;
   }
   const staged = await readStagedRows(sb, importId, userId);
@@ -600,13 +719,111 @@ export function signDocumentEvidence(documentId: string, userId: string, text: s
   return { textHash, runId: runId ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null)) };
 }
 
-/** The OCR worker's seal is valid for the CURRENT page coverage (absent counts as null). */
+// ── Authoritative reading run (plan 8.14; migration 20261128_document_evidence_runs) ───────────────────────
+// The OCR worker records the run it sealed in public.document_evidence_runs (server-only: RLS on, no policies,
+// all client privileges revoked). A document seal is valid only when its run id and signature hash equal that
+// record, so a complete OLDER evidence set put back into the browser-writable columns no longer verifies.
+// The record travels with the loaded extracted_data under a Symbol key: JSON (anything the browser writes)
+// cannot carry it, so only a server read can attach it. No record (older documents, or the table missing) →
+// the seal is not valid → 'evidence_unverified' → Re-read / Upload again. Never auto-trusted.
+export type EvidenceRun = { document_id: string; user_id: string; run_id: string; doc_seal_sig_hash: string };
+const AUTHORITATIVE_RUN = Symbol('xspensesai.authoritativeRun');
+export const EVIDENCE_RUNS_TABLE = 'document_evidence_runs';
+
+/** extracted_data with the server-read run record attached (a copy; the stored JSON is unchanged). */
+export function withAuthoritativeRun<T>(extractedData: T, run: EvidenceRun | null): T {
+  const base = (extractedData && typeof extractedData === 'object' ? { ...(extractedData as object) } : {}) as Record<string | symbol, unknown>;
+  base[AUTHORITATIVE_RUN] = run;
+  return base as T;
+}
+
+/** Server read of the document's authoritative run; null when absent or unreadable (fail closed). */
+export async function loadAuthoritativeRun(sb: Sb, documentId: string | null | undefined, userId: string): Promise<EvidenceRun | null> {
+  if (!documentId) return null;
+  try {
+    const { data, error } = await sb.from(EVIDENCE_RUNS_TABLE)
+      .select('document_id, user_id, run_id, doc_seal_sig_hash').eq('document_id', String(documentId)).eq('user_id', userId).maybeSingle();
+    if (error || !data) return null;
+    return data as EvidenceRun;
+  } catch {
+    return null;
+  }
+}
+
+/** extracted_data as loaded by a server function, with its authoritative run attached. */
+export async function loadDocumentEvidence<T>(sb: Sb, documentId: string | null | undefined, userId: string, extractedData: T): Promise<T> {
+  return withAuthoritativeRun(extractedData, await loadAuthoritativeRun(sb, documentId, userId));
+}
+
+/**
+ * Compare-and-set of the authoritative run (Prime HQ + AI Architecture HQ, 2026-11-28): an authorized reading is
+ * only ever replaced by a run that STARTED after it was recorded. Concurrent readings can never put an older
+ * reading back over a newer one (a delayed retry, a recovery job or a second first read).
+ *   1. readRunBaseline at the START of the run, BEFORE the paid read: the current run id, or none.
+ *   2. recordAuthoritativeRun at record time: none → plain INSERT (a primary-key conflict = superseded; never an
+ *      upsert); otherwise UPDATE … WHERE document_id AND user_id AND run_id = the baseline (0 rows = superseded).
+ *   3. A superseded run writes NOTHING to the document (no seal, coverage or text) and dispatches no normalize.
+ *   4. authoritativeRunIs right before the document write: the record must still be this run; otherwise the run
+ *      stops as superseded. (A replacement in the instant after that check leaves record ≠ document → held.)
+ */
+export type RunBaseline = { ok: true; prevRunId: string | null } | { ok: false };
+export async function readRunBaseline(sb: Sb, documentId: string, userId: string): Promise<RunBaseline> {
+  try {
+    const { data, error } = await sb.from(EVIDENCE_RUNS_TABLE).select('run_id').eq('document_id', documentId).eq('user_id', userId).maybeSingle();
+    if (error) return { ok: false };
+    return { ok: true, prevRunId: typeof data?.run_id === 'string' ? data.run_id : null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function recordAuthoritativeRun(
+  sb: Sb, documentId: string, userId: string, seal: DocumentSeal | null, baseline: RunBaseline,
+): Promise<'recorded' | 'superseded' | 'no_seal' | 'baseline_unavailable' | 'write_failed'> {
+  if (!seal || !seal.runId) return 'no_seal';
+  if (!baseline.ok) return 'baseline_unavailable';
+  const row = { document_id: documentId, user_id: userId, run_id: seal.runId, doc_seal_sig_hash: sha256(seal.sig), recorded_at: new Date().toISOString() };
+  try {
+    if (baseline.prevRunId === null) {
+      const { error } = await sb.from(EVIDENCE_RUNS_TABLE).insert(row);
+      if (!error) return 'recorded';
+      return String((error as { code?: unknown }).code) === '23505' ? 'superseded' : 'write_failed';
+    }
+    const { data, error } = await sb.from(EVIDENCE_RUNS_TABLE)
+      .update({ run_id: row.run_id, doc_seal_sig_hash: row.doc_seal_sig_hash, recorded_at: row.recorded_at })
+      .eq('document_id', documentId).eq('user_id', userId).eq('run_id', baseline.prevRunId).select('document_id');
+    if (error) return 'write_failed';
+    return Array.isArray(data) && data.length === 1 ? 'recorded' : 'superseded';
+  } catch {
+    return 'write_failed';
+  }
+}
+
+/** The record is still this run (checked right before the document write). */
+export async function authoritativeRunIs(sb: Sb, documentId: string, userId: string, runId: string | null | undefined): Promise<boolean> {
+  if (!runId) return false;
+  const b = await readRunBaseline(sb, documentId, userId);
+  return b.ok && b.prevRunId === runId;
+}
+
+function runMatches(documentId: string, userId: string, seal: Partial<DocumentSeal>, run: unknown): boolean {
+  const r = run as EvidenceRun | null | undefined;
+  if (!r || typeof seal.runId !== 'string' || !seal.runId || typeof seal.sig !== 'string') return false;
+  return String(r.document_id) === documentId && String(r.user_id) === userId && r.run_id === seal.runId
+    && eqHex(String(r.doc_seal_sig_hash || ''), sha256(seal.sig));
+}
+
+/**
+ * The OCR worker's seal is valid for the CURRENT page coverage (absent counts as null) AND it is the
+ * authoritative run recorded server-side for this document and customer.
+ */
 export function documentSealValid(documentId: string | null | undefined, userId: string, extractedData: unknown): boolean {
   const key = documentSealKey();
-  const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> };
+  const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> } & Record<symbol, unknown>;
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
-  return eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage, typeof seal.runId === 'string' ? seal.runId : null)));
+  if (!eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage, typeof seal.runId === 'string' ? seal.runId : null)))) return false;
+  return runMatches(String(documentId), userId, seal, ed[AUTHORITATIVE_RUN]);
 }
 
 /**

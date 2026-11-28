@@ -14,7 +14,8 @@
 export type HoldAction = 'reread' | 'upload_again' | 'retry' | 'review_again' | 'none';
 export type HoldSentence = { code: string; sentence: string; action: HoldAction; actionLabel: string | null };
 
-const LABELS: Record<HoldAction, string | null> = {
+/** The action labels (exported so the card never duplicates them; e.g. after reread-statement answers upload_again). */
+export const HOLD_ACTION_LABELS: Readonly<Record<HoldAction, string | null>> = {
   reread: 'Re-read statement',
   upload_again: 'Upload this statement again',
   retry: 'Try again',
@@ -45,7 +46,7 @@ export const ROWS_OUTSIDE_PERIOD_SENTENCE =
   `Some transactions read from this statement are dated outside its statement period, ${HELD}`;
 
 function make(code: string, sentence: string, action: HoldAction): HoldSentence {
-  return { code, sentence, action, actionLabel: LABELS[action] };
+  return { code, sentence, action, actionLabel: HOLD_ACTION_LABELS[action] };
 }
 
 /**
@@ -89,6 +90,10 @@ export function holdSentence(
       return make(code, `This statement can't be approved because it's on hold, so nothing was added to your account.`, 'none');
     case 'customer_attested_balances':
       return make(code, `Balances entered by hand can't confirm a statement on their own, ${HELD}`, 'none');
+    case 'same_source_test_only':
+      return make(code, "Byte checked this statement's totals against the transactions it read, but not against a separate reading yet, so it can't be added right now. It stays here, and nothing is added.", 'none');
+    case 'limited_evidence_insufficient':
+      return make(code, `This statement doesn't print totals, and Byte doesn't yet have enough other evidence to check it, ${HELD}`, 'none');
     case 'no_staged_rows':
       return make(code, `No transactions were read from this statement, ${HELD}`, 'upload_again');
     default:
@@ -101,5 +106,5 @@ export const HOLD_CODES = [
   'pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals',
   'rows_outside_period', 'page_coverage_unavailable', 'evidence_unverified', 'read_incomplete', 'coverage_unsigned',
   'coverage_check_unavailable', 'approval_check_unavailable', 'approval_stale', 'not_approvable',
-  'customer_attested_balances', 'no_staged_rows',
+  'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient',
 ] as const;
