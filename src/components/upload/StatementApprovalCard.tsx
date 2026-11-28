@@ -194,8 +194,11 @@ export function StatementApprovalCard({
     setNotice(CARD_TEXT.approveUnavailable);
   };
 
-  const held = readiness.state === "held";
-  const limited = readiness.state === "limited";
+  // Owner (via Prime HQ, 2026-11-28): a FAILED transaction check is never a limited statement; it stays
+  // held (no Approve). A limited card can only carry the UNAVAILABLE line.
+  const e4Failed = readiness.evidence.transactionMatch?.current === "fail";
+  const held = readiness.state === "held" || (readiness.state === "limited" && e4Failed);
+  const limited = readiness.state === "limited" && !e4Failed;
   const imported = phase === "imported";
   const totals = displayableStagedTotals(readiness);
   const shownHold = held ? hold : null;
@@ -242,6 +245,9 @@ export function StatementApprovalCard({
         </div>
         <div role="status" style={{ fontSize: 14, fontWeight: 700, marginTop: 4, color: stateColor }}>{stateText}</div>
         {shownHold && <div style={{ fontSize: 13.5, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{shownHold.sentence}</div>}
+        {held && !shownHold && e4Failed && (
+          <div style={{ fontSize: 13.5, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{transactionCheckLine(readiness.evidence.transactionMatch)}</div>
+        )}
         {limited && readiness.evidence.transactionMatch && readiness.evidence.transactionMatch.current !== "pass" && (
           <div style={{ fontSize: 13.5, color: T.amber, marginTop: 4, lineHeight: 1.5 }}>{transactionCheckLine(readiness.evidence.transactionMatch)}</div>
         )}
