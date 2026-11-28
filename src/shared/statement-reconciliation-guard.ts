@@ -77,7 +77,9 @@ const MEANING_KEYS: ReadonlyArray<[FigureMeaning, RegExp]> = [
   ['deposits', /^(deposits|totalDeposits|totalInflow|depositsCents)$/],
   ['withdrawals', /^(withdrawals|totalWithdrawals|totalOutflow|withdrawalsCents)$/],
   ['net', /^(netCashFlow|rawNetCashMovement|net)$/],
-  ['income', /^(income|actualIncome)$/],
+  // Owner two-tier rule (2026-11-28): only CONFIRMED income fields carry the income meaning; a
+  // by-category `income` bucket (which includes automatic-label suggestions) never verifies "income".
+  ['income', /^(actualIncome|incomeConfirmed)$/],
   ['spending', /^(spending|actualSpending)$/],
 ];
 

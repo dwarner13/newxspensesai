@@ -78,6 +78,8 @@ function lineFor(purpose: CashFlowPurpose, category: string, subcategory: string
       if (category === 'employment income' || EMPLOYMENT.has(subcategory)) return 'employment_income';
       if (category === 'business income' || subcategory === 'business') return 'business_deposits';
       return 'other_deposits';
+    // AR-1c §C7: money in with no confirmed purpose stays a deposit line (never income or refund).
+    case 'unconfirmed_inflow': return 'other_deposits';
     case 'refund': return 'refunds';
     case 'transfer_in': return subcategory === 'atm withdrawal' || subcategory === 'cash deposit' ? 'cash_deposits' : 'incoming_transfers';
     case 'debt_repayment_in': return 'card_loan_payments_received';

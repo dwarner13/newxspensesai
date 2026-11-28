@@ -136,6 +136,7 @@ describe('cash_flow_summary — authoritative period aggregate', () => {
     expect(r.queryStatus).toBe('verified');
     expect(r.cents).toEqual({
       income: 302500, refunds: 0,                // 3000 + |−25|
+      unconfirmedInflow: 0,          // AR-1c §C7: none in this fixture
       spending: 21099,               // 120.55 + 80.45 + 0 + 9.99
       transferIn: 50000,
       transferOut: 45500,            // 400 + 40 ATM + 15 Points Redemption
@@ -151,7 +152,10 @@ describe('cash_flow_summary — authoritative period aggregate', () => {
       netExcludingTransfersAndSavings: 249391, // owner 2026-11-26: explicit name, same value
     });
     expect(r.spending).toBe(210.99);
-    expect(r.income).toBe(3025);
+    // owner two-tier rule: MIXED rows have no customer category source → income is only suggested
+    expect(r.income).toBe(0);
+    expect(r.incomeConfirmed).toBe(0);
+    expect(r.incomeSuggestedByCategory).toBe(3025);
     expect(r.rawNetCashMovement).toBe(2238.91);
     expect(r.netExcludingInternalMovements).toBe(2493.91);
   });
@@ -163,7 +167,7 @@ describe('cash_flow_summary — authoritative period aggregate', () => {
     // owner 2026-11-26: net cash flow = total deposits − total withdrawals
     expect(r.netCashFlow).toBe(r.rawNetCashMovement);
     expect(r.netExcludingTransfersAndSavings).toBe(r.netExcludingInternalMovements);
-    expect(r.incomeTransactionCount).toBe(2);
+    expect(r.incomeTransactionCount).toBe(0); // confirmed income transactions only (two-tier rule)
     expect(r.spendingTransactionCount).toBe(4);
     expect(r.nonSpendTransactionCount).toBe(8); // 3 transfer-out, 2 debt, 2 savings, 1 conflict
     expect(r.transactionCount).toBe(15);        // 18 Sept rows − missing amount − Credit − Debit

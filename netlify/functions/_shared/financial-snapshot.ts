@@ -74,7 +74,8 @@ export async function buildFinancialSnapshot(
     period: { start: monthStartYmd, end: monthEndYmd },
   });
   const monthlyExpenses = month.cents.spending / 100;
-  const monthlyIncome = month.cents.income / 100;
+  // Owner two-tier rule (2026-11-28): confirmed income only.
+  const monthlyIncome = month.confirmed.cents.income / 100;
   // Owner 2026-11-26: net cash flow = total deposits − total withdrawals (rawNetCashMovement).
   const netCashflow = month.cents.rawNetCashMovement / 100;
 

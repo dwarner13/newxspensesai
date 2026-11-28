@@ -21,6 +21,7 @@ export const outputSchema = z.object({
   })),
   /** Money back on spending categories; never part of spending. */
   refunds: z.number().nullable(),
+  suggestedByCategory: z.object({ total: z.number(), count: z.number() }).nullable().optional(),
   queryStatus: z.enum(['verified', 'verified_zero', 'partial', 'query_error']),
   definition: z.string(),
 });

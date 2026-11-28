@@ -18,6 +18,7 @@ export type ExportKind = 'transactions' | 'accountant' | 'tax';
 export const PURPOSE_LABEL: Record<CashFlowPurpose, string> = {
   income: 'Income',
   refund: 'Refund',
+  unconfirmed_inflow: 'Money in, purpose not confirmed',
   spending: 'Spending',
   transfer_in: 'Transfer in',
   transfer_out: 'Transfer out',

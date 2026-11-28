@@ -212,8 +212,17 @@ export function isIncomeBroad(tx: ClassifiableTransaction): boolean {
 export type CashFlowDirection = 'inflow' | 'outflow' | 'unclassified';
 
 export type CashFlowPurpose =
-  /** Inflow that is not a transfer. */
+  /**
+   * CONFIRMED income only (AR-1c §C7, owner 2026-11-27): an inflow whose category is in the one
+   * standard income mapping (STANDARD_INCOME_CATEGORIES). Never a default.
+   */
   | 'income'
+  /**
+   * AR-1c §C7: money in whose purpose is NOT confirmed (uncategorized / other / "Deposit" /
+   * "E-Transfer" as a category / a customer's custom category / any unrecognised name). Never
+   * counted as income, refund or spending offset; shown on its own line for review in Tag.
+   */
+  | 'unconfirmed_inflow'
   /**
    * P-LIVE-03 (owner 2026-11-26): an inflow carrying an ordinary spending category (money coming
    * back from a merchant). Kept separate from income; it offsets spending in the net.
@@ -257,6 +266,27 @@ export interface CashFlowClassification {
   /** Why the row cannot contribute to money totals (null = it can). */
   excluded: CashFlowExclusion | null;
   conflicts: CashFlowConflict[];
+  /**
+   * Owner two-tier rule (AR-1c ENGINE REVIEW, 2026-11-28): true only when the purpose is confirmed —
+   * the category was set or approved by the customer (CUSTOMER_CONFIRMED_CATEGORY_SOURCES). An
+   * automatic label (AI, rule, merchant map, import default, unknown source) is only a SUGGESTION.
+   * Statement evidence (refund markers, own-account matches) will also confirm once it exists.
+   */
+  confirmed: boolean;
+}
+
+/**
+ * Category sources that prove the customer set or approved the category (owner two-tier rule).
+ * Equal to tag-status VERIFIED_CUSTOMER_SOURCES plus 'tag_confirmed' — the distinct source Tag
+ * writes for a change the customer explicitly confirmed (AR test keeps the two in step).
+ * 'tag_chat' / 'tag_rule' are NOT here: automatic writers used them too (origin unverified).
+ */
+export const CUSTOMER_CONFIRMED_CATEGORY_SOURCES: ReadonlySet<string> = new Set([
+  'user_edit', 'user_split', 'user_type_fix', 'tag_confirmed',
+]);
+
+export function isCustomerConfirmedCategorySource(source: unknown): boolean {
+  return typeof source === 'string' && CUSTOMER_CONFIRMED_CATEGORY_SOURCES.has(source.trim().toLowerCase());
 }
 
 /**
@@ -332,6 +362,41 @@ export const NOT_A_REFUND_CATEGORIES: ReadonlySet<string> = new Set(['', 'uncate
   'government benefits', 'benefits', 'pension', 'cashback', 'rewards']);
 
 /**
+ * AR-1c §C7 step 4 — the ONE standard income mapping (owner-approved): canonical income categories
+ * and their standard synonyms. An inflow is income only when its category (or subcategory) is here.
+ * Tag normalises legacy / OCR names onto these at import; this is the engine's safety net.
+ * Cashback / rewards stay income (unchanged behaviour; listed in the before/after report).
+ */
+export const STANDARD_INCOME_CATEGORIES: ReadonlySet<string> = new Set([
+  'income', 'business income', 'employment income',
+  'salary', 'salaries', 'payroll', 'wages', 'wage', 'pay', 'paycheque', 'paycheck', 'direct deposit income',
+  'pension', 'benefits', 'government benefits', 'interest', 'interest income', 'interest earned',
+  'dividends', 'dividend', 'investment income', 'rental income', 'cashback', 'rewards',
+]);
+
+/** Categories that are never a spending category for the refund signal (§C7 step 3). */
+const NOT_SPENDING_CATEGORIES: ReadonlySet<string> = new Set([
+  'income', 'business income', 'employment income', 'transfers', 'debt payments', 'investments', 'savings',
+  'other', 'uncategorized', 'needs review',
+]);
+let canonicalSpendingCache: ReadonlySet<string> | null = null;
+/**
+ * Canonical SPENDING categories (CANONICAL_CATEGORIES minus income / transfer / debt / savings /
+ * unresolved). An inflow on one of these is treated as a refund (P-LIVE-03 behaviour, unchanged) —
+ * a category signal; refund EVIDENCE (a reversal marker or matching outflow) is future work.
+ * A customer's custom or any unrecognised category is NOT here, so it is unconfirmed, never a refund.
+ */
+export function canonicalSpendingCategories(): ReadonlySet<string> {
+  if (!canonicalSpendingCache) {
+    canonicalSpendingCache = new Set(
+      CANONICAL_CATEGORIES.map(c => c.toLowerCase()).filter(c =>
+        !NOT_SPENDING_CATEGORIES.has(c) && !STANDARD_INCOME_CATEGORIES.has(c) && !NON_SPEND_CATEGORY_PURPOSE[c]),
+    );
+  }
+  return canonicalSpendingCache;
+}
+
+/**
  * Canonical income categories (CANONICAL_CATEGORIES 'Income', 'Business Income',
  * 'Employment Income'). Used ONLY to detect the income-category-on-outflow
  * conflict — never to set direction.
@@ -388,10 +453,12 @@ export function classifyCashFlow(tx: {
   category?: string | null;
   subcategory?: string | null;
   amount?: unknown;
+  /** Who set the category (live column). Decides `confirmed` only — never the purpose itself. */
+  category_source?: string | null;
 }): CashFlowClassification {
   const direction = cashFlowDirectionForType(tx.type);
   if (direction === 'unclassified') {
-    return { direction, purpose: 'unclassified', amountCents: null, excluded: 'unclassified_type', conflicts: [] };
+    return { direction, purpose: 'unclassified', amountCents: null, excluded: 'unclassified_type', conflicts: [], confirmed: false };
   }
 
   const parsed = parseTransactionAmount(tx.amount);
@@ -413,11 +480,16 @@ export function classifyCashFlow(tx: {
       if (nonSpend && nonSpend !== 'income_category') {
         purpose = 'income';
         conflicts.push('non_spend_category_on_inflow');
-      } else if (!nonSpend && !NOT_A_REFUND_CATEGORIES.has(category)) {
-        // P-LIVE-03: money back on an ordinary spending category is a refund, not income.
+      } else if (STANDARD_INCOME_CATEGORIES.has(category) || (!category && STANDARD_INCOME_CATEGORIES.has(subcategory))) {
+        // AR-1c §C7 step 4: the one standard income mapping (Salary, Payroll, Wages, Pension, …).
+        purpose = 'income';
+      } else if (canonicalSpendingCategories().has(category)) {
+        // P-LIVE-03 (unchanged): money back on a canonical spending category is a refund.
         purpose = 'refund';
       } else {
-        purpose = 'income';
+        // AR-1c §C7 step 5: purpose not confirmed — never refund, never income by default.
+        // (uncategorized, other, "Deposit", "E-Transfer" as a category, custom categories, unknown names)
+        purpose = 'unconfirmed_inflow';
       }
     }
     if (parsed !== null && parsed < 0) conflicts.push('negative_inflow');
@@ -432,10 +504,13 @@ export function classifyCashFlow(tx: {
     purpose = 'spending';
   }
 
+  // Two-tier rule: a purpose is confirmed only by the customer's own category decision.
+  // (unconfirmed_inflow has no purpose to confirm; it stays unconfirmed until Tag / the customer decides.)
+  const confirmed = purpose !== 'unconfirmed_inflow' && isCustomerConfirmedCategorySource(tx.category_source);
   if (parsed === null) {
-    return { direction, purpose, amountCents: null, excluded: 'missing_amount', conflicts };
+    return { direction, purpose, amountCents: null, excluded: 'missing_amount', conflicts, confirmed };
   }
-  return { direction, purpose, amountCents: Math.round(Math.abs(parsed) * 100), excluded: null, conflicts };
+  return { direction, purpose, amountCents: Math.round(Math.abs(parsed) * 100), excluded: null, conflicts, confirmed };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

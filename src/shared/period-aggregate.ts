@@ -29,6 +29,20 @@ export interface AggregateRow {
   type?: string | null;
   category?: string | null;
   subcategory?: string | null;
+  /** Who set the category — decides the confirmed tier only (owner two-tier rule). */
+  category_source?: string | null;
+}
+
+/**
+ * Owner two-tier rule (2026-11-28): the CONFIRMED portion of each purpose bucket (customer-set or
+ * customer-approved category). The rest of the bucket is only SUGGESTED by an automatic label.
+ * Subsets of the matching `cents` buckets; never added to totals separately.
+ */
+export interface ConfirmedPortions {
+  income: number;
+  refunds: number;
+  transferIn: number;
+  transferOut: number;
 }
 
 /** What the fetch knows about the row set it returned. */
@@ -60,6 +74,11 @@ export interface PeriodAggregate {
     income: number;
     /** P-LIVE-03: money back on an ordinary spending category (not income). */
     refunds: number;
+    /**
+     * AR-1c §C7: money in whose purpose is not confirmed. Part of deposits and of both nets
+     * (unchanged figures), never of income or refunds.
+     */
+    unconfirmedInflow: number;
     /** Ordinary consumption only. */
     spending: number;
     transferIn: number;
@@ -73,7 +92,7 @@ export interface PeriodAggregate {
     otherNonSpend: number;
     /** Outflow whose category contradicts its type (e.g. expense + "Income"). */
     classificationConflict: number;
-    /** income + refunds + transferIn + debtRepaymentsIn */
+    /** income + refunds + unconfirmedInflow + transferIn + debtRepaymentsIn */
     totalInflow: number;
     /** spending + transferOut + debtPayments + savingsInvestment + otherNonSpend + classificationConflict */
     totalOutflow: number;
@@ -85,7 +104,7 @@ export interface PeriodAggregate {
     rawNetCashMovement: number;
     /**
      * User-facing net with internal money movements removed:
-     * income + refunds − (spending + debtPayments + otherNonSpend + classificationConflict).
+     * income + refunds + unconfirmedInflow − (spending + debtPayments + otherNonSpend + classificationConflict).
      * Excludes transfers in/out and savings/investment movement.
      */
     netExcludingInternalMovements: number;
@@ -102,6 +121,7 @@ export interface PeriodAggregate {
     included: number;
     income: number;
     refunds: number;
+    unconfirmedInflow: number;
     spending: number;
     transferIn: number;
     transferOut: number;
@@ -111,6 +131,12 @@ export interface PeriodAggregate {
     otherNonSpend: number;
     classificationConflict: number;
   };
+  /**
+   * Owner two-tier rule: confirmed portions (customer-set / customer-approved category) of income,
+   * refunds and transfers. `cents.income − confirmed.cents.income` is income SUGGESTED by an
+   * automatic category label only — never presented as confirmed (Actual Income = confirmed).
+   */
+  confirmed: { cents: ConfirmedPortions; counts: ConfirmedPortions };
   /** Sorted by totalCents desc, then category, then purpose. */
   categories: AggregateCategoryTotal[];
   completeness: {
@@ -208,6 +234,7 @@ type Bucket = Exclude<CashFlowPurpose, 'unclassified'>;
 const BUCKET_KEY: Record<Bucket, keyof PeriodAggregate['counts'] & keyof PeriodAggregate['cents']> = {
   income: 'income',
   refund: 'refunds',
+  unconfirmed_inflow: 'unconfirmedInflow',
   spending: 'spending',
   transfer_in: 'transferIn',
   transfer_out: 'transferOut',
@@ -225,11 +252,11 @@ export function buildPeriodAggregate(
 ): PeriodAggregate {
   const period = opts.period ?? null;
   const sums = {
-    income: 0, refunds: 0, spending: 0, transferIn: 0, transferOut: 0,
+    income: 0, refunds: 0, unconfirmedInflow: 0, spending: 0, transferIn: 0, transferOut: 0,
     debtPayments: 0, debtRepaymentsIn: 0, savingsInvestment: 0, otherNonSpend: 0, classificationConflict: 0,
   };
   const counts: PeriodAggregate['counts'] = {
-    included: 0, income: 0, refunds: 0, spending: 0, transferIn: 0, transferOut: 0,
+    included: 0, income: 0, refunds: 0, unconfirmedInflow: 0, spending: 0, transferIn: 0, transferOut: 0,
     debtPayments: 0, debtRepaymentsIn: 0, savingsInvestment: 0, otherNonSpend: 0, classificationConflict: 0,
   };
   const excluded = { missingAmount: 0, missingDate: 0, outOfPeriod: 0, unclassifiedType: 0 };
@@ -240,6 +267,8 @@ export function buildPeriodAggregate(
     negative_inflow: 0,
   };
   const categoryMap = new Map<string, AggregateCategoryTotal>();
+  const confirmedCents: ConfirmedPortions = { income: 0, refunds: 0, transferIn: 0, transferOut: 0 };
+  const confirmedCounts: ConfirmedPortions = { income: 0, refunds: 0, transferIn: 0, transferOut: 0 };
 
   for (const row of rows) {
     const date = typeof row.date === 'string' && ISO_DATE.test(row.date) ? row.date.slice(0, 10) : null;
@@ -261,6 +290,10 @@ export function buildPeriodAggregate(
     sums[key] += amount;
     counts[key]++;
     counts.included++;
+    if (c.confirmed && (key === 'income' || key === 'refunds' || key === 'transferIn' || key === 'transferOut')) {
+      confirmedCents[key] += amount;
+      confirmedCounts[key]++;
+    }
 
     const category = (row.category || '').trim() || 'Uncategorized';
     const mapKey = `${category}\u0000${c.purpose}`;
@@ -277,7 +310,7 @@ export function buildPeriodAggregate(
     }
   }
 
-  const totalInflow = sums.income + sums.refunds + sums.transferIn + sums.debtRepaymentsIn;
+  const totalInflow = sums.income + sums.refunds + sums.unconfirmedInflow + sums.transferIn + sums.debtRepaymentsIn;
   const totalOutflow = sums.spending + sums.transferOut + sums.debtPayments
     + sums.savingsInvestment + sums.otherNonSpend + sums.classificationConflict;
   const categories = [...categoryMap.values()].sort((a, b) =>
@@ -293,11 +326,12 @@ export function buildPeriodAggregate(
       totalOutflow,
       rawNetCashMovement: totalInflow - totalOutflow,
       netExcludingInternalMovements:
-        sums.income + sums.refunds - (sums.spending + sums.debtPayments + sums.otherNonSpend + sums.classificationConflict),
+        sums.income + sums.refunds + sums.unconfirmedInflow - (sums.spending + sums.debtPayments + sums.otherNonSpend + sums.classificationConflict),
       netExcludingTransfersAndSavings:
-        sums.income + sums.refunds - (sums.spending + sums.debtPayments + sums.otherNonSpend + sums.classificationConflict),
+        sums.income + sums.refunds + sums.unconfirmedInflow - (sums.spending + sums.debtPayments + sums.otherNonSpend + sums.classificationConflict),
     },
     counts,
+    confirmed: { cents: confirmedCents, counts: confirmedCounts },
     categories,
     completeness: {
       complete,

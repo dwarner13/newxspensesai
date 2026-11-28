@@ -148,6 +148,9 @@ export function syntheticTransactions(n: number, userId = 'u-synthetic', opts: {
       type: isIncome ? 'income' : 'expense',
       category: isIncome ? 'Income' : ['Groceries', 'Dining', 'Fuel', 'Shopping'][i % 4],
       subcategory: null,
+      // Owner two-tier rule (2026-11-28): this fixture's payroll is customer-confirmed income, so its
+      // oracle totals are the confirmed figures. Automatic-label behaviour is tested separately.
+      category_source: isIncome ? 'user_edit' : null,
       merchant_name: isIncome ? 'Employer Payroll' : `Merchant ${i % 37}`,
       description: isIncome ? 'Payroll' : `Purchase ${i}`,
       import_id: opts.importId ?? 'imp-1',

@@ -18,6 +18,11 @@ export interface CrystalSummary {
   average: number | null;
   topMerchants: Array<{ merchant: string; total: number; count: number }>;
   refunds: number | null;
+  /**
+   * Owner two-tier rule (2026-11-28), income summaries only: income carried only by an automatic
+   * category label — a suggestion, never part of `total` (which is confirmed income).
+   */
+  suggestedByCategory?: { total: number; count: number } | null;
   queryStatus: 'verified' | 'verified_zero' | 'partial' | 'query_error';
   definition: string;
 }
@@ -28,7 +33,7 @@ export async function crystalSummary(
   purpose: 'income' | 'spending',
 ): Promise<CrystalSummary> {
   const definition = purpose === 'income'
-    ? 'Actual income: deposits that are not transfers, refunds or card/loan payments received (shared engine).'
+    ? 'Actual income (confirmed): deposits the customer categorized or approved as income — not transfers, refunds or card/loan payments received (shared engine). Income suggested only by an automatic category label is reported separately as suggestedByCategory and must not be called income.'
     : 'Actual spending: everyday purchases; excludes transfers, cash withdrawals, debt payments and savings (shared engine).';
   const fetched = await fetchTransactionsInRange(getSupabaseServerClient() as unknown as RangeFetchClient, {
     userId, startDate: range.startDate || ALL_HISTORY.start, endDate: range.endDate || ALL_HISTORY.end,
@@ -43,12 +48,15 @@ export async function crystalSummary(
   }
 
   let cents = 0; let count = 0; let refundCents = 0;
+  let suggestedCents = 0; let suggestedCount = 0;
   const merchants = new Map<string, { cents: number; count: number }>();
   for (const row of fetched.rows as Array<Record<string, unknown>>) {
     const c = classifyCashFlow(row as Parameters<typeof classifyCashFlow>[0]);
     if (c.excluded !== null || c.amountCents === null) continue;
-    if (c.purpose === 'refund') { refundCents += c.amountCents; continue; }
+    if (c.purpose === 'refund') { if (purpose === 'spending' || c.confirmed) refundCents += c.amountCents; continue; }
     if (c.purpose !== purpose) continue;
+    // Owner two-tier rule: for income, only customer-confirmed categories count; the rest is a suggestion.
+    if (purpose === 'income' && !c.confirmed) { suggestedCents += c.amountCents; suggestedCount++; continue; }
     cents += c.amountCents; count++;
     const name = String(row.merchant_name || row.merchant || 'Unknown');
     const m = merchants.get(name) ?? { cents: 0, count: 0 };
@@ -64,6 +72,7 @@ export async function crystalSummary(
     average: count > 0 ? Math.round(cents / count) / 100 : 0,
     topMerchants,
     refunds: refundCents / 100,
+    suggestedByCategory: purpose === 'income' ? { total: suggestedCents / 100, count: suggestedCount } : null,
     queryStatus: count === 0 ? 'verified_zero' : 'verified',
     definition,
   };

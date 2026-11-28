@@ -49,6 +49,12 @@ export const SUMMARY_WORDING = {
     // Owner's casing (2026-11-26 directive): Deposits, Withdrawals, Net Cash Flow, Actual Income, Actual Spending.
     deposits: 'Deposits', withdrawals: 'Withdrawals', netCashFlow: 'Net Cash Flow',
     actualIncome: 'Actual Income', actualSpending: 'Actual Spending', refunds: 'Refunds',
+    // AR-1c §C7 / owner O-C7-1 (2026-11-27): included in Deposits; never in income, refunds or
+    // transfers. Confirmed income only is "Actual Income".
+    unconfirmedMoneyIn: 'Money in — purpose not confirmed',
+    // Owner two-tier rule (2026-11-28): automatic category labels are suggestions, not facts.
+    incomeSuggested: 'Income suggested by category — not confirmed',
+    refundsSuggested: 'Refunds suggested by category — not confirmed',
     netExcludingTransfersAndSavings: 'Net Excluding Transfers and Savings',
   },
   insights: {
@@ -67,12 +73,18 @@ export interface SummaryV2Row extends AggregateRow { import_id?: string | null; 
 function labelsOf(agg: PeriodAggregate) {
   const c = agg.cents; const n = agg.counts;
   return {
-    deposits: money(c.totalInflow, n.income + n.refunds + n.transferIn + n.debtRepaymentsIn),
+    deposits: money(c.totalInflow, n.income + n.refunds + n.unconfirmedInflow + n.transferIn + n.debtRepaymentsIn),
     withdrawals: money(c.totalOutflow, n.spending + n.transferOut + n.debtPayments + n.savingsInvestment + n.otherNonSpend + n.classificationConflict),
     netCashFlow: money(c.rawNetCashMovement),
-    actualIncome: money(c.income, n.income),
+    // Owner two-tier rule (2026-11-28): Actual Income and Refunds are CONFIRMED only (customer-set or
+    // customer-approved category). Amounts carried only by an automatic category label are served
+    // separately as suggestions — never inside Actual Income or Refunds.
+    actualIncome: money(agg.confirmed.cents.income, agg.confirmed.counts.income),
+    incomeSuggested: money(c.income - agg.confirmed.cents.income, n.income - agg.confirmed.counts.income),
     actualSpending: money(c.spending, n.spending),
-    refunds: money(c.refunds, n.refunds),
+    refunds: money(agg.confirmed.cents.refunds, agg.confirmed.counts.refunds),
+    refundsSuggested: money(c.refunds - agg.confirmed.cents.refunds, n.refunds - agg.confirmed.counts.refunds),
+    unconfirmedMoneyIn: money(c.unconfirmedInflow, n.unconfirmedInflow),
   };
 }
 
@@ -82,6 +94,8 @@ function periodRow(label: string, start: string, end: string, agg: PeriodAggrega
     start, end, label,
     deposits: l.deposits.amount, withdrawals: l.withdrawals.amount, netCashFlow: l.netCashFlow.amount,
     actualIncome: l.actualIncome.amount, actualSpending: l.actualSpending.amount, refunds: l.refunds.amount,
+    incomeSuggested: l.incomeSuggested.amount, refundsSuggested: l.refundsSuggested.amount,
+    unconfirmedMoneyIn: l.unconfirmedMoneyIn.amount,
     count: agg.counts.included,
   };
 }
@@ -204,6 +218,18 @@ export function buildSummaryV2(input: {
     calendarMonths,
     needsReviewCount,
     needsReview,
+    /**
+     * Owner O-C7-1 (2026-11-27): the separate review count and amount for money in whose purpose is
+     * not confirmed. Part of Deposits; never income, refunds or transfers. Served only after a
+     * complete read (this summary is built from one), so Tag's queue and Prime cite the same figure.
+     */
+    unconfirmedMoneyIn: {
+      complete: true as const,
+      count: agg.counts.unconfirmedInflow,
+      cents: agg.cents.unconfirmedInflow,
+      amount: dollars(agg.cents.unconfirmedInflow),
+      label: SUMMARY_WORDING.labels.unconfirmedMoneyIn,
+    },
     perStatement,
     goals,
     possibleBusinessExpenses: {

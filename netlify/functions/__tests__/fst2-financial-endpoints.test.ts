@@ -117,9 +117,14 @@ describe('S0/S2b financial-summary reconciles with the oracle at 119 / 1,000 / 1
       expect(b.labels.deposits.cents).toBe(deposits);
       expect(b.labels.withdrawals.cents).toBe(withdrawals);
       expect(b.labels.netCashFlow.cents).toBe(deposits - withdrawals);          // net cash flow = deposits − withdrawals
-      expect(b.labels.actualIncome.cents).toBe(o.income);                       // never refunds / transfers / card payments
+      // Owner two-tier rule (2026-11-28): this generator labels every row automatically (category_source
+      // 'ai'), so NOTHING is confirmed — Actual Income / Refunds are 0 and the by-category amounts are
+      // served only as suggestions. Deposits, withdrawals and both nets are unchanged.
+      expect(b.labels.actualIncome.cents).toBe(0);
+      expect(b.labels.incomeSuggested.cents).toBe(o.income);                   // never refunds / transfers / card payments
       expect(b.labels.actualSpending.cents).toBe(o.spending);
-      expect(b.labels.refunds.cents).toBe(o.refunds);
+      expect(b.labels.refunds.cents).toBe(0);
+      expect(b.labels.refundsSuggested.cents).toBe(o.refunds);
       expect(b.netExcludingTransfersAndSavings.cents).toBe(o.income + o.refunds - (o.spending + o.debtPayments));
       // reconciled breakdown: lines add up to the raw totals; the 'Credit'-typed rows are reported unplaced, never guessed
       const lineSum = (dir: string) => Math.round(b.statementBreakdown.lines.filter((l: any) => l.direction === dir).reduce((x: number, l: any) => x + l.amount * 100, 0));

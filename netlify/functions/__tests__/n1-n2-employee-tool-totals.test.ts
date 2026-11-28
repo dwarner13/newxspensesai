@@ -46,8 +46,11 @@ describe('N1 transactions_query: display page separate from complete engine tota
     expect(v.totals.complete).toBe(true);
     expect(v.totals.transactionCount).toBe(1500);
     expect(v.totals.actualSpending).toBe(10000);       // groceries only: transfers / debt / refunds excluded
-    expect(v.totals.refunds).toBe(500);
-    expect(v.totals.actualIncome).toBe(100000);
+    // owner two-tier rule: these rows carry no customer category source → suggestions, not confirmed
+    expect(v.totals.refunds).toBe(0);
+    expect(v.totals.actualIncome).toBe(0);
+    expect(v.totals.refundsSuggestedByCategory).toBe(500);
+    expect(v.totals.incomeSuggestedByCategory).toBe(100000);
     expect(v.totals.deposits).toBe(100500);
     expect(v.totals.withdrawals).toBe(30000);          // 10,000 + 10,000 + 10,000
     expect(v.totals.netCashFlow).toBe(70500);
