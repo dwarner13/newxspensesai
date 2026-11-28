@@ -349,7 +349,7 @@ function PrimeStatusSystemView({ onRunCheck, lastCheck }: { onRunCheck?: () => v
               <span className="text-emerald-400">✓ Active</span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-300">PII masking</span>
+              <span className="text-slate-300">PII masking (chat messages)</span>
               <span className="text-emerald-400">✓ Active</span>
             </div>
           </div>

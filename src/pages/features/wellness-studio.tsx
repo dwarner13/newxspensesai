@@ -265,11 +265,7 @@ const WellnessStudioFeaturePage = () => {
             >
               <div className="flex items-center gap-2">
                 <Heart className="w-4 h-4" />
-                <span>Bank-level security</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <Crown className="w-4 h-4" />
-                <span>Your data stays private</span>
+                <span>Upfront about AI processing</span>
               </div>
               <div className="flex items-center gap-2">
                 <Zap className="w-4 h-4" />

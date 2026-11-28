@@ -6,7 +6,7 @@ import {
   Play, RefreshCw, CheckCircle, DollarSign, Users,
   Calendar, PieChart, ArrowRight, Upload, Download, 
   Eye, Sparkles, Award, Building2, Car, Utensils, 
-  Briefcase, ShoppingBag, Lightbulb, Rocket, Shield, Lock, Clock
+  Briefcase, ShoppingBag, Lightbulb, Rocket, Shield, Clock
 } from 'lucide-react';
 interface AIEmployee {
   name: string;
@@ -340,11 +340,7 @@ const BusinessIntelligence = () => {
             >
               <div className="flex items-center gap-2">
                 <Shield className="w-4 h-4" />
-                <span>Bank-level security</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <Lock className="w-4 h-4" />
-                <span>Your data stays private</span>
+                <span>Upfront about AI processing</span>
               </div>
               <div className="flex items-center gap-2">
                 <Clock className="w-4 h-4" />

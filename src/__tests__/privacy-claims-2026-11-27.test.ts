@@ -1,0 +1,57 @@
+/**
+ * Owner "PRIVACY DISCLOSURE APPROVAL" 2026-11-27 (direct). The upload disclosure names the real
+ * processors, says the full file is sent and may be processed outside Canada, and makes no provider
+ * training / retention / region promises. Customer-reachable pages carry no unsupported privacy or
+ * security claims (SOC 2, bank-level, never leaves, never shared, stays private, compliance claims).
+ * Legal pages (privacy policy, terms, data processing) are excluded: they await legal review.
+ */
+import { describe, it, expect } from 'vitest';
+import * as fs from 'fs';
+import * as path from 'path';
+import {
+  UPLOAD_PRIVACY_SUMMARY,
+  UPLOAD_PRIVACY_DETAILS,
+} from '../pages/UploadV2/UploadPrivacyNotice';
+
+const root = path.resolve(__dirname, '../..');
+const read = (p: string) => fs.readFileSync(path.join(root, p), 'utf8');
+
+const disclosure = [UPLOAD_PRIVACY_SUMMARY, ...UPLOAD_PRIVACY_DETAILS.map((d) => d.text)].join(' ');
+
+describe('upload privacy disclosure', () => {
+  it('names the processors by actual use', () => {
+    expect(disclosure).toMatch(/Anthropic \(Claude\)/);
+    expect(disclosure).toMatch(/Google Cloud Vision/);
+    expect(disclosure).toMatch(/OpenAI/);
+  });
+  it('says the full file is sent and may be processed outside Canada', () => {
+    expect(UPLOAD_PRIVACY_SUMMARY).toMatch(/full file/);
+    expect(UPLOAD_PRIVACY_SUMMARY).toMatch(/outside Canada/);
+  });
+  it('makes no provider training, retention or region promises', () => {
+    expect(disclosure).not.toMatch(/train|within 30 days|not stored|doesn't store|stores data in|global/i);
+  });
+  it('uses none of the banned words', () => {
+    expect(disclosure).not.toMatch(/verified|redact|deleted after|never shar|never leaves|SOC ?2/i);
+  });
+});
+
+const LIVE = [
+  'index.html',
+  'src/pages/AuthV2/LoginPageV2.tsx',
+  'src/pages/SettingsV2/SettingsPageV2.tsx',
+  'src/pages/AIEmployees.tsx',
+  'src/pages/features/business-intelligence.tsx',
+  'src/pages/features/financial-story.tsx',
+  'src/pages/features/tax-assistant.tsx',
+  'src/pages/features/wellness-studio.tsx',
+  'src/pages/features/BusinessExpenseIntelligencePage.tsx',
+  'src/components/prime/panels/PrimeTeamStatusPanel.tsx',
+];
+const BANNED = /SOC ?2|bank[- ]level|never leaves|never shar|stays private|GDPR and CCPA|256-bit|uptime SLA/i;
+
+describe('no unsupported privacy claims on live pages', () => {
+  it.each(LIVE)('%s', (p) => {
+    expect(read(p)).not.toMatch(BANNED);
+  });
+});

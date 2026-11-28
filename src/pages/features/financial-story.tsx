@@ -91,8 +91,7 @@ const FinancialStoryPage = () => {
             <div
               className="flex flex-wrap gap-6 justify-center mt-8 text-white/50 text-sm"
             >
-              <span>🔒 Bank-level security</span>
-              <span>📊 Your data stays private</span>
+              <span>🔒 Upfront about AI processing</span>
               <span>⚡ Setup in 2 minutes</span>
             </div>
           </div>
