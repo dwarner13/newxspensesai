@@ -35,6 +35,10 @@ alter table public.transactions enable row level security;
 create policy tx_owner on public.transactions for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
 grant select, insert, update, delete on public.transactions to authenticated;
 grant all on public.transactions to service_role;
+create table public.tag_activity_log (id uuid primary key default gen_random_uuid(), user_id uuid not null, transaction_id uuid, merchant_name text,
+  amount numeric, transaction_date date, previous_category text, previous_subcategory text, new_category text, new_subcategory text,
+  change_source text, change_note text, created_at timestamptz not null default now());
+grant all on public.tag_activity_log to service_role;
 -- Supabase default: new functions in public are executable by anon/authenticated (the migration must revoke).
 alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
 `;
@@ -493,6 +497,44 @@ await test('S', 'ordinary inserts (imports, browser) are NOT recorded as correct
   eq(await histCount(), n0, 'no records');
   for (const c of [s, cl]) assert(/permission denied/.test(await errOf(c.query(`select public.tch_append_record($1, gen_random_uuid(), 'customer_edit', 'x', null, '{}', null, '{}', '{}')`, [ALICE])) || ''), 'append');
   await s.end(); await cl.end();
+});
+
+// ═════ X. Exactly one record per change (no double records) ═════
+await test('X', "the app's record-first sequence (log row, guarded update, void on no-op) gives exactly ONE history record per changed row, none for the unchanged row", async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 3, { category: 'Uncategorized', source: 'none' });
+  await admin.query("update public.transactions set category = 'Gifts', category_source = 'user_edit' where id = $1", [rs[2].id]); // protected row
+  const before = await histCount();
+  // historyFirstUpdate, step for step: 1) log rows  2) guarded update  3) void the unapplied record
+  const log = await s.query("insert into public.tag_activity_log (user_id, transaction_id, change_source, previous_category, new_category) select $1, unnest($2::uuid[]), 'bulk_move_category.row', 'Uncategorized', 'Dining' returning id, transaction_id", [ALICE, rs.map(r => r.id)]);
+  const done = await s.query("update public.transactions set category = 'Dining', category_source = 'tag_chat' where id = any($1::uuid[]) and user_id = $2 and (category_source is null or category_source not in ('user_edit','user_split','user_type_fix','tag_rule','tag_chat')) returning id", [rs.map(r => r.id), ALICE]);
+  const changed = new Set(done.rows.map(r => r.id));
+  const voidIds = log.rows.filter(r => !changed.has(r.transaction_id)).map(r => r.id);
+  await s.query("update public.tag_activity_log set change_source = 'bulk_move_category.row.void' where id = any($1::uuid[])", [voidIds]);
+  eq(done.rows.length, 2, 'two rows changed');
+  const recs = await hist('transaction_id = any($1::uuid[]) and seq > 0', [rs.map(r => r.id)]);
+  const after = await histCount();
+  eq(after - before, 2, 'exactly one history record per changed row (the log inserts/voids add none)');
+  eq(recs.filter(r => r.transaction_id === rs[0].id).length, 1, 'row 1: one record');
+  eq(recs.filter(r => r.transaction_id === rs[1].id && r.new_values.category === 'Dining').length, 1, 'row 2: one record');
+  eq(recs.filter(r => r.transaction_id === rs[2].id && r.new_values.category === 'Dining').length, 0, 'protected row: none');
+  await s.end();
+});
+await test('X', 'one statement changing several fields of a row = one record (not one per field); each separate change = its own record', async () => {
+  const s = await svc(); const [r] = await fresh(ALICE, 1); const before = await histCount();
+  await s.query("update public.transactions set category = 'Dining', subcategory = 'Cafe', category_source = 'tag_chat', type = 'expense', merchant_name = 'Synthetic Cafe' where id = $1", [r.id]);
+  eq(await histCount() - before, 1, 'one record');
+  const h = (await hist('transaction_id = $1', [r.id]))[0];
+  eq(Object.keys(h.new_values).sort(), ['category', 'category_source', 'merchant_name', 'subcategory'], 'only changed fields (type unchanged)');
+  await s.query("update public.transactions set category = 'Travel' where id = $1", [r.id]);
+  eq(await histCount() - before, 2, 'second change, second record'); await s.end();
+});
+await test('X', 'function paths: apply / revert / split each write exactly one record per changed row', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 4); const ctx = ctxConfirmed(); const b0 = await histCount();
+  await apply(s, ALICE, ctx, rowsFor(rs, { category: 'Dining', category_source: 'tag_chat' })); eq(await histCount() - b0, 4, 'apply');
+  await revert(s, ALICE, ctx.proposal_ref, ctxConfirmed(), nodeFingerprint(rs.map(r => r.id))); eq(await histCount() - b0, 8, 'revert');
+  const [o] = await fresh(ALICE, 1); await admin.query('update public.transactions set amount = -30.00 where id = $1', [o.id]); const b1 = await histCount();
+  await splitCall(s, ALICE, o.id, { amount: -30, category_source: 'none' }, [{ amount: 10, category: 'A' }, { amount: 10, category: 'B' }, { amount: 10, category: 'C' }]);
+  eq(await histCount() - b1, 3, 'split: original + 2 new rows'); await s.end();
 });
 
 // ═════ G. Integrity of the trail ═════
