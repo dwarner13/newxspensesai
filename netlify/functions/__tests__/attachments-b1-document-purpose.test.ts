@@ -428,6 +428,31 @@ describe('smart-import-init — purpose is decided server-side', () => {
       expect(r.json.status).toBe('reused');
     });
 
+    // AI Architecture HQ (on 6dbd47b4): once the upload screen lets a file through again after it was
+    // removed from History, the server must not reuse the old document and reattach to the removed import.
+    it('inside 72 h but every import removed from History → a fresh row, never the old document', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      old.created_at = hoursAgo(1);
+      (db.imports ||= []).push({ id: 'imp-removed-1', user_id: USER_A, document_id: old.id, status: 'committed', deleted_at: hoursAgo(0.5) });
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before + 1);
+      expect(created().id).not.toBe(old.id);
+    });
+
+    it('inside 72 h with a LIVE import → still reused (duplicate protection unchanged)', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      old.created_at = hoursAgo(1);
+      (db.imports ||= []).push({ id: 'imp-live-1', user_id: USER_A, document_id: old.id, status: 'parsed', deleted_at: null });
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(db.user_documents.length).toBe(before);
+      expect(r.json.status).toBe('reused');
+    });
+
     it('isReusableExistingDocument: ownership AND retention are both required', () => {
       const now = new Date('2026-11-27T12:00:00Z');
       const at = (h: number) => new Date(now.getTime() - h * 3600 * 1000).toISOString();

@@ -60,6 +60,24 @@ export function isReusableExistingDocument(
   return isOwnedStoragePath(doc.storage_path, userId) && isOriginalWithinRetention(doc.created_at ?? null, now);
 }
 
+/**
+ * U-A: a document whose imports were ALL removed from History (soft-deleted: deleted_at set) is not
+ * reused for a re-upload, so the new upload never reattaches to a removed import. The upload screen
+ * releases the duplicate check in that case too (src/pages/UploadV2/duplicateRelease.ts). If the
+ * imports can't be read, the answer is "removed" (no reuse → fresh row), which is safe either way.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- same untyped Supabase admin client as the other helpers here
+export async function removedFromHistory(sb: any, docId: string, userId: string): Promise<boolean> {
+  const { data, error } = await sb
+    .from('imports')
+    .select('id, deleted_at')
+    .eq('document_id', docId)
+    .eq('user_id', userId);
+  if (error) return true;
+  const list = (data as Array<{ deleted_at?: string | null }> | null) ?? [];
+  return list.length > 0 && list.every((imp) => Boolean(imp.deleted_at));
+}
+
 type ExistingDoc = {
   id: string;
   status: string | null;
@@ -401,7 +419,8 @@ export const handler: Handler = async (event) => {
       !existingDocError &&
       existingDocData &&
       isReusableExistingDocument(existingDocData, userId) &&
-      effectivePurpose(existingDocData) === purpose
+      effectivePurpose(existingDocData) === purpose &&
+      !(await removedFromHistory(sb, existingDocData.id, userId))
     ) {
       existingByUploadHash = existingDocData;
     }
@@ -508,7 +527,10 @@ export const handler: Handler = async (event) => {
         .limit(1)
         .maybeSingle();
       if (racedDoc?.id) {
-        const racedReusable = isReusableExistingDocument(racedDoc, userId) && effectivePurpose(racedDoc) === purpose;
+        const racedReusable =
+          isReusableExistingDocument(racedDoc, userId) &&
+          effectivePurpose(racedDoc) === purpose &&
+          !(await removedFromHistory(sb, racedDoc.id, userId));
         if (isOcrLikeMime(effectiveMime) || isOcrLikeFileName(fileName) || !racedReusable) {
           // Insert a fresh row without upload_hash rather than reusing the raced row when it is an OCR
           // document, OR when the raced row may not be reused (U-A: original past the 72-hour window,
@@ -532,7 +554,8 @@ export const handler: Handler = async (event) => {
         racedDoc?.id &&
         (!insertedDoc || insertError) &&
         isReusableExistingDocument(racedDoc, userId) &&
-        effectivePurpose(racedDoc) === purpose
+        effectivePurpose(racedDoc) === purpose &&
+        !(await removedFromHistory(sb, racedDoc.id, userId))
       ) {
         console.log('[smart-import-init] doc_row_reused', {
           docId: racedDoc.id,
