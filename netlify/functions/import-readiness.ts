@@ -17,6 +17,8 @@ import { admin } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import { evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
+import { holdSentence } from '../../src/shared/importHoldSentences';
+import { isOriginalWithinRetention } from '../../src/shared/document-access';
 
 const headers = {
   'Content-Type': 'application/json',
@@ -47,6 +49,7 @@ export const handler: Handler = async (event) => {
       documentId: inputs.importRow.document_id, stagedFetch: inputs.stagedFetch, stagedTotals: inputs.stagedTotals,
     });
     const approval = ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).customerApproval as { evaluationId?: string } | undefined;
+    const originalWithinRetention = isOriginalWithinRetention(inputs.documentCreatedAt ?? null);
     return {
       importId,
       status: inputs.importRow.status,
@@ -56,6 +59,10 @@ export const handler: Handler = async (event) => {
       // After commit: Byte's notice and Tag's categorization status (the card continues Tag while it is
       // pending / incomplete / timeout; 'finished' only when Tag answered ok && complete).
       postCommit: ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).postCommit ?? null,
+      // Whether the stored original can still be re-read (72 h); the card's sentence and ONE action come from
+      // the shared holdSentence (plan 8.16), never decided by the card.
+      originalWithinRetention,
+      hold: readiness.evidence.held ? holdSentence(readiness.evidence.held.code, readiness.evidence.held.details as Record<string, unknown> | null, { originalWithinRetention }) : null,
     };
   };
 
