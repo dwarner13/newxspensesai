@@ -709,6 +709,16 @@ await test('V', 'R1: the health check reports every guarding trigger; a disabled
   const h = (await s.query('select public.transaction_history_health() h')).rows[0].h;
   await admin.query('alter table public.transactions enable trigger transaction_change_history_record');
   eq([h.ok, h.problems.length, h.problems[0].table, h.problems[0].trigger, h.problems[0].state], [false, 1, 'transactions', 'transaction_change_history_record', 'disabled'], 'named');
+  // ENABLE REPLICA: fires only in replica mode, so off in normal operation — must be reported, never ok
+  await admin.query('alter table public.transaction_change_history enable replica trigger tch_append_only');
+  const hr = (await s.query('select public.transaction_history_health() h')).rows[0].h;
+  await admin.query('alter table public.transaction_change_history enable trigger tch_append_only');
+  eq([hr.ok, hr.problems.length, hr.problems[0].trigger, hr.problems[0].state], [false, 1, 'tch_append_only', 'replica_only'], 'replica-only reported');
+  await admin.query('alter table public.transactions enable always trigger transaction_owner_immutable');
+  const ha = (await s.query('select public.transaction_history_health() h')).rows[0].h;
+  await admin.query('alter table public.transactions enable trigger transaction_owner_immutable');
+  eq(ha.ok, true, "'always' is healthy");
+  eq((await s.query('select public.transaction_history_health() h')).rows[0].h.ok, true, 'healthy again');
   const cl = await client(ALICE); assert(/permission denied/.test(await errOf(cl.query('select public.transaction_history_health()')) || ''), 'browser'); await cl.end();
   await s.end();
 });
