@@ -29,11 +29,21 @@ const FX_LINE = /foreign\s+currency|exchange\s+rate|\bconver(?:ted|sion)\b|\bfx\
  * ANYWHERE and are never suppressed by the promo or FX filters. AI Architecture HQ: a USD statement
  * silently imported as CAD corrupts every figure, so it is worse than a visible, recoverable false hold.
  */
+/**
+ * Statement-level form only: "all amount(s) …", plural "amounts …", or "amount is/shown/stated/
+ * expressed in …". A singular "amount in US dollars" with no verb is a per-transaction FX row on a CAD
+ * card ("Amount in U.S. dollars 11.50 converted at 1.3712", "Original amount in US dollars: 11.50") and
+ * never counts; neither does any form directly followed by an amount.
+ */
+const STATEMENT_LEVEL =
+  String.raw`\b(?:all\s+amounts?(?:\s+(?:are|is))?(?:\s+(?:shown|stated|expressed))?|amounts(?:\s+(?:are|is))?(?:\s+(?:shown|stated|expressed))?|amount\s+(?:is\s+)?(?:shown|stated|expressed))\s+in\s+`;
+const NO_AMOUNT_AFTER = String.raw`\b(?!\s*[:-]?\s*(?:US)?\$?\s*\d)`;
+const explicit = (currencyWords: string) => new RegExp(STATEMENT_LEVEL + currencyWords + NO_AMOUNT_AFTER, 'i');
 const EXPLICIT_RULES: Array<{ code: StatementCurrencyCode; re: RegExp }> = [
-  { code: 'USD', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+(?:U\.?\s?S\.?|US|United\s+States)\s+(?:dollars|funds)\b/i },
-  { code: 'CAD', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+canadian\s+(?:dollars|funds)\b/i },
-  { code: 'EUR', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+euros?\b/i },
-  { code: 'GBP', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+(?:pounds\s+sterling|british\s+pounds|sterling)\b/i },
+  { code: 'USD', re: explicit(String.raw`(?:U\.?\s?S\.?|US|United\s+States)\s+(?:dollars|funds)`) },
+  { code: 'CAD', re: explicit(String.raw`canadian\s+(?:dollars|funds)`) },
+  { code: 'EUR', re: explicit(String.raw`euros?`) },
+  { code: 'GBP', re: explicit(String.raw`(?:pounds\s+sterling|british\s+pounds|sterling)`) },
 ];
 // A currency LABEL, not an FX row: never after "foreign" ("Foreign Currency - USD 11.50" is a purchase
 // line on a CAD card), and never directly followed by an amount.

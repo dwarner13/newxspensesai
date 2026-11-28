@@ -117,6 +117,31 @@ describe('no false holds from promotional text', () => {
     expect(detectStatementCurrency(t)).toMatchObject({ code: 'USD', basis: 'printed' });
   });
 
+  // AI Architecture HQ: per-transaction FX rows phrased as "amount in US dollars" must not count.
+  it.each([
+    'Amount in U.S. dollars 11.50 converted at 1.3712',
+    'Original amount in US dollars: 11.50',
+    'Amount in US dollars $11.50',
+  ])('CAD card row "%s" stays CAD', (row) => {
+    const t = [...header, 'MAR 03 SYNTHETIC STORE NY 15.80', row].join('\n');
+    expect(detectStatementCurrency(t)).toMatchObject({ code: 'CAD', basis: 'assumed_default' });
+  });
+
+  it('a CAD card that says "Canadian dollars" and has a USD FX row is CAD, not conflicting', () => {
+    const t = [...header, 'All amounts are in Canadian dollars', 'Amount in U.S. dollars 11.50 converted at 1.3712'].join('\n');
+    expect(detectStatementCurrency(t)).toMatchObject({ code: 'CAD', basis: 'printed' });
+  });
+
+  it.each([
+    'All amounts are in US dollars',
+    'Amounts shown in U.S. dollars',
+    'All amounts in US dollars.',
+    'Amount is stated in US dollars',
+  ])('statement-level "%s" is still held', (line) => {
+    const t = ['Synthetic Bank', line, ...body].join('\n');
+    expect(currencyHold(detectStatementCurrency(t))?.reason).toBe('currency_not_supported');
+  });
+
   it('"Foreign currency: USD 11.50" on a CAD card is a purchase line, not a currency label', () => {
     const t = [...header, 'MAR 03 SYNTHETIC STORE NY 15.80', 'Foreign currency: USD 11.50', 'Currency - USD 11.50'].join('\n');
     expect(detectStatementCurrency(t)).toMatchObject({ code: 'CAD', basis: 'assumed_default' });
