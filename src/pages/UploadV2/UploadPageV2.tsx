@@ -344,6 +344,9 @@ export default function UploadPageV2() {
   const receiptCameraRef = useRef<HTMLInputElement>(null);
   const dragCount = useRef(0);
   const processingRef = useRef(false);
+  // Each import's delayed second apply-category-rules pass, so the batch's review read waits for it
+  // (Tag HQ 2026-11-27: the second pass can still change the statement after an earlier read).
+  const secondPassRef = useRef(new Map<string, Promise<void>>());
   const pausedRef = useRef(false);
   const [isPaused, setIsPaused] = useState(false);
   const queueRef = useRef<QueueItem[]>([]);
@@ -773,8 +776,8 @@ export default function UploadPageV2() {
           // smart-import-sync AI sweep runs fire-and-forget inside the pipeline
           // and may overwrite our categories AFTER the first apply-category-rules
           // call. Wait 10s then re-run so hardcoded rules always win.
-          setTimeout(async () => {
-            if (!session?.access_token) return;
+          const secondPass = new Promise<void>(resolve => setTimeout(async () => {
+            if (!session?.access_token) { resolve(); return; }
             try {
               const rulesBody2: Record<string, unknown> = { limit: 500 };
               if (importId) rulesBody2.import_id = importId;
@@ -793,7 +796,9 @@ export default function UploadPageV2() {
             } catch (err2) {
               console.error('[UploadV2] apply-category-rules second pass threw', err2);
             }
-          }, 10000);
+            resolve();
+          }, 10000));
+          if (importId) secondPassRef.current.set(importId, secondPass);
         } else {
           console.warn('[UploadV2] Skipping apply-category-rules - missing token');
         }
@@ -968,7 +973,10 @@ export default function UploadPageV2() {
     batchKeyRef.current = batchImportKey;
     setBatchSummary({ state: 'loading' });
     let cancelled = false;
-    fetchFinancialSummary({ ...allTimeRange(), importIds: batchImportKey.split(',') })
+    const ids = batchImportKey.split(',');
+    // Read only after every import's second category pass has settled.
+    Promise.all(ids.map(id => secondPassRef.current.get(id) ?? Promise.resolve()))
+      .then(() => fetchFinancialSummary({ ...allTimeRange(), importIds: ids }))
       .then(result => { if (!cancelled && batchKeyRef.current === batchImportKey) setBatchSummary(batchSummaryFrom(result)); })
       .catch(() => { if (!cancelled && batchKeyRef.current === batchImportKey) setBatchSummary({ state: 'unavailable' }); });
     return () => { cancelled = true; };
