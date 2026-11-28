@@ -189,6 +189,51 @@ describe('daily auto-categorizer (tag-categorize-committed)', () => {
   });
 });
 
+// Owner "SHARED IMPORT APPROVAL FOLLOW-UP" (2026-11-28): commit-import triggers Tag for THAT import only.
+describe('tag-categorize-committed scoped to one committed import (importId)', () => {
+  const IMP_A = 'aaaaaaaa-0000-4000-8000-00000000000a';
+  const IMP_B = 'bbbbbbbb-0000-4000-8000-00000000000b';
+  beforeEach(() => {
+    db.imports = [{ id: IMP_A, user_id: ALICE, status: 'committed' }, { id: IMP_B, user_id: ALICE, status: 'committed' },
+      { id: 'cccccccc-0000-4000-8000-00000000000c', user_id: ALICE, status: 'parsed' }, { id: 'dddddddd-0000-4000-8000-00000000000d', user_id: BOB, status: 'committed' }];
+    db.transactions.push(
+      tx('a-gap', 'Uncategorized', null, 'NETFLIX.COM', { import_id: IMP_A }),
+      tx('a-ai-other', 'Other', 'ai', 'NETFLIX.COM', { import_id: IMP_A }),
+      tx('a-mine', 'Shopping', 'user_edit', 'NETFLIX.COM', { import_id: IMP_A }),
+      tx('b-gap', 'Uncategorized', null, 'NETFLIX.COM', { import_id: IMP_B }),
+      tx('b-ai-other', 'Other', 'ai', 'NETFLIX.COM', { import_id: IMP_B }),
+    );
+  });
+  it('touches only that import (both passes); other imports and protected rows untouched; reports complete', async () => {
+    const out = await call('tag-categorize-committed', { importId: IMP_A, limit: 500 });
+    expect(out).toMatchObject({ ok: true, importId: IMP_A, complete: true, failed: 0 });
+    expect(get('a-gap').category).not.toBe('Uncategorized');
+    expect(get('a-ai-other').category).not.toBe('Other');
+    expect(get('a-mine')).toMatchObject({ category: 'Shopping', category_source: 'user_edit' });
+    expect(get('b-gap').category).toBe('Uncategorized');
+    expect(get('b-ai-other').category).toBe('Other');
+    expect(get('w-gap').category).toBe('Uncategorized'); // the customer's other uncategorized rows
+  });
+  it('idempotent: a second call changes nothing already categorized and is still complete', async () => {
+    await call('tag-categorize-committed', { importId: IMP_A });
+    const snap = JSON.stringify(db.transactions);
+    const again = await call('tag-categorize-committed', { importId: IMP_A });
+    expect(JSON.stringify(db.transactions)).toBe(snap);
+    expect(again).toMatchObject({ ok: true, complete: true });
+  });
+  it('never for an uncommitted, unknown, another customer\'s or malformed import', async () => {
+    expect(await call('tag-categorize-committed', { importId: 'cccccccc-0000-4000-8000-00000000000c' })).toMatchObject({ ok: false, error: 'import_not_committed', status: 'parsed' });
+    expect(await call('tag-categorize-committed', { importId: 'dddddddd-0000-4000-8000-00000000000d' })).toMatchObject({ ok: false, error: 'import_not_found' });
+    expect(await call('tag-categorize-committed', { importId: 'eeeeeeee-0000-4000-8000-00000000000e' })).toMatchObject({ ok: false, error: 'import_not_found' });
+    expect(await call('tag-categorize-committed', { importId: 'not-a-uuid' })).toMatchObject({ ok: false, error: 'invalid_import_id' });
+    expect(txUpdates).toBe(0);
+  });
+  it('a read that fills the limit is NOT complete (more may remain — call again)', async () => {
+    const out = await call('tag-categorize-committed', { importId: IMP_A, limit: 2 });
+    expect(out).toMatchObject({ ok: true, complete: false });
+  });
+});
+
 describe('Reclassify Other (tag-reclassify-other)', () => {
   it('protected rows untouched; map matches labelled merchant_map (never tag_rule); verified counts', async () => {
     const before = snapshotProtected();
