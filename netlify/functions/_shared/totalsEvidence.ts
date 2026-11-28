@@ -18,9 +18,18 @@
  *   'absent'           the model gave no number;
  *   'no_text'          no statement text was available, so nothing can be shown to be printed. Fails
  *                      closed: treated as not printed.
- * A coincidence (a total equal to some other printed figure) can only make a total look printed. The
- * reconciliation still compares it with the row sums, so a wrong match makes the check fail and the
- * statement is held; it cannot make wrong rows pass.
+ * Row-explained occurrences (Prime HQ P5 finding, 2026-11-28). A CALCULATED total equals the row sum by
+ * construction. When a direction has exactly one extracted row, that sum IS the row's amount, which
+ * appears in the text, so it would look printed, and the comparison would be circular (for example: no
+ * totals printed, 2 deposits, Vision reads 1 and "calculates" totalAdded = that deposit). So a figure
+ * counts as printed only when it occurs in the text MORE times than the extracted rows with that same
+ * amount explain (any direction; counting every row is the stricter choice). A genuinely printed total
+ * line always adds an occurrence of its own, so it still counts.
+ * Residual, fail-safe direction only: a figure that appears again elsewhere (for example the same amount
+ * on two lines) can still look printed; the rows must then still add up to it.
+ * Balances (opening / closing) are classified the same way but are NOT used as evidence by the commit
+ * gate: a closing balance calculated after a dropped final row equals a running-balance figure that is
+ * printed. They must not become evidence until that is handled (Batch 2).
  */
 
 export type TotalsField = 'totalDeducted' | 'totalAdded' | 'openingBalance' | 'closingBalance';
@@ -33,17 +42,23 @@ export type FieldProvenance = 'printed' | 'not_in_text' | 'absent' | 'no_text';
  * money).
  */
 export function moneyCentsInText(text: string): Set<number> {
-  const out = new Set<number>();
+  return new Set(moneyCentsCounts(text).keys());
+}
+
+/** Every money figure in the text → how many times it occurs (absolute cents). */
+export function moneyCentsCounts(text: string): Map<number, number> {
+  const out = new Map<number, number>();
+  const add = (cents: number) => out.set(cents, (out.get(cents) ?? 0) + 1);
   const s = String(text || '');
   // English: thousands with comma or nothing, '.' decimals. OCR of a scan can read the thousands comma
   // as ';' (seen in the live benchmark: "1,070.12" read as "1;070.12"), so ';' is accepted there. That
   // can only make a figure count as printed; the rows must still add up to it.
   for (const m of s.matchAll(/(?<![\d.,;])\d{1,3}(?:[,;]\d{3})+\.\d{2}(?!\d)|(?<![\d.,;])\d+\.\d{2}(?!\d)/g)) {
-    out.add(Math.round(Number(m[0].replace(/[,;]/g, '')) * 100));
+    add(Math.round(Number(m[0].replace(/[,;]/g, '')) * 100));
   }
   // French Canadian: space / no-break space (\s covers both Unicode spaces) / '.' thousands, ',' decimals.
   for (const m of s.matchAll(/(?<![\d.,])\d{1,3}(?:[\s.]\d{3})+,\d{2}(?!\d)|(?<![\d.,])\d+,\d{2}(?!\d)/g)) {
-    out.add(Math.round(Number(m[0].replace(/[\s.]/g, '').replace(',', '.')) * 100));
+    add(Math.round(Number(m[0].replace(/[\s.]/g, '').replace(',', '.')) * 100));
   }
   return out;
 }
@@ -55,10 +70,25 @@ export type TotalsProvenance = {
   textAvailable: boolean;
 };
 
-export function classifyTotalsProvenance(summary: Record<string, unknown> | null | undefined, statementText: string | null | undefined): TotalsProvenance {
+/**
+ * @param rowAmounts the extracted rows' amounts (signed or not). Required: without them a calculated
+ *   single-row total cannot be told apart from a printed one.
+ */
+export function classifyTotalsProvenance(
+  summary: Record<string, unknown> | null | undefined,
+  statementText: string | null | undefined,
+  rowAmounts: readonly unknown[],
+): TotalsProvenance {
   const text = String(statementText || '');
   const textAvailable = text.trim().length > 0;
-  const cents = textAvailable ? moneyCentsInText(text) : new Set<number>();
+  const counts = textAvailable ? moneyCentsCounts(text) : new Map<number, number>();
+  const rowCents = new Map<number, number>();
+  for (const a of rowAmounts || []) {
+    const n = typeof a === 'number' ? a : Number(a);
+    if (!Number.isFinite(n)) continue;
+    const c = Math.round(Math.abs(n) * 100);
+    rowCents.set(c, (rowCents.get(c) ?? 0) + 1);
+  }
   const fields = {} as Record<TotalsField, FieldProvenance>;
   const printed: Partial<Record<TotalsField, number>> = {};
   const calculatedOrUnconfirmed: Partial<Record<TotalsField, number>> = {};
@@ -66,7 +96,8 @@ export function classifyTotalsProvenance(summary: Record<string, unknown> | null
     const v = summary ? summary[f] : undefined;
     if (typeof v !== 'number' || !Number.isFinite(v)) { fields[f] = 'absent'; continue; }
     if (!textAvailable) { fields[f] = 'no_text'; calculatedOrUnconfirmed[f] = v; continue; }
-    if (cents.has(Math.round(Math.abs(v) * 100))) { fields[f] = 'printed'; printed[f] = v; }
+    const c = Math.round(Math.abs(v) * 100);
+    if ((counts.get(c) ?? 0) > (rowCents.get(c) ?? 0)) { fields[f] = 'printed'; printed[f] = v; }
     else { fields[f] = 'not_in_text'; calculatedOrUnconfirmed[f] = v; }
   }
   return { fields, printed, calculatedOrUnconfirmed, textAvailable };

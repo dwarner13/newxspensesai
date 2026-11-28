@@ -1351,7 +1351,9 @@ async function processNormalizationInBackground(
               // text count as printed. Figures the model calculated (or misread) are kept apart as
               // calculatedTotals, a diagnostic that is never evidence, so the rows are never
               // "verified" against sums of themselves.
-              const provenance = classifyTotalsProvenance(vs, guardedOcrInputText);
+              // The staged rows' amounts are passed so a figure explained by a row (a single-row
+              // "total" the model calculated) is not mistaken for a printed total (P5 finding).
+              const provenance = classifyTotalsProvenance(vs, guardedOcrInputText, primaryTxns.map((t: { amount?: unknown }) => t?.amount));
               const p = provenance.printed;
               const visionTotals = {
                 totalDeducted: p.totalDeducted ?? null,
