@@ -64,11 +64,21 @@ export type RereadSuggestion = {
   type: 'Purchase' | 'Credit' | 'Payment';
 };
 const MAX_SUGGESTIONS = 20;
-const NON_TRANSACTION_LINE = /\b(BALANCE|TOTAL|SUBTOTAL|INTEREST\s+(CHARGED|RATE|PAID\s+TO\s+DATE)|MINIMUM\s+PAYMENT|CREDIT\s+LIMIT|AVAILABLE\s+CREDIT|PAYMENT\s+DUE|STATEMENT\s+PERIOD|SUMMARY)\b/i;
+// Labelled statement-summary lines (never a transaction, never a suggestion source). This is NOT an income /
+// direction classifier (AR-1b R1): it only excludes summary lines. One phrase per entry.
+const NON_TRANSACTION_PHRASES = [
+  'BALANCE', 'TOTAL', 'SUBTOTAL', 'SUMMARY', 'STATEMENT\\s+PERIOD',
+  'INTEREST\\s+(?:CHARGED|RATE|PAID\\s+TO\\s+DATE)',
+  'MINIMUM\\s+PAYMENT',
+  'PAYMENT\\s+DUE',
+  'CREDIT\\s+LIMIT',
+  'AVAILABLE\\s+CREDIT',
+];
+const NON_TRANSACTION_LINE = new RegExp(`\\b(?:${NON_TRANSACTION_PHRASES.join('|')})\\b`, 'i');
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const MONTH_WORDS = new Set(['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'SEPT', 'OCT', 'NOV', 'DEC', 'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY']);
-const STOP = new Set(['THE', 'AND', 'FOR', 'INC', 'LTD', 'LLC', 'CORP', 'CO', 'CAN', 'CDN', 'CANADA', 'POS', 'PURCHASE', 'PAYMENT', 'DEBIT', 'CREDIT', 'TRANSACTION', 'WWW', 'COM', 'ONLINE']);
+const STOP = new Set(['THE', 'AND', 'FOR', 'INC', 'LTD', 'LLC', 'CORP', 'CO', 'CAN', 'CDN', 'CANADA', 'POS', 'PURCHASE', 'TRANSACTION', 'WWW', 'COM', 'ONLINE']);
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const cents = (n: number) => Math.round(Math.abs(n) * 100);

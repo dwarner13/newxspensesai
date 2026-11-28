@@ -221,6 +221,11 @@ describe('E4: transaction-level verification', () => {
       expect(e.status).toBe('fail');
       expect((e.suggestions || []).length).toBeGreaterThan(0);
       expect(e.suggestions!.every((x) => !/TOTAL|BALANCE/.test(x.description))).toBe(true);
+      // Multi-word summary phrases are excluded too (the phrase list must really match them).
+      const e2 = deposit([{ ...good[0], amount: -84.4 }, good[1], good[2]], [TXT, '2031-05-20 MINIMUM PAYMENT 25.00 CR', '2031-05-21 PAYMENT DUE 25.00 CR', '2031-05-22 SYNTHETIC BAKERY 4.50 CR'].join(NL))!;
+      const missing = (e2.suggestions || []).filter((x) => x.kind === 'missing_row').map((x) => x.description);
+      expect(missing.some((d) => /BAKERY/.test(d))).toBe(true);
+      expect(missing.some((d) => /MINIMUM|DUE/.test(d))).toBe(false);
     });
     it('ambiguous (two candidate lines for one disputed row) → no correction suggestion', () => {
       const two = ['Balance forward 1,000.00', '2031-05-03 SYNTHETIC HARDWARE DEPOT 88.40 911.60', '2031-05-03 SYNTHETIC HARDWARE DEPOT 7.10 904.50'].join(NL);
