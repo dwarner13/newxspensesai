@@ -1353,7 +1353,13 @@ export const handler: Handler = async (event, context) => {
         return { statusCode: 503, headers, body: JSON.stringify({ ok: false, error: 'approval_check_unavailable', retryable: true, importId }) };
       }
       const apprSbd = (apprImport?.statement_breakdown_json || {}) as Record<string, unknown>;
-      const readiness = evaluateReadinessFromInputs({ extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId });
+      const readiness = evaluateReadinessFromInputs({ extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText });
+      if (readiness.reason === 'evidence_unverified') {
+        // Owner decision 3: missing / invalid / modified / stale evidence is never committed. The legacy
+        // gate below does not know about the seal, so this hold is returned here.
+        console.warn('[CommitImport][Evidence] HELD — evidence not server-verified', { importId, seal: (readiness.evidence.held?.details as { seal?: string } | null)?.seal });
+        return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'evidence_unverified', importId, status: 'parsed_unreconciled', readiness }) };
+      }
       if (readiness.state === 'ready') {
         const check = approvalCheck(apprSbd.customerApproval, readiness, { importId, userId: userIdText });
         if (!check.ok) {

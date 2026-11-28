@@ -22,7 +22,7 @@ console.log('[smart-import-sync] MODULE LOADED', new Date().toISOString());
  * - commit-import.ts: Moves from staging to final table, categorizes with Tag
  */
 
-import { evaluateReadinessFromInputs, loadReadinessInputs } from './_shared/importReadiness.js';
+import { evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
 import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { getInternalBaseUrl } from './_shared/internalBaseUrl.js';
@@ -1629,8 +1629,9 @@ export const handler: Handler = async (event) => {
         try {
           const loaded = await loadReadinessInputs(sb, importId, userId);
           if (!loaded.ok) { importReadiness[importId] = { state: 'unavailable', reason: loaded.error }; continue; }
+          const inputs = await refreshSealIfRowsChanged(sb, loaded.inputs, importId, userId);
           const readiness = evaluateReadinessFromInputs({
-            extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId,
+            extractedData: inputs.extractedData, sbd: inputs.importRow.statement_breakdown_json, stagedRows: inputs.stagedRows, importId, userId,
           });
           importReadiness[importId] = readiness;
           const { data: fresh } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();

@@ -194,12 +194,18 @@ const readinessLib = await import('../_shared/importReadiness');
  * This does what the approval card does: read the current evaluation, approve exactly that, then commit.
  * A held statement is refused at approval (409 not_approvable) and its commit returns the hold as before.
  */
+/** What normalize does when it finishes: the server writer signs the evidence (owner decision 3). */
+async function sealAsServer(importId: string) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+  return readinessLib.writeEvidenceSeal(fakeClient as any, importId, USER_A, 'test-normalize');
+}
 async function commitAsCustomer(importId: string) {
+  await sealAsServer(importId);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
   const loaded = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
   if (loaded.ok) {
     const r = readinessLib.evaluateReadinessFromInputs({
-      extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId,
+      extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId, userId: USER_A,
     });
     await invoke(approveStatement.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId, evaluationId: r.evaluationId, rowsFingerprint: r.rowsFingerprint });
   }
@@ -527,12 +533,12 @@ describe('shared import approval: one signed customer approval per statement (ow
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     const l = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
     if (!l.ok) throw new Error('setup');
-    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId });
+    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId, userId: USER_A });
   }
-  const setReady = () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); };
+  const setReady = async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); await sealAsServer(IMP_A); };
 
   it('a ready statement is NOT committed without the customer approval → 409 approval_required, nothing inserted', async () => {
-    setReady();
+    await setReady();
     const r = await invoke(commit.handler, userA, { importId: IMP_A });
     expect(r.statusCode).toBe(409);
     expect(r.json.error).toBe('approval_required');
@@ -540,7 +546,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('the legacy approve-import (approved_at only) is not a customer approval', async () => {
-    setReady();
+    await setReady();
     const legacy = await import('../approve-import');
     await invoke(legacy.handler, userA, { importId: IMP_A });
     const r = await invoke(commit.handler, userA, { importId: IMP_A });
@@ -549,7 +555,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('approve → commit succeeds; the approval is signed and survives the verification write', async () => {
-    setReady();
+    await setReady();
     const c = await current();
     const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
     expect(a.statusCode).toBe(200);
@@ -564,27 +570,36 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('an approval for an older evaluation → 409 approval_stale at approve', async () => {
-    setReady();
+    await setReady();
     const c = await current();
     const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: 'a'.repeat(64), rowsFingerprint: c.rowsFingerprint });
     expect(r.statusCode).toBe(409);
     expect(r.json.error).toBe('approval_stale');
   });
 
-  it('rows changed AFTER approval → commit refused (approval_stale), 0 inserted', async () => {
-    setReady();
+  it('rows changed AFTER approval (concurrent modification) → commit refused, 0 inserted', async () => {
+    await setReady();
     const c = await current();
     await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
     const row = db.transactions_staging.find((t) => t.import_id === IMP_A)!;
     row.data_json = { ...row.data_json, description: 'CHANGED AFTER APPROVAL' };
     const r = await invoke(commit.handler, userA, { importId: IMP_A });
-    expect(r.statusCode).toBe(409);
-    expect(r.json.error).toBe('approval_stale');
+    expect(r.statusCode).toBe(422);
+    expect(r.json.error).toBe('evidence_unverified'); // the sealed evidence is bound to the approved rows
+    expect(db.transactions).toHaveLength(0);
+    // A server re-read re-binds the untouched evidence to the edited rows, but the old approval stays stale.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const l = await readinessLib.loadReadinessInputs(fakeClient as any, IMP_A, USER_A);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    if (l.ok) await readinessLib.refreshSealIfRowsChanged(fakeClient as any, l.inputs, IMP_A, USER_A);
+    const r2 = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r2.statusCode).toBe(409);
+    expect(r2.json.error).toBe('approval_stale');
     expect(db.transactions).toHaveLength(0);
   });
 
-  it('evidence changed AFTER approval so the statement is held → the hold applies, nothing committed', async () => {
-    setReady();
+  it('evidence changed AFTER approval (a browser rewrite of the record) → evidence_unverified, nothing committed', async () => {
+    await setReady();
     const c = await current();
     await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
     const imp = db.imports.find((i) => i.id === IMP_A)!;
@@ -597,6 +612,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   it('a held statement can never be approved → 409 not_approvable', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' } };
+    await sealAsServer(IMP_A);
     const c = await current();
     expect(c.state).toBe('held');
     const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
@@ -606,6 +622,7 @@ describe('shared import approval: one signed customer approval per statement (ow
 
   it('limited verification is not approvable until P4 evidence exists', async () => {
     db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = {};
+    await sealAsServer(IMP_A);
     const c = await current();
     expect(c.state).toBe('limited');
     const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
@@ -613,7 +630,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('a forged approval written straight into the record (bad signature) is refused', async () => {
-    setReady();
+    await setReady();
     const c = await current();
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { ...imp.statement_breakdown_json, customerApproval: { importId: IMP_A, userId: USER_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, kind: 'verified_independent', approvedAt: '2026-11-28T00:00:00Z', via: 'user_jwt', sig: 'f'.repeat(64) } };
@@ -623,7 +640,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('an internal job token cannot approve', async () => {
-    setReady();
+    await setReady();
     const c = await current();
     const job = await jobTokenFor(DOC_A);
     const r = await invoke(approveStatement.handler, { [JOB_TOKEN_HEADER]: job }, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
@@ -631,14 +648,61 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('no signing secret → nothing can be approved (fails closed), and commit refuses', async () => {
-    setReady();
+    await setReady();
     const c = await current();
     delete process.env.INTERNAL_JOB_SIGNING_SECRET;
     const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
-    expect(a.statusCode).toBe(503);
+    // Without the secret the evidence cannot be verified either: refused before any signing (fails closed).
+    expect([409, 503]).toContain(a.statusCode);
+    expect(a.json.approved).toBeUndefined();
     const r = await invoke(commit.handler, userA, { importId: IMP_A });
     expect(r.statusCode).not.toBe(200);
     expect(db.transactions).toHaveLength(0);
+  });
+
+  it('evidence never signed by the server (missing seal) → held, never approvable, never committed', async () => {
+    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    const c = await current();
+    expect(c).toMatchObject({ state: 'held', reason: 'evidence_unverified' });
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json.error).toBe('evidence_unverified');
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('a customer rewriting the signed evidence to make an unreconciled statement "pass" is refused', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' } };
+    await sealAsServer(IMP_A); // server-signed: a mismatch (held)
+    imp.statement_breakdown_json = { ...imp.statement_breakdown_json, ...JSON.parse(JSON.stringify(READY)) }; // browser rewrite
+    const c = await current();
+    expect(c).toMatchObject({ state: 'held', reason: 'evidence_unverified' });
+    expect((c.evidence.held?.details as { seal: string }).seal).toBe('evidence_modified');
+    const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(a.json.error).toBe('not_approvable');
+    expect((await invoke(commit.handler, userA, { importId: IMP_A })).json.error).toBe('evidence_unverified');
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('a forged seal (bad signature) and a seal from another rules version are both unverified', async () => {
+    await setReady();
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json.evidenceSeal = { ...imp.statement_breakdown_json.evidenceSeal, sig: 'e'.repeat(64) };
+    expect((await current()).reason).toBe('evidence_unverified');
+    await setReady();
+    imp.statement_breakdown_json.evidenceSeal = { ...imp.statement_breakdown_json.evidenceSeal, rulesVersion: 'import-readiness/v0' };
+    expect((await current()).reason).toBe('evidence_unverified');
+  });
+
+  it('forged evidence can never be re-bound by a server re-read', async () => {
+    await setReady();
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json.printedTotalsSources = { ocr_text: { totalDeducted: 1, totalAdded: 1, source: 'universal_text_reader' } };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const l = await readinessLib.loadReadinessInputs(fakeClient as any, IMP_A, USER_A);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    if (l.ok) await readinessLib.refreshSealIfRowsChanged(fakeClient as any, l.inputs, IMP_A, USER_A);
+    expect((await current()).reason).toBe('evidence_unverified');
   });
 
   it('the evaluation the card shows equals the commit gate\'s decision on the same inputs', async () => {
@@ -654,6 +718,7 @@ describe('shared import approval: one signed customer approval per statement (ow
       const imp = db.imports.find((i) => i.id === IMP_A)!;
       imp.status = 'parsed';
       imp.statement_breakdown_json = JSON.parse(JSON.stringify(sbd));
+      await sealAsServer(IMP_A);
       const c = await current();
       expect(c.state === 'ready' ? 200 : 422).toBe(expected);
       const r = await commitAsCustomer(IMP_A);

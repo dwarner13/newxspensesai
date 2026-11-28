@@ -315,7 +315,7 @@ export type ImportReadiness = {
  * the import's statement_breakdown_json (currency + reconciliation evidence) and the staged rows.
  * 'limited' is its own state: approval refuses it until P4's evidence (§3) exists.
  */
-export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd: unknown; stagedRows: readonly StagedRow[]; importId: string }): ImportReadiness {
+export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd: unknown; stagedRows: readonly StagedRow[]; importId: string; userId: string }): ImportReadiness {
   const sbd = (input.sbd && typeof input.sbd === 'object' ? input.sbd : {}) as Record<string, unknown>;
   const cov = (input.extractedData as { pageCoverage?: Record<string, unknown> } | null | undefined)?.pageCoverage;
   const cur = sbd.statementCurrency as StatementCurrency | undefined;
@@ -334,9 +334,13 @@ export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd
   let method: string | null = null;
   let periodCheck: string | null = null;
 
-  const coverage = pageCoverageHold(input.extractedData);
-  const currency = coverage ? null : currencyHold(cur);
-  if (coverage) {
+  // Owner decision 3 (option B): only server-signed evidence, bound to these rows and rules, is used.
+  const seal = sealStatus({ importId: input.importId, userId: input.userId, sbd: input.sbd, extractedData: input.extractedData, stagedRows: input.stagedRows });
+  const coverage = seal === 'ok' ? pageCoverageHold(input.extractedData) : null;
+  const currency = seal !== 'ok' || coverage ? null : currencyHold(cur);
+  if (seal !== 'ok') {
+    state = 'held'; reason = 'evidence_unverified'; held = { code: 'evidence_unverified', details: { seal } };
+  } else if (coverage) {
     state = 'held'; reason = 'pages_not_read'; held = { code: 'pages_not_read', details: coverage };
   } else if (currency) {
     state = 'held'; reason = currency.reason; held = { code: currency.reason, details: { message: currency.message } };
@@ -356,7 +360,7 @@ export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd
   const evidence = { ...base, decidedBy, method, periodCheck, held };
   // The evaluation id covers the rules version, the rows and everything the decision read.
   const evaluationId = sha256(stable({
-    v: READINESS_VERSION, fp, state, verification, reason,
+    v: READINESS_VERSION, fp, state, verification, reason, seal,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
@@ -461,4 +465,125 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
     .select('id, data_json').eq('import_id', importId).eq('user_id', userId);
   if (rowsErr) return { ok: false, error: 'read_failed' };
   return { ok: true, inputs: { importRow: imp, extractedData, stagedRows: (rows || []) as StagedRow[] } };
+}
+
+// ── Server-signed verification evidence (owner decision 3, option B; design §8.11-2) ───────────────────
+//
+// The gate's evidence lives in imports.statement_breakdown_json (and page coverage in
+// user_documents.extracted_data), which the browser may be able to UPDATE. So the SERVER WRITER (normalize,
+// when it has finished writing the evidence and the staged rows) signs it:
+//   evidenceSig: over { import, customer, evidence hash, rules version }  (the evidence is server-written)
+//   sig:         over the same + the exact staged-row fingerprint + writer  (evidence ↔ these rows)
+// Missing, invalid, modified or stale evidence → 'evidence_unverified' → held (never approvable, never
+// committed). When the evidence itself is untouched (evidenceSig valid) but the rows changed (e.g. a
+// customer's edit through tx-update-amount), a SERVER re-read may re-bind it to the new rows. The gate
+// then re-checks those rows against the signed evidence as usual. Forged evidence can never be re-bound.
+// The database least-privilege hardening remains a separate requirement (owner).
+
+export const EVIDENCE_SBD_KEYS = [
+  'statementTotals', 'printedTotalsSources', 'printedTotalsCheck', 'reconciliationBasis', 'printedPeriodFromText',
+  'statementCurrency', 'totalsProvenance', 'calculatedTotals', 'attestedBalances', 'flatTextTotals',
+] as const;
+const EVIDENCE_CONTEXT = 'xspensesai/import-evidence/v1';
+
+export function evidenceHash(sbd: unknown, extractedData: unknown): string {
+  const o = (sbd && typeof sbd === 'object' ? sbd : {}) as Record<string, unknown>;
+  const picked: Record<string, unknown> = {};
+  for (const k of EVIDENCE_SBD_KEYS) picked[k] = o[k] ?? null;
+  picked.pageCoverage = (extractedData as { pageCoverage?: unknown } | null | undefined)?.pageCoverage ?? null;
+  return sha256(stable(picked));
+}
+
+function evidenceKey(): Buffer | null {
+  const secret = process.env.INTERNAL_JOB_SIGNING_SECRET;
+  if (!secret || secret.length < 32) return null;
+  return createHmac('sha256', secret).update(EVIDENCE_CONTEXT).digest();
+}
+
+export type EvidenceSeal = {
+  rulesVersion: string;
+  evidenceHash: string;
+  rowsFingerprint: string;
+  writer: string;
+  sealedAt: string;
+  evidenceSig: string;
+  sig: string;
+};
+
+const hmacHex = (key: Buffer, payload: string) => createHmac('sha256', key).update(payload).digest('hex');
+const eqHex = (a: unknown, b: string) =>
+  typeof a === 'string' && /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+const evPayload = (importId: string, userId: string, h: string, v: string) => stable({ i: importId, u: userId, h, v });
+const bindPayload = (importId: string, userId: string, s: Omit<EvidenceSeal, 'sig' | 'evidenceSig'>) =>
+  stable({ i: importId, u: userId, h: s.evidenceHash, f: s.rowsFingerprint, v: s.rulesVersion, w: s.writer, t: s.sealedAt });
+
+export function sealEvidence(input: { importId: string; userId: string; sbd: unknown; extractedData: unknown; stagedRows: readonly StagedRow[]; writer: string }): EvidenceSeal | null {
+  const key = evidenceKey();
+  if (!key) return null;
+  const base = {
+    rulesVersion: READINESS_VERSION,
+    evidenceHash: evidenceHash(input.sbd, input.extractedData),
+    rowsFingerprint: rowsFingerprint(input.stagedRows),
+    writer: input.writer,
+    sealedAt: new Date().toISOString(),
+  };
+  return {
+    ...base,
+    evidenceSig: hmacHex(key, evPayload(input.importId, input.userId, base.evidenceHash, base.rulesVersion)),
+    sig: hmacHex(key, bindPayload(input.importId, input.userId, base)),
+  };
+}
+
+export type SealStatus = 'ok' | 'missing' | 'invalid' | 'evidence_modified' | 'rows_changed' | 'stale_rules';
+
+/** Checks the seal on the CURRENT evidence and rows. Only 'ok' is verified evidence. */
+export function sealStatus(input: { importId: string; userId: string; sbd: unknown; extractedData: unknown; stagedRows: readonly StagedRow[] }): SealStatus {
+  const key = evidenceKey();
+  const seal = ((input.sbd && typeof input.sbd === 'object' ? input.sbd : {}) as Record<string, unknown>).evidenceSeal as EvidenceSeal | undefined;
+  if (!seal || typeof seal !== 'object') return 'missing';
+  if (!key) return 'invalid';
+  if (!eqHex(seal.evidenceSig, hmacHex(key, evPayload(input.importId, input.userId, String(seal.evidenceHash), String(seal.rulesVersion))))) return 'invalid';
+  if (!eqHex(seal.sig, hmacHex(key, bindPayload(input.importId, input.userId, seal)))) return 'invalid';
+  if (seal.rulesVersion !== READINESS_VERSION) return 'stale_rules';
+  if (seal.evidenceHash !== evidenceHash(input.sbd, input.extractedData)) return 'evidence_modified';
+  if (seal.rowsFingerprint !== rowsFingerprint(input.stagedRows)) return 'rows_changed';
+  return 'ok';
+}
+
+/**
+ * Server re-read only: when the evidence is unchanged and validly signed but the rows changed, bind it to
+ * the current rows. Returns the new seal, or null when the evidence itself cannot be trusted.
+ */
+export function rebindEvidenceSeal(input: { importId: string; userId: string; sbd: unknown; extractedData: unknown; stagedRows: readonly StagedRow[] }): EvidenceSeal | null {
+  if (sealStatus(input) !== 'rows_changed') return null;
+  const prev = ((input.sbd as Record<string, unknown>).evidenceSeal as EvidenceSeal);
+  return sealEvidence({ ...input, writer: `rebind:${String(prev.writer).replace(/^rebind:/, '')}` });
+}
+
+/** Seals the current evidence of an import (server writer). Fresh read; only evidenceSeal is written. */
+export async function writeEvidenceSeal(sb: Sb, importId: string, userId: string, writer: string): Promise<'sealed' | 'no_secret' | 'read_failed'> {
+  const loaded = await loadReadinessInputs(sb, importId, userId);
+  if (!loaded.ok) return 'read_failed';
+  const seal = sealEvidence({
+    importId, userId, sbd: loaded.inputs.importRow.statement_breakdown_json, extractedData: loaded.inputs.extractedData,
+    stagedRows: loaded.inputs.stagedRows, writer,
+  });
+  if (!seal) return 'no_secret';
+  const { data: row, error } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();
+  if (error || !row) return 'read_failed';
+  const sbd = (row.statement_breakdown_json && typeof row.statement_breakdown_json === 'object' ? row.statement_breakdown_json : {}) as Record<string, unknown>;
+  // The seal covers the evidence as READ above; if the evidence changed in between, the seal simply won't match (held).
+  await sb.from('imports').update({ statement_breakdown_json: { ...sbd, evidenceSeal: seal } }).eq('id', importId).eq('user_id', userId);
+  return 'sealed';
+}
+
+/** A server re-read (import-readiness, sync): re-binds untouched evidence to edited rows, then re-loads. */
+export async function refreshSealIfRowsChanged(sb: Sb, inputs: ReadinessInputs, importId: string, userId: string): Promise<ReadinessInputs> {
+  const fresh = rebindEvidenceSeal({ importId, userId, sbd: inputs.importRow.statement_breakdown_json, extractedData: inputs.extractedData, stagedRows: inputs.stagedRows });
+  if (!fresh) return inputs;
+  const { data: row, error } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();
+  if (error || !row) return inputs;
+  const sbd = { ...((row.statement_breakdown_json || {}) as Record<string, unknown>), evidenceSeal: fresh };
+  await sb.from('imports').update({ statement_breakdown_json: sbd }).eq('id', importId).eq('user_id', userId);
+  return { ...inputs, importRow: { ...inputs.importRow, statement_breakdown_json: sbd } };
 }

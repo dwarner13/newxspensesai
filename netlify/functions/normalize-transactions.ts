@@ -13,6 +13,7 @@ import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
 import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
+import { writeEvidenceSeal } from './_shared/importReadiness.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -1958,6 +1959,14 @@ async function processNormalizationInBackground(
     }
 
     console.log(`[normalize-transactions] Successfully normalized ${stagingRows.length} transactions for import ${importRecord.id}`);
+    // Owner decision 3 (option B): the server writer signs the verification evidence it wrote, bound to the
+    // customer, the import, the exact staged rows and the rules version. Missing secret → unsealed → held.
+    try {
+      const sealed = await writeEvidenceSeal(sb, String(importRecord.id), userIdText, 'normalize');
+      if (sealed !== 'sealed') console.warn('[normalize-transactions] evidence not sealed', { importId: importRecord.id, result: sealed });
+    } catch {
+      console.warn('[normalize-transactions] evidence seal failed (statement stays held)', { importId: importRecord.id });
+    }
     return { ok: true, stagedCount: stagingRows.length, importId: importRecord.id };
   } catch (error: any) {
     try {
