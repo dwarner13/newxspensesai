@@ -40,6 +40,8 @@ export const CARD_TEXT = {
   commitRetry: "Try adding it again",
   tagStillCategorizing: "Tag is still categorizing; this continues next time you open the statement",
   rereading: "Byte is reading this statement again…",
+  checking: "Checking this statement…",
+  readinessUnavailable: "Couldn't load this statement's result right now. Open it again in a moment.",
   rereadUnavailable: "Couldn't start reading this statement again right now. Try again.",
   importedCount: (n: number) => `${n} transaction${n === 1 ? "" : "s"} added`,
 } as const;
@@ -62,13 +64,15 @@ export interface StatementApprovalCardProps {
   reviewHref?: string;
   currency?: string;
   defaultExpanded?: boolean;
-  onImported?: (importId: string) => void;
+  onImported?: (importId: string, insertedCount: number | null) => void;
+  /** After import: true when Tag finished; false when it hadn't after the card's checks. */
+  onTagSettled?: (importId: string, finished: boolean) => void;
   onReadinessChange?: (importId: string, readiness: ImportReadiness) => void;
 }
 
 export function StatementApprovalCard({
   importId, title, subtitle, readiness: initial, hold: initialHold = null, onUploadAgain, reviewHref, currency = "CAD",
-  defaultExpanded = false, onImported, onReadinessChange,
+  defaultExpanded = false, onImported, onTagSettled, onReadinessChange,
 }: StatementApprovalCardProps) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
@@ -116,7 +120,7 @@ export function StatementApprovalCard({
     setPhase("idle");
     if (r.kind === "upload_again" || r.kind === "limit") { setNotice(r.message); setUploadAgainOffered(r.kind === "upload_again"); return; }
     if (r.kind === "not_needed") { await refresh(); return; }
-    if (r.kind === "already_committed") { setPhase("imported"); onImported?.(importId); return; }
+    if (r.kind === "already_committed") { setPhase("imported"); onImported?.(importId, null); onTagSettled?.(importId, true); return; }
     setNotice(CARD_TEXT.rereadUnavailable);
   };
 
@@ -129,12 +133,15 @@ export function StatementApprovalCard({
   };
 
   const followTag = async (pc: PostCommit | null) => {
-    if (tagRunRef.current || tagFinished(pc) || !token) return;
+    if (tagRunRef.current) return;
     tagRunRef.current = true;
+    if (tagFinished(pc)) { onTagSettled?.(importId, true); return; }
+    if (!token) { setTagLine(CARD_TEXT.tagStillCategorizing); onTagSettled?.(importId, false); return; }
     for (let i = 0; i < MAX_TAG_FOLLOW_UPS; i++) {
-      if (await tagFollowUp(importId, token)) { setTagLine(null); return; }
+      if (await tagFollowUp(importId, token)) { setTagLine(null); onTagSettled?.(importId, true); return; }
     }
     setTagLine(CARD_TEXT.tagStillCategorizing);
+    onTagSettled?.(importId, false);
   };
 
   const commit = async () => {
@@ -143,8 +150,9 @@ export function StatementApprovalCard({
     const c = await commitApproved(importId, token);
     if (c.kind === "committed" || c.kind === "already_committed") {
       setPhase("imported");
-      setInserted(c.kind === "committed" ? c.insertedCount : null);
-      onImported?.(importId);
+      const count = c.kind === "committed" ? c.insertedCount : null;
+      setInserted(count);
+      onImported?.(importId, count);
       void followTag(c.postCommit);
       return;
     }
@@ -171,7 +179,7 @@ export function StatementApprovalCard({
       ...(readiness.state === "limited" ? { acknowledgement: LIMITED_VERIFICATION.acknowledgementValue } : {}),
     }, token);
     if (a.kind === "approved") { await commit(); return; }
-    if (a.kind === "already_committed") { setPhase("imported"); onImported?.(importId); return; }
+    if (a.kind === "already_committed") { setPhase("imported"); onImported?.(importId, null); onTagSettled?.(importId, true); return; }
     setPhase("idle");
     if (a.kind === "stale") { setNotice(CARD_TEXT.stale); await refresh(); return; }
     if (a.kind === "not_approvable") { await refresh(); return; }
@@ -291,6 +299,36 @@ function btn(kind: "primary" | "ghost", disabled = false): React.CSSProperties {
     background: kind === "primary" ? (disabled ? `${TEAL}55` : TEAL) : "transparent",
     color: kind === "primary" ? "#04201c" : TEAL, fontFamily: "inherit", display: "inline-flex", alignItems: "center",
   };
+}
+
+/**
+ * Loads one statement's current server evaluation (import-readiness) and shows its card. Used where
+ * only the import id is known: after an upload, after a reload, and in Byte's conversation.
+ */
+export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "readiness" | "hold"> & { initialReadiness?: ImportReadiness | null }) {
+  const { session } = useAuth();
+  const token: string | undefined = session?.access_token;
+  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null } | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    if (!token) return;
+    void getReadiness(props.importId, token).then(r => {
+      if (cancelled) return;
+      if (r.kind === "ok") setItem({ readiness: r.item.readiness, hold: r.item.hold ?? null });
+      else setFailed(true);
+    });
+    return () => { cancelled = true; };
+  }, [props.importId, token]);
+  if (item) return <StatementApprovalCard {...props} readiness={item.readiness} hold={item.hold} />;
+  return (
+    <div style={{ border: `1px solid ${T.border}`, borderRadius: 14, background: T.surface, padding: "12px 14px", maxWidth: 480 }}>
+      <div style={{ fontWeight: 700, fontSize: 15, color: T.text }}>{props.title}</div>
+      <div role="status" style={{ fontSize: 13.5, color: failed ? T.amber : T.dim, marginTop: 4 }}>
+        {failed ? CARD_TEXT.readinessUnavailable : CARD_TEXT.checking}
+      </div>
+    </div>
+  );
 }
 
 export default StatementApprovalCard;

@@ -125,33 +125,34 @@ describe('Upload page uses these rules', () => {
     expect(page).toMatch(/fetchFinancialSummary\(\{ \.\.\.allTimeRange\(\), importIds: ids \}\)/);
     expect(page).toMatch(/if \(batchKeyRef\.current === batchImportKey\) return;/);
   });
-  it('reads only after each import\'s delayed second category pass has settled (Tag HQ)', () => {
-    expect(page).toMatch(/Promise\.race\(\[Promise\.all\(ids\.map\(id => secondPassRef\.current\.get\(id\) \?\? Promise\.resolve\(true\)\)\), ceiling\]\)/);
-    expect(page).toMatch(/if \(importId\) secondPassRef\.current\.set\(importId, secondPass\);/);
-    expect(page).toMatch(/resolve\(ok2\);\s*\}, 10000\)\);/);
+  it('never approves, commits or runs Tag before the customer approves (shared import approval)', () => {
+    expect(page).not.toMatch(/functions\/(approve-import|commit-import|apply-category-rules|fix-post-import|tag-categorize-committed)/);
+    expect(page).not.toMatch(/autoCommit/);
   });
-  it('a failed second pass marks that statement failed; 200 with ok === true only', () => {
-    expect(page).toMatch(/ok2 = !!importId && res2\.ok && \(data2 as \{ ok\?: unknown \}\)\.ok === true;/);
-    expect(page).toMatch(/const failedIds = ids\.filter\(\(_, i\) => passes\.at\(i\) === false\);/);
-    expect(page).toMatch(/categorization: 'failed' as const/);
+  it('each upload ends at its approval cards, one per statement the pipeline produced', () => {
+    expect(page).toMatch(/updateItem\(next\.id, \{ status: "awaiting", progress: 100, stepText: undefined, importId: importIds\[0\], importIds, approvals: \{\} \}\);/);
+    expect(page).toMatch(/\(item\.importIds \|\| \[\]\)\.map\(importId => \(\s*<ImportApprovalCard/);
   });
-  it('never waits forever: a 30 s ceiling means not confirmed', () => {
-    expect(page).toMatch(/const SECOND_PASS_WAIT_MS = 30000;/);
-    expect(page).toMatch(/if \(passes === 'timeout'\) \{ setBatchSummary\(\{ state: 'partial' \}\); return null; \}/);
+  it('resume and spreadsheets end at the card too', () => {
+    expect(page).toMatch(/updateItem\(queueItemId, \{ status: "awaiting"/);
+    expect(page).toMatch(/Resume processes only; it never commits/);
   });
-  it('reads every committed statement with transactions; none means nothing to brief', () => {
-    expect(page).toMatch(/\.filter\(q => q\.status === "complete" && q\.importId && \(q\.txCount \?\? 0\) > 0\)/);
+  it('a file already waiting for approval shows its card, not the recovery dialog', () => {
+    expect(page).toMatch(/dupeResult\.importStatus === 'parsed' \|\| dupeResult\.importStatus === 'parsed_unreconciled'/);
+  });
+  it('statements waiting from earlier visits are listed from import-readiness', () => {
+    expect(page).toMatch(/listWaiting\(token\)/);
+    expect(page).toMatch(/aria-label="Waiting for your approval"/);
+  });
+  it('reads Tag and Prime figures only after every imported statement\'s Tag pass settled', () => {
+    expect(page).toMatch(/queue\.every\(q => q\.categorization !== 'pending'\)/);
+    expect(page).toMatch(/\.flatMap\(q => q\.importIds && q\.importIds\.length > 0 \? q\.importIds/);
     expect(page).toMatch(/if \(!batchImportKey\) \{ batchKeyRef\.current = ''; setBatchSummary\(\{ state: 'empty' \}\); return; \}/);
   });
   it('the browser no longer writes file_hash to user_documents (Attachments HQ c51f4935)', () => {
     expect(page).not.toMatch(/storeFileHash/);
     expect(page).not.toMatch(/from\(["']user_documents["']\)\s*\.update/);
     expect(page).toMatch(/checkDuplicateHash\(fileHash, userId\)/);
-  });
-  it('records the rules call as confirmed only for 200 with ok === true', () => {
-    expect(page).toMatch(/rulesOk = !!importId && \(rulesData as \{ ok\?: unknown \}\)\.ok === true;/);
-    expect(page).toMatch(/rulesOk = rulesRes\.ok && \(rulesData as \{ ok\?: unknown \}\)\.ok === true;/);
-    expect((page.match(/categorization: categorizationOutcome\(rulesOk, txCount, /g) || []).length).toBe(2);
   });
   it('makes no PII protection claim in the Byte panel footer', () => {
     expect(page).not.toMatch(/PII protection on/);
