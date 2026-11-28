@@ -44,7 +44,7 @@ export const handler: Handler = async (event) => {
     const inputs = await refreshSealIfRowsChanged(sb, loaded.inputs, importId, userId);
     const readiness = evaluateReadinessFromInputs({
       extractedData: inputs.extractedData, sbd: inputs.importRow.statement_breakdown_json, stagedRows: inputs.stagedRows, importId, userId,
-      documentId: inputs.importRow.document_id,
+      documentId: inputs.importRow.document_id, stagedFetch: inputs.stagedFetch, stagedTotals: inputs.stagedTotals,
     });
     const approval = ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).customerApproval as { evaluationId?: string } | undefined;
     return {

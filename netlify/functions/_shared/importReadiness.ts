@@ -304,6 +304,8 @@ export type ImportReadiness = {
     periodCheck: string | null;
     currency: { code: string | null; basis: string | null };
     held: { code: string; details: unknown } | null;
+    /** Deposits / Withdrawals preview; the card hides it unless complete (and pages complete). */
+    stagedTotals: unknown;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -315,7 +317,10 @@ export type ImportReadiness = {
  * the import's statement_breakdown_json (currency + reconciliation evidence) and the staged rows.
  * 'limited' is its own state: approval refuses it until P4's evidence (§3) exists.
  */
-export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd: unknown; stagedRows: readonly StagedRow[]; importId: string; userId: string; documentId?: string | null }): ImportReadiness {
+export function evaluateReadinessFromInputs(input: {
+  extractedData: unknown; sbd: unknown; stagedRows: readonly StagedRow[]; importId: string; userId: string; documentId?: string | null;
+  stagedFetch?: StagedFetch; stagedTotals?: unknown;
+}): ImportReadiness {
   const sbd = (input.sbd && typeof input.sbd === 'object' ? input.sbd : {}) as Record<string, unknown>;
   const cov = (input.extractedData as { pageCoverage?: Record<string, unknown> } | null | undefined)?.pageCoverage;
   const cur = sbd.statementCurrency as StatementCurrency | undefined;
@@ -338,8 +343,12 @@ export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd
   const seal = sealStatus({ importId: input.importId, userId: input.userId, documentId: input.documentId, sbd: input.sbd, extractedData: input.extractedData, stagedRows: input.stagedRows });
   const coverage = seal === 'ok' ? pageCoverageHold(input.extractedData) : null;
   const currency = seal !== 'ok' || coverage ? null : currencyHold(cur);
+  const readIncomplete = input.stagedFetch ? !(input.stagedFetch.complete && !input.stagedFetch.truncated) : false;
   if (seal !== 'ok') {
     state = 'held'; reason = 'evidence_unverified'; held = { code: 'evidence_unverified', details: { seal } };
+  } else if (readIncomplete) {
+    // Prime HQ P5 note 3: never evaluate, approve or commit a truncated set of rows.
+    state = 'held'; reason = 'read_incomplete'; held = { code: 'read_incomplete', details: input.stagedFetch ?? null };
   } else if (coverage) {
     state = 'held'; reason = 'pages_not_read'; held = { code: 'pages_not_read', details: coverage };
   } else if (currency) {
@@ -361,10 +370,10 @@ export function evaluateReadinessFromInputs(input: { extractedData: unknown; sbd
     else if (gate.verification === 'limited') { state = 'limited'; held = { code: gate.reason, details: null }; }
     else { state = 'held'; held = { code: gate.reason, details: gate.details ?? null }; }
   }
-  const evidence = { ...base, decidedBy, method, periodCheck, held };
+  const evidence = { ...base, decidedBy, method, periodCheck, held, stagedTotals: input.stagedTotals ?? null };
   // The evaluation id covers the rules version, the rows and everything the decision read.
   const evaluationId = sha256(stable({
-    v: READINESS_VERSION, fp, state, verification, reason, seal,
+    v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
@@ -445,11 +454,70 @@ export function approvalCheck(approval: unknown, current: ImportReadiness, ctx: 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Supabase service-role query builder
 type Sb = { from: (table: string) => any };
 
+export type StagedFetch = { complete: boolean; truncated: boolean; rowsFetched: number };
 export type ReadinessInputs = {
   importRow: { id: string; user_id: string; status: string | null; document_id: string | null; statement_breakdown_json: unknown };
   extractedData: unknown;
   stagedRows: StagedRow[];
+  /** Read completeness of the staged rows (paged; Prime HQ P5 note 3). */
+  stagedFetch: StagedFetch;
+  /** Deposits / Withdrawals preview (Prime HQ's stagedStatementTotals; same engine and labels as after commit). */
+  stagedTotals: unknown;
 };
+
+/** Every staged row of an import, paged (no silent 1,000-row cap), in a total order. */
+export async function readStagedRows(sb: Sb, importId: string, userId: string): Promise<{ ok: true; rows: StagedRow[]; fetch: StagedFetch } | { ok: false }> {
+  const { pagedSelectAll } = await import('../../../src/shared/paged-select');
+  const r = await pagedSelectAll<StagedRow & { parsed_at?: string }>(() =>
+    sb.from('transactions_staging').select('id, user_id, import_id, data_json, hash, parsed_at')
+      .eq('import_id', importId).eq('user_id', userId)
+      .order('parsed_at', { ascending: true }).order('id', { ascending: true }));
+  if (r.error) return { ok: false };
+  return { ok: true, rows: r.rows, fetch: { complete: r.complete, truncated: r.truncated, rowsFetched: r.rowsFetched } };
+}
+
+/**
+ * commit-import's income / expense rule for a staged row, MOVED UNCHANGED from its transform, so the
+ * approval card's Deposits / Withdrawals preview classifies rows exactly as the commit will.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- staged data_json is loose JSON
+export function commitIsIncome(tx: any): boolean {
+  const merchant = String(tx.merchant || tx.vendor || tx.vendor_normalized || '').toUpperCase().trim();
+  const description = String(tx.description || tx.memo || '').toUpperCase().trim();
+  const INCOME_EXACT = /^(PAYMENT|CREDIT|REFUND|DEPOSIT|CASHBACK|REWARD|REBATE|REIMBURSEMENT)$/;
+  const INCOME_CONTAINS = /\b(PAYMENT RECEIVED|PAYMENT THANK YOU|CREDIT ADJUSTMENT|REFUND|DEPOSIT|E-TRANSFER IN|PAYROLL)\b/;
+  const isCreditCardStatement = tx.statementType === 'credit_card';
+  return !isCreditCardStatement && (
+          INCOME_EXACT.test(merchant) ||
+          INCOME_CONTAINS.test(merchant) ||
+          INCOME_CONTAINS.test(description)
+        ) ||
+          tx.type === 'income' ||
+          tx.direction === 'in' ||
+          tx.is_credit === true ||
+          // Bank statements: normalize-transactions sets type='Credit' for any
+          // row with rawAmount >= 0 (its line 1137). That IS the income signal
+          // for bank rows. The !isCreditCardStatement guard above already
+          // scopes this - credit-card statements label purchases as 'Credit',
+          // which we correctly ignore in that branch.
+          (tx.type === 'Credit' && !isCreditCardStatement);
+}
+
+/** Prime HQ's staged Deposits / Withdrawals for the card (loaded lazily: it pulls in the financial engine). */
+export async function stagedTotalsFor(rows: readonly StagedRow[], fetch: StagedFetch): Promise<unknown> {
+  const { stagedStatementTotals } = await import('./financial-summary-v2.js');
+  const aggRows = rows.map((r) => {
+    const tx = (r?.data_json || {}) as Record<string, unknown>;
+    const g = gateRowOf(r);
+    return {
+      id: String(r.id), date: g.date, amount: tx.amount,
+      type: commitIsIncome(tx) ? 'income' : 'expense', // exactly as commit-import will store it
+      category: typeof tx.category === 'string' ? tx.category : null,
+      category_source: typeof tx.category_source === 'string' ? tx.category_source : null,
+    };
+  });
+  return stagedStatementTotals(aggRows, fetch);
+}
 
 /** Reads the import, its document's extracted_data and its staged rows for this user. Fails closed. */
 export async function loadReadinessInputs(sb: Sb, importId: string, userId: string): Promise<{ ok: true; inputs: ReadinessInputs } | { ok: false; error: 'not_found' | 'read_failed' }> {
@@ -465,10 +533,10 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
     if (docErr) return { ok: false, error: 'read_failed' };
     extractedData = doc?.extracted_data ?? null;
   }
-  const { data: rows, error: rowsErr } = await sb.from('transactions_staging')
-    .select('id, data_json').eq('import_id', importId).eq('user_id', userId);
-  if (rowsErr) return { ok: false, error: 'read_failed' };
-  return { ok: true, inputs: { importRow: imp, extractedData, stagedRows: (rows || []) as StagedRow[] } };
+  const staged = await readStagedRows(sb, importId, userId);
+  if (!staged.ok) return { ok: false, error: 'read_failed' };
+  const stagedTotals = await stagedTotalsFor(staged.rows, staged.fetch);
+  return { ok: true, inputs: { importRow: imp, extractedData, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
 }
 
 // ── Server-signed verification evidence (owner decision 3, option B; design §8.11-2) ───────────────────

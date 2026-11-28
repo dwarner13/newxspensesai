@@ -57,10 +57,10 @@ export const handler: Handler = async (event) => {
   const sb = admin();
   const loaded = await loadReadinessInputs(sb, importId, userId);
   if (!loaded.ok) return loaded.error === 'not_found' ? reply(404, { ok: false, error: 'not_found' }) : reply(503, { ok: false, error: 'approval_check_unavailable', retryable: true });
-  const { importRow, extractedData, stagedRows } = loaded.inputs;
+  const { importRow, extractedData, stagedRows, stagedFetch, stagedTotals } = loaded.inputs;
   if (importRow.status === 'committed') return reply(200, { ok: true, error: 'already_committed', importId });
 
-  const readiness = evaluateReadinessFromInputs({ extractedData, sbd: importRow.statement_breakdown_json, stagedRows, importId, userId, documentId: importRow.document_id });
+  const readiness = evaluateReadinessFromInputs({ extractedData, sbd: importRow.statement_breakdown_json, stagedRows, importId, userId, documentId: importRow.document_id, stagedFetch, stagedTotals });
   if (readiness.evaluationId !== evaluationId || readiness.rowsFingerprint !== fingerprint) {
     return reply(409, { ok: false, error: 'approval_stale', importId, readiness });
   }

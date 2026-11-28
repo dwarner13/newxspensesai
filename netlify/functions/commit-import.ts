@@ -31,7 +31,7 @@ import { getFirstMoney } from './_shared/money.js';
 import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
-import { approvalCheck, evaluateReadinessFromInputs, pageCoverageHold, reconciliationGateDecision, type ReconciliationGateResult, type StagedRow } from './_shared/importReadiness.js';
+import { approvalCheck, commitIsIncome, evaluateReadinessFromInputs, pageCoverageHold, readStagedRows, reconciliationGateDecision, stagedTotalsFor, type ReconciliationGateResult, type StagedRow } from './_shared/importReadiness.js';
 // Re-exported: existing callers and tests use commit-import's pageCoverageHold.
 export { pageCoverageHold, type PageCoverageHold } from './_shared/importReadiness.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
@@ -1284,12 +1284,12 @@ export const handler: Handler = async (event, context) => {
     // 4. Read staged transactions for this import
     // SECURITY: Always filter by user_id from auth header to prevent cross-user access
     console.log('[CommitImport] Fetching staged transactions', { importId });
-    const { data: stagedRows, error: stagingError } = await sb
-      .from('transactions_staging')
-      .select('id, user_id, import_id, data_json, hash, parsed_at')
-      .eq('import_id', importId)
-      .eq('user_id', userIdText) // Critical: Use userId from auth header, not from client
-      .order('parsed_at', { ascending: true });
+    // Prime HQ P5 note 3: every staged row, paged (no silent 1,000-row cap). The SAME read is evaluated,
+    // fingerprinted and inserted; an incomplete read is never committed.
+    const stagedRead = await readStagedRows(sb, importId, userIdText);
+    const stagedRows = stagedRead.ok ? stagedRead.rows : null;
+    const stagingError = stagedRead.ok ? null : { message: 'staged_rows_read_failed' };
+    const stagedFetch = stagedRead.ok ? stagedRead.fetch : { complete: false, truncated: false, rowsFetched: 0 };
     
     console.log('[CommitImport] Staged transactions fetched', { 
       count: stagedRows?.length || 0,
@@ -1353,7 +1353,14 @@ export const handler: Handler = async (event, context) => {
         return { statusCode: 503, headers, body: JSON.stringify({ ok: false, error: 'approval_check_unavailable', retryable: true, importId }) };
       }
       const apprSbd = (apprImport?.statement_breakdown_json || {}) as Record<string, unknown>;
-      const readiness = evaluateReadinessFromInputs({ extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText, documentId: documentId ? String(documentId) : null });
+      const stagedTotals = await stagedTotalsFor(stagedRows as StagedRow[], stagedFetch);
+      const readiness = evaluateReadinessFromInputs({
+        extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText,
+        documentId: documentId ? String(documentId) : null, stagedFetch, stagedTotals,
+      });
+      if (readiness.reason === 'read_incomplete') {
+        return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'read_incomplete', importId, readiness }) };
+      }
       const LEGACY_GATE_HOLDS = new Set(['pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals', 'rows_outside_period', 'invalid_statement_totals', 'sbd_read_failed', 'no_staged_rows']);
       if (readiness.state !== 'ready' && readiness.reason !== 'evidence_unverified' && !LEGACY_GATE_HOLDS.has(readiness.reason) && readiness.evidence.held?.code !== 'no_statement_totals') {
         console.warn('[CommitImport][Approval] HELD — not approvable', { importId, code: readiness.evidence.held?.code });
@@ -1387,29 +1394,8 @@ export const handler: Handler = async (event, context) => {
         
         // Determine transaction type (income vs expense)
         const amount = Number(tx.amount) || 0;
-        const merchant = String(tx.merchant || tx.vendor || tx.vendor_normalized || '').toUpperCase().trim();
-        const description = String(tx.description || tx.memo || '').toUpperCase().trim();
-        const INCOME_EXACT = /^(PAYMENT|CREDIT|REFUND|DEPOSIT|CASHBACK|REWARD|REBATE|REIMBURSEMENT)$/;
-        const INCOME_CONTAINS = /\b(PAYMENT RECEIVED|PAYMENT THANK YOU|CREDIT ADJUSTMENT|REFUND|DEPOSIT|E-TRANSFER IN|PAYROLL)\b/;
-        // For credit card statements, positive amounts are PURCHASES (expenses), not income.
-        // Only treat as income if: merchant matches income pattern, or type is explicitly 'income',
-        // or direction is 'in'. Never use type='Credit' or type='credit' as income indicator —
-        // those are credit card transaction labels, not income signals.
-        const isCreditCardStatement = tx.statementType === 'credit_card';
-        const isIncome = !isCreditCardStatement && (
-          INCOME_EXACT.test(merchant) ||
-          INCOME_CONTAINS.test(merchant) ||
-          INCOME_CONTAINS.test(description)
-        ) ||
-          tx.type === 'income' ||
-          tx.direction === 'in' ||
-          tx.is_credit === true ||
-          // Bank statements: normalize-transactions sets type='Credit' for any
-          // row with rawAmount >= 0 (its line 1137). That IS the income signal
-          // for bank rows. The !isCreditCardStatement guard above already
-          // scopes this - credit-card statements label purchases as 'Credit',
-          // which we correctly ignore in that branch.
-          (tx.type === 'Credit' && !isCreditCardStatement);
+        // Moved unchanged to importReadiness.commitIsIncome (the approval card's preview uses the same rule).
+        const isIncome = commitIsIncome(tx);
         
         // If transaction doesn't have a category, use Tag learning to categorize it
         let category = tx.category || tx.category_suggested;

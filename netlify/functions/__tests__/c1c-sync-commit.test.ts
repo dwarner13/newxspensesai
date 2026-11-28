@@ -73,6 +73,7 @@ function query(table: string) {
   let op = 'select';
   let payload: Row | Row[] | null = null;
   let limit = Infinity;
+  let offset = 0;
   let wantCount = false;
   let selectCols = '';
   const matches = () =>
@@ -91,7 +92,7 @@ function query(table: string) {
       (db[table] ||= []).push(...inserted);
       return { data: inserted, error: null };
     }
-    return { data: rows.slice(0, limit), error: null, count: wantCount ? rows.length : null };
+    return { data: rows.slice(offset, offset + limit), error: null, count: wantCount ? rows.length : null };
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- chainable query-builder stand-in
   const q: any = {
@@ -104,7 +105,7 @@ function query(table: string) {
     in: (k: string, v: unknown[]) => { filters.push([`in:${k}`, v]); return q; },
     neq: () => q, is: () => q, gte: () => q, lte: () => q, gt: () => q, lt: () => q, not: () => q, or: () => q, contains: () => q,
     order: () => q,
-    range: () => q,
+    range: (from: number, to: number) => { offset = from; limit = to - from + 1; return q; },
     limit: (n: number) => { limit = n; return q; },
     single: async () => { const r = run(); const row = (r.data as Row[])[0]; return row ? { data: row, error: null } : { data: null, error: { message: 'no rows', code: 'PGRST116' } }; },
     maybeSingle: async () => {
@@ -213,6 +214,7 @@ async function commitAsCustomer(importId: string) {
   if (loaded.ok) {
     const r = readinessLib.evaluateReadinessFromInputs({
       extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId, userId: USER_A, documentId: loaded.inputs.importRow.document_id,
+      stagedFetch: loaded.inputs.stagedFetch, stagedTotals: loaded.inputs.stagedTotals,
     });
     await invoke(approveStatement.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId, evaluationId: r.evaluationId, rowsFingerprint: r.rowsFingerprint });
   }
@@ -542,7 +544,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     const l = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
     if (!l.ok) throw new Error('setup');
-    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId, userId: USER_A, documentId: l.inputs.importRow.document_id });
+    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId, userId: USER_A, documentId: l.inputs.importRow.document_id, stagedFetch: l.inputs.stagedFetch, stagedTotals: l.inputs.stagedTotals });
   }
   const setReady = async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); await sealAsServer(IMP_A); };
 
@@ -795,6 +797,37 @@ describe('shared import approval: one signed customer approval per statement (ow
     const r = await invoke(commit.handler, userA, { importId: IMP_A });
     expect(r.statusCode).toBe(422);
     expect(db.transactions).toHaveLength(0);
+  });
+
+  // Prime HQ P5 note 3: staged rows are read in full (paged); an incomplete read is never approved or committed.
+  it('an incomplete staged-row read → held read_incomplete (never evaluated as ready)', async () => {
+    await setReady();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const l = await readinessLib.loadReadinessInputs(fakeClient as any, IMP_A, USER_A);
+    if (!l.ok) throw new Error('setup');
+    expect(l.inputs.stagedFetch).toMatchObject({ complete: true, truncated: false, rowsFetched: 2 });
+    const r = readinessLib.evaluateReadinessFromInputs({
+      extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows,
+      importId: IMP_A, userId: USER_A, documentId: l.inputs.importRow.document_id,
+      stagedFetch: { complete: false, truncated: true, rowsFetched: 20000 }, stagedTotals: l.inputs.stagedTotals,
+    });
+    expect(r).toMatchObject({ state: 'held', reason: 'read_incomplete' });
+  });
+
+  it('the card gets Deposits / Withdrawals for the staged rows, classified exactly as the commit will', async () => {
+    await setReady();
+    const c = await current();
+    const totals = c.evidence.stagedTotals as { deposits: { amount: number; count: number }; withdrawals: { amount: number; count: number }; complete: boolean };
+    expect(totals).toMatchObject({ complete: true, readComplete: true, excluded: 0, labels: { deposits: 'Deposits', withdrawals: 'Withdrawals' } });
+    const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(a.statusCode).toBe(200);
+    expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(200);
+    // The preview equals what the commit stored (same income / expense rule), whatever the classification is.
+    const committed = db.transactions.filter((t) => t.import_id === IMP_A);
+    const sum = (type: string) => Math.round(committed.filter((t) => t.type === type).reduce((n, t) => n + Math.abs(Number(t.amount)), 0) * 100) / 100;
+    expect(totals.deposits.amount).toBe(sum('income'));
+    expect(totals.withdrawals.amount).toBe(sum('expense'));
+    expect(totals.deposits.count + totals.withdrawals.count).toBe(committed.length);
   });
 
   it('the evaluation the card shows equals the commit gate\'s decision on the same inputs', async () => {
