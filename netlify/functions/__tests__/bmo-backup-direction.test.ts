@@ -47,6 +47,27 @@ beforeAll(async () => {
   parse = async (text, name) => (await normalizeOcrResult(text, 'synthetic-user', null, { filename: `${name}.pdf` })) as Parsed[];
 });
 
+describe('a reference number glued to a figure (AI Architecture HQ edge case)', () => {
+  // "REF 12345-100.00": the hyphen after a reference's digits is read as a minus on the AMOUNT column.
+  // That is harmless because the amount is taken as a magnitude and direction comes from the signed
+  // balance, which is always the LAST figure. This fixture settles that the row stays a 100.00 withdrawal.
+  it('amount magnitude and direction are unaffected', async () => {
+    const text = [
+      'Bank of Montreal', 'Everyday Banking', 'Summary of your account',
+      'Opening balance1,000.00', 'Amounts deducted100.00', 'Amounts added0.00', 'Closing balance900.00',
+      "Here's what happened in your account",
+      'DateDescriptionAmounts deducted ($)Amounts added ($)Balance ($)',
+      'Mar 01Opening balance1,000.00',
+      'Mar 05BILL PAYMENT REF 12345-100.00900.00',
+      'Mar 06DIRECT DEPOSIT SYNTHETIC PAYROLL50.00950.00',
+    ].join('\n');
+    const rows = await parse(text, 'ref_glued');
+    expect(rows.map((r) => r.amount)).toEqual([-100, 50]);
+    expect(String(rows[0].description ?? rows[0].merchant)).toMatch(/^BILL PAYMENT REF 12345/);
+    expect(String(rows[0].description ?? rows[0].merchant)).not.toMatch(/100\.00|900\.00/);
+  });
+});
+
 describe.each([
   ['bmo_30', 30],
   ['bmo_tight', 30],
