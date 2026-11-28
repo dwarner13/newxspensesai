@@ -34,6 +34,8 @@ let db: Record<string, Row[]> = {};
 let dbCalls: DbCall[] = [];
 let fnCalls: FnCall[] = [];
 let downloads: string[] = [];
+/** Every storage operation (list / download / createSignedUrl / remove) with its key: F1 Stage 1 tests. */
+let storageOps: Array<{ op: string; key: string }> = [];
 let statusMarks: Array<{ docId: string; status: string }> = [];
 
 function seed() {
@@ -98,12 +100,23 @@ const fakeClient = {
   from: (table: string) => query(table),
   storage: {
     from: () => ({
-      list: async (_dir: string, opts: { search?: string }) => ({ data: [{ name: opts?.search, metadata: { size: 100 } }], error: null }),
+      list: async (dir: string, opts: { search?: string }) => {
+        storageOps.push({ op: 'list', key: `${dir}/${opts?.search ?? ''}` });
+        return { data: [{ name: opts?.search, metadata: { size: 100 } }], error: null };
+      },
       download: async (key: string) => {
         downloads.push(key);
+        storageOps.push({ op: 'download', key });
         return { data: { text: async () => (key.endsWith('.csv') ? CSV : 'x') }, error: null };
       },
-      remove: async () => ({ data: [], error: null }),
+      createSignedUrl: async (key: string) => {
+        storageOps.push({ op: 'createSignedUrl', key });
+        return { data: { signedUrl: `https://storage.invalid/${key}` }, error: null };
+      },
+      remove: async (keys: string[]) => {
+        for (const key of keys) storageOps.push({ op: 'remove', key });
+        return { data: [], error: null };
+      },
     }),
   },
 };
@@ -215,7 +228,7 @@ const logged = () => logSpies.flatMap((s) => s.mock.calls).map((a) => a.map((x) 
 
 beforeEach(() => {
   seed();
-  dbCalls = []; fnCalls = []; downloads = []; statusMarks = [];
+  dbCalls = []; fnCalls = []; downloads = []; storageOps = []; statusMarks = [];
   paid.vision.mockClear(); paid.pdf.mockClear(); paid.ocrPage.mockClear(); paid.openai.mockClear();
   process.env.INTERNAL_JOB_SIGNING_SECRET = SECRET;
   process.env.DEPLOY_URL = DEPLOY;
@@ -567,6 +580,63 @@ describe('normalize-transactions (normalize.run token, or user JWT from sync)', 
       expect(w.filters).toContainEqual(['id', DOC_PDF_A]);
     }
     expect(fnCalls.map((c) => c.fn)).not.toContain('commit-import');
+  });
+});
+
+// ── F1 Stage 1: a tampered storage_path is never touched ────────────────────────
+// AI Architecture HQ F1 (confirmed by Prime HQ): the browser can rewrite storage_path on its OWN row
+// to another customer's path. The service key ignores storage RLS, so every server storage call must
+// refuse a path outside the owner's folder. No list, sign, download or remove may happen.
+describe('F1 Stage 1: tampered storage_path (another customer\'s file) → no storage operation', () => {
+  const VICTIM = `${USER_B}/${DOC_B}/victim.pdf`;
+  const tamper = (docId: string, path = VICTIM) => { db.user_documents.find((d) => d.id === docId)!.storage_path = path; };
+  const touchedVictim = () => storageOps.filter((o) => o.key.includes(USER_B));
+
+  it('smart-import-finalize → 403 storage_path_not_owned; no storage call, no job', async () => {
+    tamper(DOC_PDF_A);
+    const r = await invoke(finalize.handler, bearer(TOKEN_A), { userId: USER_A, docId: DOC_PDF_A });
+    expect(r.statusCode).toBe(403);
+    expect(r.json).toMatchObject({ error: 'storage_path_not_owned' });
+    expect(storageOps).toEqual([]);
+    expect(fnCalls).toHaveLength(0);
+  });
+
+  it('smart-import-ocr-background (valid ocr.run token) → 403; no list, sign or download', async () => {
+    tamper(DOC_PDF_A);
+    const t = await jobToken('ocr.run', DOC_PDF_A);
+    const r = await invoke(ocrBg.handler, { [JOB_TOKEN_HEADER]: t }, { docId: DOC_PDF_A, importRunId: 'run-1', traceId: 't-1' });
+    expect(r.statusCode).toBe(403);
+    expect(storageOps).toEqual([]);
+    expect(paidCalls()).toBe(0);
+  });
+
+  it('path traversal inside the own prefix is refused too', async () => {
+    tamper(DOC_PDF_A, `${USER_A}/../${USER_B}/${DOC_B}/victim.pdf`);
+    const r = await invoke(finalize.handler, bearer(TOKEN_A), { userId: USER_A, docId: DOC_PDF_A });
+    expect(r.statusCode).toBe(403);
+    expect(storageOps).toEqual([]);
+  });
+
+  it('smart-import-parse-csv → the victim file is never downloaded', async () => {
+    tamper(DOC_CSV_A, `${USER_B}/${DOC_B}/victim.csv`);
+    const t = await jobToken('csv.parse', DOC_CSV_A);
+    await invoke(parseCsv.handler, { [JOB_TOKEN_HEADER]: t }, { docId: DOC_CSV_A });
+    expect(touchedVictim()).toEqual([]);
+    expect(downloads).toEqual([]);
+  });
+
+  it('normalize-transactions → the victim PDF is never downloaded or signed', async () => {
+    tamper(DOC_PDF_A);
+    const t = await jobToken('normalize.run', DOC_PDF_A);
+    await invoke(normalize.handler, { [JOB_TOKEN_HEADER]: t }, { documentId: DOC_PDF_A, ocrText: 'Synthetic text' });
+    expect(touchedVictim()).toEqual([]);
+  });
+
+  it('an owned path still works (no regression): finalize lists and downloads the own file', async () => {
+    const r = await invoke(finalize.handler, bearer(TOKEN_A), { userId: USER_A, docId: DOC_PDF_A });
+    expect(r.statusCode).toBe(200);
+    expect(storageOps.every((o) => o.key.startsWith(`${USER_A}/`))).toBe(true);
+    expect(storageOps.length).toBeGreaterThan(0);
   });
 });
 

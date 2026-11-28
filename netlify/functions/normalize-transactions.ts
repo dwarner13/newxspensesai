@@ -18,6 +18,7 @@ import { safeTextMetrics } from './_shared/textHash.js';
 import { runGuardrailsForText } from './_shared/guardrails-unified.js';
 import { maskPII as maskPiiFallback } from './_shared/pii.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
+import { ownedStoragePath } from './_shared/ownedStorage.js';
 
 // Architecture A': Prefer Claude Vision structured extraction when available
 const PREFER_VISION_EXTRACTION = process.env.OCR_PREFER_VISION_EXTRACTION === '1';
@@ -1409,11 +1410,14 @@ async function processNormalizationInBackground(
     // Try OCR text parsing first (if OCR text exists)
 
     // Download PDF for Claude Vision (significantly better column parsing)
+    // F1 Stage 1: only a path inside the verified owner's folder is ever read (storage_path is
+    // customer-editable today); otherwise no download happens and the PDF-based readers are skipped.
+    const ownedDocPath = ownedStoragePath(doc.storage_path, userIdText, { site: 'normalize-transactions', docId: documentId });
     let pdfBase64ForVision: string | null = null;
-    if (doc.storage_path && (doc.mime_type === "application/pdf" || doc.original_name?.toLowerCase().endsWith(".pdf"))) {
+    if (ownedDocPath && (doc.mime_type === "application/pdf" || doc.original_name?.toLowerCase().endsWith(".pdf"))) {
       try {
         const sb = admin();
-        const { data: pdfBlob, error: dlErr } = await sb.storage.from("docs").download(doc.storage_path);
+        const { data: pdfBlob, error: dlErr } = await sb.storage.from("docs").download(ownedDocPath);
         if (!dlErr && pdfBlob) {
           const arrBuf = await pdfBlob.arrayBuffer();
           pdfBase64ForVision = Buffer.from(arrBuf).toString("base64");
@@ -1487,11 +1491,11 @@ async function processNormalizationInBackground(
             filename: doc.original_name || 'statement.pdf',
             mimeType: 'application/pdf',
           });
-        } else if (isImage) {
-          // Existing image path: use signed URL
+        } else if (isImage && ownedDocPath) {
+          // Existing image path: use signed URL (F1 Stage 1: owned path only)
           const { data: publicUrlData, error: urlError } = admin()
             .storage.from('docs')
-            .createSignedUrl(doc.storage_path!, 600);
+            .createSignedUrl(ownedDocPath, 600);
           if (!urlError && publicUrlData) {
             visionResult = await visionStatementParser(
               userIdText,
@@ -1783,10 +1787,12 @@ async function processNormalizationInBackground(
       try {
         const { data: docRow } = await sb
           .from('user_documents')
-          .select('id, storage_path')
+          .select('id, user_id, storage_path')
           .eq('id', documentId)
+          .eq('user_id', userIdText)
           .maybeSingle();
-        const storagePath = docRow?.storage_path || null;
+        // F1 Stage 1: purge only a path inside the owner's folder (never another customer's file).
+        const storagePath = ownedStoragePath(docRow?.storage_path, docRow?.user_id, { site: 'normalize-transactions:purge', docId: documentId });
 
         if (AUTO_PURGE_SOURCE && storagePath) {
           await sb.storage.from('docs').remove([storagePath]).catch(() => {

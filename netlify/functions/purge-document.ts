@@ -12,6 +12,7 @@
 
 import { Handler } from '@netlify/functions';
 import { admin } from './_shared/upload.js';
+import { ownedStoragePath } from './_shared/ownedStorage.js';
 
 const BUCKET = 'docs';
 
@@ -87,6 +88,16 @@ export const handler: Handler = async (event) => {
         statusCode: 404,
         headers,
         body: JSON.stringify({ error: 'Document not found or access denied' }),
+      };
+    }
+
+    // F1 Stage 1: never remove a path outside this customer's own folder (storage_path is
+    // customer-editable today). Refuse BEFORE changing anything.
+    if (upload.storage_path && !ownedStoragePath(upload.storage_path, user.id, { site: 'purge-document', docId: upload.id })) {
+      return {
+        statusCode: 403,
+        headers,
+        body: JSON.stringify({ error: 'storage_path_not_owned' }),
       };
     }
 
