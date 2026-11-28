@@ -31,7 +31,7 @@ import { getFirstMoney } from './_shared/money.js';
 import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
-import { approvalCheck, commitIsIncome, evaluateReadinessFromInputs, pageCoverageHold, readStagedRows, reconciliationGateDecision, stagedTotalsFor, type ReconciliationGateResult, type StagedRow } from './_shared/importReadiness.js';
+import { approvalCheck, commitIsIncome, evaluateReadinessFromInputs, loadDocumentEvidence, pageCoverageHold, readStagedRows, reconciliationGateDecision, stagedTotalsFor, type ReconciliationGateResult, type StagedRow } from './_shared/importReadiness.js';
 // Re-exported: existing callers and tests use commit-import's pageCoverageHold.
 export { pageCoverageHold, type PageCoverageHold } from './_shared/importReadiness.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
@@ -1353,7 +1353,8 @@ export const handler: Handler = async (event, context) => {
         const { data: apprDoc, error: e } = await sb
           .from('user_documents').select('extracted_data').eq('id', String(documentId)).eq('user_id', userIdText).maybeSingle();
         apprDocErr = Boolean(e);
-        apprExtracted = apprDoc?.extracted_data ?? null;
+        // Plan 8.14: with the server-only authoritative run attached (absent → not verified).
+        apprExtracted = await loadDocumentEvidence(sb, String(documentId), userIdText, apprDoc?.extracted_data ?? null);
       }
       if (apprImportErr || apprDocErr) {
         return { statusCode: 503, headers, body: JSON.stringify({ ok: false, error: 'approval_check_unavailable', retryable: true, importId }) };

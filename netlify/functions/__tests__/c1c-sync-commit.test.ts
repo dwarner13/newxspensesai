@@ -8,6 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -199,6 +200,24 @@ const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
 const approveStatement = await import('../approve-statement');
 const readinessFn = await import('../import-readiness');
 const readinessLib = await import('../_shared/importReadiness');
+let workerRunSeq = 0;
+/**
+ * What the OCR worker does (plan 8.14): sign the document AND record that run as authoritative in the
+ * server-only document_evidence_runs (one row per document; the newest run replaces the older).
+ */
+function workerSeal(documentId: string, userId: string, text: string, coverage: unknown, runId?: string) {
+  const seal = readinessLib.signDocumentEvidence(documentId, userId, text, coverage, runId ?? `job-test:${++workerRunSeq}`);
+  if (seal) {
+    db.document_evidence_runs = [
+      ...((db.document_evidence_runs || []) as Row[]).filter((r) => r.document_id !== documentId),
+      { document_id: documentId, user_id: userId, run_id: seal.runId, doc_seal_sig_hash: createHash('sha256').update(seal.sig).digest('hex') },
+    ];
+  }
+  return seal;
+}
+/** extracted_data as a server function loads it (with the authoritative run attached). */
+const asLoaded = (documentId: string, ed: unknown) =>
+  readinessLib.withAuthoritativeRun(ed, ((db.document_evidence_runs || []) as Row[]).find((r) => r.document_id === documentId) as never ?? null);
 /**
  * Owner GO "SHARED IMPORT APPROVAL": a statement reaches the ledger only after the customer approves it.
  * This does what the approval card does: read the current evaluation, approve exactly that, then commit.
@@ -212,7 +231,7 @@ async function sealAsServer(importId: string) {
   if (doc && !doc.extracted_data?.docSeal) {
     // The OCR worker records real page coverage on every path (owner: missing coverage is never verified).
     const pageCoverage = doc.extracted_data?.pageCoverage ?? { pagesTotal: 1, pagesRead: 1, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read', reader: 'embedded_text' };
-    doc.extracted_data = { ...(doc.extracted_data || {}), pageCoverage, docSeal: readinessLib.signDocumentEvidence(String(doc.id), USER_A, '', pageCoverage) };
+    doc.extracted_data = { ...(doc.extracted_data || {}), pageCoverage, docSeal: workerSeal(String(doc.id), USER_A, '', pageCoverage) };
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
   return readinessLib.writeEvidenceSeal(fakeClient as any, importId, USER_A, 'test-normalize');
@@ -346,7 +365,7 @@ describe('commit-import — ownership', () => {
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     const cov = { pagesTotal: 3, pagesRead: 3, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read' };
     // Signed by the OCR worker when it records it (owner decision 3); unsigned coverage is never trusted.
-    doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov) };
+    doc.extracted_data = { pageCoverage: cov, docSeal: workerSeal(DOC_A, USER_A, '', cov) };
     const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
@@ -744,7 +763,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     await setReady();
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     const cov = { pagesTotal: 3, pagesRead: 1, incomplete: true, reason: 'page_cap' };
-    doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov) };
+    doc.extracted_data = { pageCoverage: cov, docSeal: workerSeal(DOC_A, USER_A, '', cov) };
     await sealAsServer(IMP_A);
     doc.extracted_data = { ...doc.extracted_data, pageCoverage: { ...cov, pagesRead: 3, incomplete: false } }; // browser rewrite
     expect((await current()).reason).toBe('evidence_unverified');
@@ -756,7 +775,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     await setReady();
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     const cov = { pagesTotal: 4, pagesRead: 2, incomplete: true, reason: 'page_cap' };
-    doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov) };
+    doc.extracted_data = { pageCoverage: cov, docSeal: workerSeal(DOC_A, USER_A, '', cov) };
     await sealAsServer(IMP_A);
     expect((await current()).reason).toBe('pages_not_read');
     const { pageCoverage: _gone, ...rest } = doc.extracted_data; // browser deletes the coverage
@@ -773,7 +792,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   it('a sealed document with NO page coverage is never ready (owner: absence is never verified, even when signed)', async () => {
     db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
-    doc.extracted_data = { docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', null) };
+    doc.extracted_data = { docSeal: workerSeal(DOC_A, USER_A, '', null) };
     await sealAsServer(IMP_A);
     const c = await current();
     expect(c).toMatchObject({ state: 'held', reason: 'page_coverage_unavailable' });
@@ -800,7 +819,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     const PART = { ...FULL, pagesRead: 1, incomplete: true, reason: 'page_cap' };
     async function sealedRun(cov: unknown, runId: string) {
       const doc = db.user_documents.find((d) => d.id === DOC_A)!;
-      doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov, runId) };
+      doc.extracted_data = { pageCoverage: cov, docSeal: workerSeal(DOC_A, USER_A, '', cov, runId) };
       db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
       expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('sealed');
@@ -855,6 +874,53 @@ describe('shared import approval: one signed customer approval per statement (ow
       await expectHeldAndNothingCommitted();
     });
 
+    // Plan 8.14 PRODUCTION BLOCKER closed by the server-only authoritative run (document_evidence_runs).
+    it('RESTORE: a complete, consistent OLDER evidence set (document + import evidence + import seal) → held', async () => {
+      await sealedRun(FULL, 'job-1:r1');
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      const imp = db.imports.find((i) => i.id === IMP_A)!;
+      const olderDoc = JSON.parse(JSON.stringify(doc.extracted_data));
+      const olderImport = JSON.parse(JSON.stringify(imp.statement_breakdown_json));
+      expect((await current()).state).toBe('ready');
+      await sealedRun(FULL, 'job-2:r2'); // a newer genuine read; the authoritative run moves to r2
+      doc.extracted_data = olderDoc; // the browser restores the whole earlier set, all of it genuine
+      imp.statement_breakdown_json = olderImport;
+      await expectHeldAndNothingCommitted();
+    });
+
+    it('a genuine seal with NO authoritative record (older documents, or the record missing) → held, never auto-trusted', async () => {
+      await sealedRun(FULL, 'job-1:r1');
+      db.document_evidence_runs = [];
+      await expectHeldAndNothingCommitted();
+    });
+
+    it('a record for another customer, another document, or a different signature → held', async () => {
+      for (const tamper of [
+        (r: Row) => ({ ...r, user_id: USER_B }),
+        (r: Row) => ({ ...r, document_id: DOC_B }),
+        (r: Row) => ({ ...r, doc_seal_sig_hash: 'f'.repeat(64) }),
+        (r: Row) => ({ ...r, run_id: 'job-9:r9' }),
+      ]) {
+        await sealedRun(FULL, 'job-1:r1');
+        db.document_evidence_runs = (db.document_evidence_runs as Row[]).map(tamper);
+        await expectHeldAndNothingCommitted();
+      }
+    });
+
+    it('CONCURRENT reads of one document: whichever order the writes interleave in, record ≠ seal → held (never a mix)', async () => {
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      // Run A records, run B records + writes its seal, run A writes its seal last.
+      const a = readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, 'job-A:ra')!;
+      workerSeal(DOC_A, USER_A, '', FULL, 'job-A:ra');
+      const b = workerSeal(DOC_A, USER_A, '', FULL, 'job-B:rb')!;
+      doc.extracted_data = { pageCoverage: FULL, docSeal: b };
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+      doc.extracted_data = { pageCoverage: FULL, docSeal: a };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('coverage_unsigned');
+      await expectHeldAndNothingCommitted();
+    });
+
     it('REPLAY: an older genuine run whose coverage was incomplete cannot be swapped in for a later one either', async () => {
       const partial = await sealedRun(PART, 'job-1:r1');
       const partialEvidence = { ...partial.extracted_data };
@@ -875,11 +941,13 @@ describe('shared import approval: one signed customer approval per statement (ow
 
   it('document text: only the text the OCR worker signed is trusted; any edit after OCR is not', () => {
     const text = ['Statement period 2026-03-01 to 2026-03-31', 'Total withdrawals 12.50', 'Total deposits 300.00'].join('\n');
-    const docSeal = readinessLib.signDocumentEvidence(DOC_A, USER_A, text, null);
-    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, { docSeal })).toBe(true);
-    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text.replace('12.50', '99.00'), { docSeal })).toBe(false);
-    expect(readinessLib.documentTextVerified(DOC_A, USER_B, text, { docSeal })).toBe(false); // another customer
-    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, {})).toBe(false); // unsigned
+    const docSeal = workerSeal(DOC_A, USER_A, text, null);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, asLoaded(DOC_A, { docSeal }))).toBe(true);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text.replace('12.50', '99.00'), asLoaded(DOC_A, { docSeal }))).toBe(false);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_B, text, asLoaded(DOC_A, { docSeal }))).toBe(false); // another customer
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, asLoaded(DOC_A, {}))).toBe(false); // unsigned
+    // A genuine seal WITHOUT the server's run record (stored JSON alone, as the browser could restore it) → not trusted.
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, { docSeal })).toBe(false);
   });
 
   it('normalize seals only from trusted text: request text only from an internal job, stored text only when OCR-signed', () => {
@@ -1289,9 +1357,10 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
   }
   /** What the OCR worker + normalize do after the fresh read: new run, new seal, re-staged, re-sealed. */
   async function freshRunCompletes(runId: string) {
-    doc().extracted_data = { pageCoverage: FULL, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, runId) };
+    doc().extracted_data = { pageCoverage: FULL, docSeal: workerSeal(DOC_A, USER_A, '', FULL, runId) };
     imp().status = 'parsed';
-    imp().statement_breakdown_json = { ...imp().statement_breakdown_json, ...JSON.parse(JSON.stringify(READY)) };
+    // normalize (job-token path) clears the pending re-read when it re-stages.
+    imp().statement_breakdown_json = { ...imp().statement_breakdown_json, ...JSON.parse(JSON.stringify(READY)), reread: { pending: false } };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('sealed');
   }
@@ -1315,7 +1384,7 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
 
   it('an earlier customer approval is void after a re-read (removed, and the new evaluation differs) → commit refused', async () => {
     // A genuine sealed run r1 approved by the customer, whose document seal is later lost (unsigned again).
-    doc().extracted_data = { pageCoverage: FULL, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, 'job-1:r1') };
+    doc().extracted_data = { pageCoverage: FULL, docSeal: workerSeal(DOC_A, USER_A, '', FULL, 'job-1:r1') };
     imp().statement_breakdown_json = JSON.parse(JSON.stringify(READY));
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize');
@@ -1337,6 +1406,41 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
     expect(c.statusCode).toBe(409);
     expect(['approval_stale', 'approval_required']).toContain(c.json.error);
     expect(db.transactions).toHaveLength(0);
+  });
+
+  it('CONCURRENCY: approve, then re-read before commit → the approval is void and commit refuses; commit, then re-read → refused', async () => {
+    unsignedWithinRetention();
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).statusCode).toBe(202);
+    await freshRunCompletes('job-2:r2');
+    const c1 = await current();
+    expect(c1.state).toBe('ready');
+    expect((await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c1.evaluationId, rowsFingerprint: c1.rowsFingerprint })).statusCode).toBe(200);
+    // A second re-read is refused while the document's evidence is valid (nothing to fix, no paid read) …
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).json.error).toBe('reread_not_needed');
+    // … but if the seal is lost and a re-read runs between approval and commit, the approval no longer applies.
+    doc().extracted_data = { pageCoverage: FULL };
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).statusCode).toBe(202);
+    expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).not.toBe(200); // mid re-read
+    await freshRunCompletes('job-3:r3');
+    const c = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(c.statusCode).toBe(409);
+    expect(db.transactions).toHaveLength(0);
+    // Approve the new evaluation and commit; a re-read after commit is refused.
+    const c2 = await current();
+    expect((await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c2.evaluationId, rowsFingerprint: c2.rowsFingerprint })).statusCode).toBe(200);
+    expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(200);
+    doc().extracted_data = { pageCoverage: FULL };
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).json.error).toBe('already_committed');
+  });
+
+  it('two re-reads at once: only one claims the import (compare-and-set), the other is refused', async () => {
+    unsignedWithinRetention();
+    const [r1, r2] = await Promise.all([
+      invoke((await reread).handler, userA, { importId: IMP_A }),
+      invoke((await reread).handler, userA, { importId: IMP_A }),
+    ]);
+    expect([r1.statusCode, r2.statusCode].sort()).toEqual([202, 409]);
+    expect(ocrDispatches()).toHaveLength(1);
   });
 
   it('past the retention window → "upload again", and the original is not touched (no storage call, no read)', async () => {
@@ -1370,7 +1474,7 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
 
   it('nothing to fix (validly signed), committed, another customer\'s import, a job token or no JWT → no read', async () => {
     unsignedWithinRetention();
-    doc().extracted_data = { pageCoverage: FULL, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, 'job-1:r1') };
+    doc().extracted_data = { pageCoverage: FULL, docSeal: workerSeal(DOC_A, USER_A, '', FULL, 'job-1:r1') };
     expect((await invoke((await reread).handler, userA, { importId: IMP_A })).json.error).toBe('reread_not_needed');
     unsignedWithinRetention();
     imp().status = 'committed';

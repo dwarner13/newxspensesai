@@ -537,7 +537,7 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
     const { data: doc, error: docErr } = await sb.from('user_documents')
       .select('extracted_data, created_at').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle();
     if (docErr) return { ok: false, error: 'read_failed' };
-    extractedData = doc?.extracted_data ?? null;
+    extractedData = await loadDocumentEvidence(sb, String(imp.document_id), userId, doc?.extracted_data ?? null);
     documentCreatedAt = typeof doc?.created_at === 'string' ? doc.created_at : null;
   }
   const staged = await readStagedRows(sb, importId, userId);
@@ -600,13 +600,76 @@ export function signDocumentEvidence(documentId: string, userId: string, text: s
   return { textHash, runId: runId ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null)) };
 }
 
-/** The OCR worker's seal is valid for the CURRENT page coverage (absent counts as null). */
+// ── Authoritative reading run (plan 8.14; migration 20261128_document_evidence_runs) ───────────────────────
+// The OCR worker records the run it sealed in public.document_evidence_runs (server-only: RLS on, no policies,
+// all client privileges revoked). A document seal is valid only when its run id and signature hash equal that
+// record, so a complete OLDER evidence set put back into the browser-writable columns no longer verifies.
+// The record travels with the loaded extracted_data under a Symbol key: JSON (anything the browser writes)
+// cannot carry it, so only a server read can attach it. No record (older documents, or the table missing) →
+// the seal is not valid → 'evidence_unverified' → Re-read / Upload again. Never auto-trusted.
+export type EvidenceRun = { document_id: string; user_id: string; run_id: string; doc_seal_sig_hash: string };
+const AUTHORITATIVE_RUN = Symbol('xspensesai.authoritativeRun');
+export const EVIDENCE_RUNS_TABLE = 'document_evidence_runs';
+
+/** extracted_data with the server-read run record attached (a copy; the stored JSON is unchanged). */
+export function withAuthoritativeRun<T>(extractedData: T, run: EvidenceRun | null): T {
+  const base = (extractedData && typeof extractedData === 'object' ? { ...(extractedData as object) } : {}) as Record<string | symbol, unknown>;
+  base[AUTHORITATIVE_RUN] = run;
+  return base as T;
+}
+
+/** Server read of the document's authoritative run; null when absent or unreadable (fail closed). */
+export async function loadAuthoritativeRun(sb: Sb, documentId: string | null | undefined, userId: string): Promise<EvidenceRun | null> {
+  if (!documentId) return null;
+  try {
+    const { data, error } = await sb.from(EVIDENCE_RUNS_TABLE)
+      .select('document_id, user_id, run_id, doc_seal_sig_hash').eq('document_id', String(documentId)).eq('user_id', userId).maybeSingle();
+    if (error || !data) return null;
+    return data as EvidenceRun;
+  } catch {
+    return null;
+  }
+}
+
+/** extracted_data as loaded by a server function, with its authoritative run attached. */
+export async function loadDocumentEvidence<T>(sb: Sb, documentId: string | null | undefined, userId: string, extractedData: T): Promise<T> {
+  return withAuthoritativeRun(extractedData, await loadAuthoritativeRun(sb, documentId, userId));
+}
+
+/**
+ * The OCR worker records the run BEFORE it writes the sealed document. Concurrent reads of one document fail
+ * closed: whichever order the two writes interleave in, a record and a seal from different runs never verify.
+ */
+export async function recordAuthoritativeRun(sb: Sb, documentId: string, userId: string, seal: DocumentSeal | null): Promise<'recorded' | 'no_seal' | 'write_failed'> {
+  if (!seal || !seal.runId) return 'no_seal';
+  try {
+    const { error } = await sb.from(EVIDENCE_RUNS_TABLE).upsert({
+      document_id: documentId, user_id: userId, run_id: seal.runId, doc_seal_sig_hash: sha256(seal.sig), recorded_at: new Date().toISOString(),
+    }, { onConflict: 'document_id' });
+    return error ? 'write_failed' : 'recorded';
+  } catch {
+    return 'write_failed';
+  }
+}
+
+function runMatches(documentId: string, userId: string, seal: Partial<DocumentSeal>, run: unknown): boolean {
+  const r = run as EvidenceRun | null | undefined;
+  if (!r || typeof seal.runId !== 'string' || !seal.runId || typeof seal.sig !== 'string') return false;
+  return String(r.document_id) === documentId && String(r.user_id) === userId && r.run_id === seal.runId
+    && eqHex(String(r.doc_seal_sig_hash || ''), sha256(seal.sig));
+}
+
+/**
+ * The OCR worker's seal is valid for the CURRENT page coverage (absent counts as null) AND it is the
+ * authoritative run recorded server-side for this document and customer.
+ */
 export function documentSealValid(documentId: string | null | undefined, userId: string, extractedData: unknown): boolean {
   const key = documentSealKey();
-  const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> };
+  const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> } & Record<symbol, unknown>;
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
-  return eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage, typeof seal.runId === 'string' ? seal.runId : null)));
+  if (!eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage, typeof seal.runId === 'string' ? seal.runId : null)))) return false;
+  return runMatches(String(documentId), userId, seal, ed[AUTHORITATIVE_RUN]);
 }
 
 /**

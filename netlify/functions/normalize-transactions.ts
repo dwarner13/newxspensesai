@@ -13,7 +13,7 @@ import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
 import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
-import { documentTextVerified, EVIDENCE_SBD_KEYS, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
+import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -783,7 +783,7 @@ async function processNormalizationInBackground(
     // with the OCR worker's signature. Otherwise the evidence is not sealed (held, 'evidence_unverified').
     let documentTextTrusted = transientTextPathActive
       ? options?.callerVia === 'job_token'
-      : documentTextVerified(String(documentId), userIdText, doc?.ocr_text, doc?.extracted_data);
+      : documentTextVerified(String(documentId), userIdText, doc?.ocr_text, await loadDocumentEvidence(sb, String(documentId), userIdText, doc?.extracted_data));
     const guardrailedInput = await sanitizePreCategorizationText(ocrInputText, userIdText, documentId);
     let guardedOcrInputText = guardrailedInput.text;
     let hasOcrText = guardedOcrInputText.trim().length > 0;
@@ -1087,7 +1087,7 @@ async function processNormalizationInBackground(
           .maybeSingle();
         const persistedOcrText = String(freshDoc?.ocr_text || '').trim();
         // The recovered text is trusted only with the OCR worker's signature over exactly this text.
-        documentTextTrusted = documentTextVerified(String(documentId), userIdText, freshDoc?.ocr_text, freshDoc?.extracted_data);
+        documentTextTrusted = documentTextVerified(String(documentId), userIdText, freshDoc?.ocr_text, await loadDocumentEvidence(sb, String(documentId), userIdText, freshDoc?.extracted_data));
         if (persistedOcrText.length > 0) {
           console.log('[normalize-transactions] Recovered persisted OCR text after lock acquisition', {
             documentId,

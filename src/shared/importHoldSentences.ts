@@ -14,7 +14,8 @@
 export type HoldAction = 'reread' | 'upload_again' | 'retry' | 'review_again' | 'none';
 export type HoldSentence = { code: string; sentence: string; action: HoldAction; actionLabel: string | null };
 
-const LABELS: Record<HoldAction, string | null> = {
+/** The action labels (exported so the card never duplicates them; e.g. after reread-statement answers upload_again). */
+export const HOLD_ACTION_LABELS: Readonly<Record<HoldAction, string | null>> = {
   reread: 'Re-read statement',
   upload_again: 'Upload this statement again',
   retry: 'Try again',
@@ -45,7 +46,7 @@ export const ROWS_OUTSIDE_PERIOD_SENTENCE =
   `Some transactions read from this statement are dated outside its statement period, ${HELD}`;
 
 function make(code: string, sentence: string, action: HoldAction): HoldSentence {
-  return { code, sentence, action, actionLabel: LABELS[action] };
+  return { code, sentence, action, actionLabel: HOLD_ACTION_LABELS[action] };
 }
 
 /**

@@ -25,8 +25,8 @@ import {
 import { buildInternalFunctionUrl } from './_shared/internalBaseUrl.js';
 import { isChatDocumentRow } from './_shared/documentPurpose.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
-import { documentSealValid } from './_shared/importReadiness.js';
-import { REREAD_DAILY_CAP, REREAD_SRC, rereadableImportStatus, rereadsInLastDay } from './_shared/rereadPolicy.js';
+import { documentSealValid, loadDocumentEvidence } from './_shared/importReadiness.js';
+import { REREAD_DAILY_CAP, REREAD_SRC, rereadableImportStatus, rereadPending, rereadsInLastDay } from './_shared/rereadPolicy.js';
 import { checkRateLimit, uploadLimiter } from './_shared/rateLimit.js';
 import { isOriginalWithinRetention, ORIGINAL_RETENTION_HOURS } from '../../src/shared/document-access';
 
@@ -65,15 +65,21 @@ export const handler: Handler = async (event) => {
     .select('id, user_id, status, document_id, statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();
   if (impErr) return reply(503, { ok: false, error: 'reread_unavailable', retryable: true });
   if (!imp || !imp.document_id) return reply(404, { ok: false, error: 'not_found' });
-  if (!rereadableImportStatus(imp.status)) {
-    return reply(409, { ok: false, error: String(imp.status).toLowerCase() === 'committed' ? 'already_committed' : 'reread_in_progress' });
+  // Copied now: the compare-and-set below must use the status THIS request saw.
+  const seenStatus = String(imp.status ?? '');
+  if (!rereadableImportStatus(seenStatus)) {
+    return reply(409, { ok: false, error: seenStatus.toLowerCase() === 'committed' ? 'already_committed' : 'reread_in_progress' });
   }
+  // One paid read at a time: a re-read still pending (and not stale) blocks another.
+  if (rereadPending(imp.statement_breakdown_json)) return reply(409, { ok: false, error: 'reread_in_progress' });
 
   const { data: doc, error: docErr } = await sb.from('user_documents').select('*').eq('id', imp.document_id).eq('user_id', userId).maybeSingle();
   if (docErr) return reply(503, { ok: false, error: 'reread_unavailable', retryable: true });
   if (!doc) return reply(404, { ok: false, error: 'not_found' });
   if (isChatDocumentRow(doc)) return reply(409, { ok: false, error: 'not_a_statement' });
-  if (documentSealValid(String(doc.id), userId, doc.extracted_data)) return reply(409, { ok: false, error: 'reread_not_needed' });
+  if (documentSealValid(String(doc.id), userId, await loadDocumentEvidence(sb, String(doc.id), userId, doc.extracted_data))) {
+    return reply(409, { ok: false, error: 'reread_not_needed' });
+  }
 
   const owned = await verifyOwnership(sb as unknown as OwnershipClient, authn.principal, { documentId: String(doc.id), importId });
   if (!owned.ok) return owned.status === 500 ? reply(503, { ok: false, error: 'reread_unavailable', retryable: true }) : reply(403, { ok: false, error: 'Forbidden' });
@@ -114,7 +120,7 @@ export const handler: Handler = async (event) => {
   sbd.reread = { pending: true, requestedAt: now };
   const { data: claimed, error: claimErr } = await sb.from('imports')
     .update({ status: 'ocr_processing', statement_breakdown_json: sbd, updated_at: now })
-    .eq('id', importId).eq('user_id', userId).eq('status', imp.status).select('id');
+    .eq('id', importId).eq('user_id', userId).eq('status', seenStatus).select('id');
   if (claimErr) return reply(503, { ok: false, error: 'reread_unavailable', retryable: true });
   if (!Array.isArray(claimed) || claimed.length === 0) return reply(409, { ok: false, error: 'reread_in_progress' });
   await sb.from('user_documents')
