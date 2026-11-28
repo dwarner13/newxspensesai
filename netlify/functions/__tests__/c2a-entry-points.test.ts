@@ -349,9 +349,14 @@ describe('frontend callers send the user JWT', () => {
     expect(s).toMatch(/pollRunningOcrJob\(input\.userId, docId, 5, 1200, input\.authToken\)/);
   });
 
-  it.each(['src/pages/PrimeChatV2/PrimeChatV2.tsx', 'src/pages/UploadV2/UploadPageV2.tsx'])('%s sends Authorization to process-spreadsheet', (file) => {
+  it.each(['src/pages/UploadV2/UploadPageV2.tsx'])('%s sends Authorization to process-spreadsheet', (file) => {
     const s = src(file);
     const call = s.slice(s.indexOf('functions/process-spreadsheet'), s.indexOf('functions/process-spreadsheet') + 400);
     expect(call).toMatch(/Authorization: `Bearer \$\{authToken\}`/);
+  });
+
+  // Owner decision 2026-11-27 ("Honest message"): the Prime Chat paperclip never imports.
+  it('PrimeChatV2 no longer calls process-spreadsheet at all', () => {
+    expect(src('src/pages/PrimeChatV2/PrimeChatV2.tsx')).not.toMatch(/functions\/process-spreadsheet/);
   });
 });
