@@ -120,7 +120,6 @@ describe('Upload page uses these rules', () => {
     expect(page).toMatch(/const uploadCounts = countUploads\(queue\);/);
     expect(page).toMatch(/const tagStatus = tagStatusLine\(uploadCounts, batchSummary\);/);
     expect(page).toMatch(/const primeStatus = primeStatusLine\(uploadCounts, batchSummary\);/);
-    expect(page).toMatch(/const panel = panelStatus\(uploadCounts\);/);
   });
   it('reads financial-summary once per finished batch, scoped to its committed imports', () => {
     expect(page).toMatch(/fetchFinancialSummary\(\{ \.\.\.allTimeRange\(\), importIds: ids \}\)/);

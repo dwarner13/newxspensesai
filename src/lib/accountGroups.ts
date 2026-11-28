@@ -61,7 +61,11 @@ export function groupImportsIntoAccounts(imports: readonly ImportLike[]): Accoun
       const key = `${issuer}|${type}`;
       let g = groups.get(key);
       if (!g) {
-        g = { id: key, name: `${issuer} ${type === 'Credit Card' ? 'Credit' : 'Chequing'}`, type, importIds: [] };
+        // Owner 2026-11-28: "Unknown must remain unknown until verified" — never a guessed bank name.
+        const name = issuer === 'Unknown'
+          ? (type === 'Credit Card' ? 'Unidentified credit card' : 'Unidentified chequing account')
+          : `${issuer} ${type === 'Credit Card' ? 'Credit' : 'Chequing'}`;
+        g = { id: key, name, type, importIds: [] };
         groups.set(key, g);
       }
       g.importIds.push(i.id);

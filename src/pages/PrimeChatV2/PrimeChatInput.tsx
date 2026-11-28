@@ -16,9 +16,20 @@ interface PrimeChatInputProps {
   /** P2-c: the signed-in user and the open conversation, used only to key the in-memory draft. */
   userId?: string | null;
   sessionId?: string | null;
+  /** Shared by other employees (Byte, owner 2026-11-28): defaults keep Prime unchanged. */
+  placeholder?: string;
+  ariaLabel?: string;
+  /** Send-button gradient [from, to]; defaults to Prime's gold. */
+  accent?: [string, string];
+  /** Hide the attachment button where attaching is not approved (default: shown). */
+  showAttachment?: boolean;
 }
 
-export function PrimeChatInput({ onSend, onFileSelected, initialValue = "", userId, sessionId }: PrimeChatInputProps) {
+export function PrimeChatInput({
+  onSend, onFileSelected, initialValue = "", userId, sessionId,
+  placeholder = "Ask Prime anything...", ariaLabel = "Message Prime", accent, showAttachment = true,
+}: PrimeChatInputProps) {
+  const [accentFrom, accentTo] = accent ?? [THEME.accent, "#a08030"];
   // P2-c: unsent text survives closing/reopening Prime and switching modes or conversations
   // within this tab. In memory only; never stored, logged or sent until Send.
   const [drafts, setDrafts] = useAtom(primeDraftsAtom);
@@ -82,15 +93,15 @@ export function PrimeChatInput({ onSend, onFileSelected, initialValue = "", user
         }}
       >
         {/* Attachment button with camera/gallery/file menu */}
-        <ChatAttachmentButton onFileSelected={(file) => { if (onFileSelected) onFileSelected(file); }} />
+        {showAttachment && <ChatAttachmentButton onFileSelected={(file) => { if (onFileSelected) onFileSelected(file); }} />}
         <textarea
           ref={textRef}
           rows={1}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={handleKey}
-          placeholder="Ask Prime anything..."
-          aria-label="Message Prime"
+          placeholder={placeholder}
+          aria-label={ariaLabel}
           data-composer=""
           style={{
             flex: 1,
@@ -120,13 +131,13 @@ export function PrimeChatInput({ onSend, onFileSelected, initialValue = "", user
             height: CHAT_VISUALS.touchTarget,
             flexShrink: 0,
             borderRadius: 12,
-            background: canSend ? `linear-gradient(135deg, ${THEME.accent}, #a08030)` : THEME.surfaceLight,
+            background: canSend ? `linear-gradient(135deg, ${accentFrom}, ${accentTo})` : THEME.surfaceLight,
             border: canSend ? "none" : `1px solid ${THEME.border}`,
             cursor: canSend ? "pointer" : "default",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            boxShadow: canSend ? `0 2px 12px ${THEME.accent}44` : "none",
+            boxShadow: canSend ? `0 2px 12px ${accentFrom}44` : "none",
             transition: "transform 0.15s",
           }}
           onMouseEnter={(e) => (e.currentTarget.style.transform = "scale(1.05)")}
@@ -156,7 +167,8 @@ export function PrimeChatInput({ onSend, onFileSelected, initialValue = "", user
           }}
         />
         <span style={{ fontSize: 12, color: THEME.textDim }}>
-          Secured &bull; Guardrails + PII protection active
+          {/* Owner privacy GO 2026-11-27: masking covers chat messages only; no "Secured" claim. */}
+          Chat guardrails active
         </span>
       </div>
     </div>

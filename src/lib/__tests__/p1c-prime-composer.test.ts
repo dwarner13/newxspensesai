@@ -27,7 +27,9 @@ describe('PrimeChatInput', () => {
     expect(input).toMatch(/aria-label="Send message"/);
     expect(input).toMatch(/disabled=\{!canSend\}/);
     expect(input).toMatch(/width: CHAT_VISUALS\.touchTarget,\s*height: CHAT_VISUALS\.touchTarget/);
-    expect(input).toMatch(/aria-label="Message Prime"/);
+    // Shared with Byte (owner 2026-11-28): Prime's label is the default; other employees pass their own.
+    expect(input).toMatch(/ariaLabel = "Message Prime"/);
+    expect(input).toMatch(/aria-label=\{ariaLabel\}/);
   });
 
   it('uses 16px+ on mobile and 17px on desktop', () => {
