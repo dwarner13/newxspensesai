@@ -40,6 +40,15 @@ const SCREENS = [
   'src/pages/PrimeChatV2/usePrimeBriefingData.ts',
 ];
 
+describe('Tax Summary (tax-summary engine, Prime HQ efe750b3)', () => {
+  const tax = read('src/pages/dashboard/TaxWorkspacePage.tsx');
+  it('shows the served suggestion beside confirmed Actual Income, never added in', () => {
+    expect(tax).toMatch(/tax\.engine\.incomeSuggestedCents \/ 100/);
+    expect(tax).toMatch(/\$\{FINANCIAL_LABELS\.incomeSuggested\} \$\$\{fmt\(incomeSuggested\)\}/);
+    expect(tax).not.toMatch(/incomeCents\s*\+\s*[\w.?]*incomeSuggestedCents|incomeSuggestedCents\s*\+\s*[\w.?]*incomeCents/);
+  });
+});
+
 describe('every screen showing Actual Income shows the suggested line', () => {
   it.each(SCREENS)('%s', (p) => {
     const s = read(p);

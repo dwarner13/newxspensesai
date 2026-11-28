@@ -93,7 +93,7 @@ export default function TaxWorkspacePage() {
   type TaxSection = { id: string; title: string; total: number; count: number; buckets: { label: string; total: number; count: number }[] };
   type TaxState =
     | { status: 'loading' }
-    | { status: 'verified' | 'verified_zero'; sections: TaxSection[]; transactionCount: number; unsectionedCount: number; engine: { incomeCents: number; spendingCents: number } | null }
+    | { status: 'verified' | 'verified_zero'; sections: TaxSection[]; transactionCount: number; unsectionedCount: number; engine: { incomeCents: number; spendingCents: number; incomeSuggestedCents?: number } | null }
     | { status: 'partial' | 'unavailable'; message: string };
   const [tax, setTax] = useState<TaxState>({ status: 'loading' });
   const reviewScope = useMemo(() => yearRange(year), [year]);
@@ -171,7 +171,7 @@ export default function TaxWorkspacePage() {
             sections: Array.isArray(body.sections) ? body.sections : [],
             transactionCount: Number(body.transactionCount) || 0,
             unsectionedCount: Number(body.unsectionedCount) || 0,
-            engine: body.engine && typeof body.engine.incomeCents === 'number' ? { incomeCents: body.engine.incomeCents, spendingCents: body.engine.spendingCents } : null,
+            engine: body.engine && typeof body.engine.incomeCents === 'number' ? { incomeCents: body.engine.incomeCents, spendingCents: body.engine.spendingCents, incomeSuggestedCents: typeof body.engine.incomeSuggestedCents === 'number' ? body.engine.incomeSuggestedCents : undefined } : null,
           });
         }
       } catch {
@@ -196,6 +196,10 @@ export default function TaxWorkspacePage() {
   // Summary figures: the engine's Actual Income / Actual Spending for the year; Personal = server section.
   const taxFigures = tax.status === 'verified' || tax.status === 'verified_zero';
   const totalIncome = taxFigures && tax.engine ? tax.engine.incomeCents / 100 : 0;
+  // Owner AR-1c two-tier (Prime HQ efe750b3): incomeCents is CONFIRMED income; the served suggestion is
+  // shown beside it, never added in.
+  const incomeSuggested = taxFigures && tax.engine && typeof tax.engine.incomeSuggestedCents === 'number' && tax.engine.incomeSuggestedCents > 0
+    ? tax.engine.incomeSuggestedCents / 100 : null;
   const totalExpenses = taxFigures && tax.engine ? tax.engine.spendingCents / 100 : 0;
   const totalPersonal = sectionResults.get("personal")?.total ?? 0;
 
@@ -405,10 +409,10 @@ export default function TaxWorkspacePage() {
         gap: 16, marginBottom: 32,
       }}>
         {[
-          { label: FINANCIAL_LABELS.actualIncome, value: taxFigures && tax.engine ? `$${fmt(totalIncome)}` : "\u2014", color: THEME.green },
-          { label: FINANCIAL_LABELS.actualSpending, value: taxFigures && tax.engine ? `$${fmt(totalExpenses)}` : "\u2014", color: "#f87171" },
-          { label: "Personal", value: taxFigures ? `$${fmt(totalPersonal)}` : "\u2014", color: THEME.textMuted },
-          { label: "Transactions", value: taxFigures ? String(tax.transactionCount) : "—", color: THEME.accent },
+          { label: FINANCIAL_LABELS.actualIncome, value: taxFigures && tax.engine ? `$${fmt(totalIncome)}` : "\u2014", color: THEME.green, sub: incomeSuggested !== null ? `${FINANCIAL_LABELS.incomeSuggested} $${fmt(incomeSuggested)}` : null },
+          { label: FINANCIAL_LABELS.actualSpending, value: taxFigures && tax.engine ? `$${fmt(totalExpenses)}` : "\u2014", color: "#f87171", sub: null as string | null },
+          { label: "Personal", value: taxFigures ? `$${fmt(totalPersonal)}` : "\u2014", color: THEME.textMuted, sub: null as string | null },
+          { label: "Transactions", value: taxFigures ? String(tax.transactionCount) : "—", color: THEME.accent, sub: null as string | null },
         ].map((card) => (
           <div key={card.label} style={{
             background: THEME.surface, border: `1px solid ${THEME.border}`, borderRadius: 14,
@@ -421,6 +425,7 @@ export default function TaxWorkspacePage() {
             <div style={{ fontSize: isMobile ? 18 : 24, fontWeight: 800, color: card.color }}>
               {card.value}
             </div>
+            {card.sub && <div style={{ fontSize: 11, color: THEME.textMuted, marginTop: 4, lineHeight: 1.4 }}>{card.sub}</div>}
           </div>
         ))}
       </div>
