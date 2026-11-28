@@ -6,6 +6,7 @@
  */
 
 import { admin } from './supabase';
+import { ownedStorageDir } from './ownedStorage.js';
 
 export interface IntegrityCheckResult {
   verified: boolean;
@@ -83,10 +84,15 @@ export async function checkByteImportIntegrity(
       }
 
       // Check file exists in storage
-      if (doc.storage_path) {
+      // F1 Stage 1: only list inside the owner's folder; a path outside it counts as a missing file.
+      const ownedDir = ownedStorageDir(doc.storage_path, userId, { site: 'custodianIntegrityCheck', docId: doc.id });
+      if (doc.storage_path && !ownedDir) {
+        verified = false;
+        reason = `Document ${doc.id} file missing from storage`;
+      } else if (doc.storage_path && ownedDir) {
         const { data: fileList, error: storageError } = await sb.storage
           .from('docs')
-          .list(doc.storage_path.split('/').slice(0, -1).join('/'), {
+          .list(ownedDir, {
             limit: 1000,
             search: doc.storage_path.split('/').pop(),
           });

@@ -1,6 +1,7 @@
 import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/upload.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
+import { ownedStoragePath } from './_shared/ownedStorage.js';
 
 const BUCKET = 'docs';
 
@@ -167,7 +168,8 @@ export const handler: Handler = async (event) => {
           deleted.imports += Array.isArray(deletedImports) ? deletedImports.length : 0;
         }
 
-        const storagePath = String(doc?.storage_path || '').trim();
+        // F1 Stage 1: never remove a path outside this user's own folder (storage_path is customer-editable).
+        const storagePath = ownedStoragePath(String(doc?.storage_path || '').trim(), userId, { site: 'reset-test-uploads', docId: doc?.id }) || '';
         if (storagePath) {
           const storageCandidates = [storagePath, `${storagePath}.ocr.json`, `${storagePath}.txt`];
           const { data: removedFiles, error: storageError } = await sb.storage.from(BUCKET).remove(storageCandidates);

@@ -25,6 +25,7 @@ import { callGoogleVisionOnImage, callGoogleVisionOnPdf } from './_shared/vision
 // AI Fluency: Event logging
 import { logUserEvent, recalcFluency } from '../../src/lib/ai/userActivity.js';
 import { extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
+import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import {
   ocrPageImage,
@@ -2410,11 +2411,22 @@ export const handler: Handler = async (event, context) => {
       }
     }
 
+    // F1 Stage 1: before ANY storage call (list, sign, download, the .ocr.json key), the stored path must
+    // sit inside the folder of the user the signed job token is for (effectiveUserId; the doc row was
+    // loaded for that owner). storage_path is customer-editable today. Fail closed: no storage call.
+    const workerStoragePath = ownedStoragePath(doc.storage_path, effectiveUserId, { site: 'smart-import-ocr-background', docId });
+    if (!workerStoragePath) {
+      return {
+        statusCode: 403,
+        body: JSON.stringify({ ok: false, status: 'failed', error: 'storage_path_not_owned', docId, traceId }),
+      };
+    }
+
     // ⚡ UPLOAD COMPLETENESS CONTRACT: Verify file exists and size matches before OCR
-    
+
     // Step 1: Verify file exists in bucket (HEAD request via list)
-    const storageDir = doc.storage_path.split('/').slice(0, -1).join('/');
-    const fileName = doc.storage_path.split('/').pop();
+    const storageDir = workerStoragePath.split('/').slice(0, -1).join('/');
+    const fileName = workerStoragePath.split('/').pop();
     const { data: fileList, error: listError } = await sb.storage
       .from(BUCKET)
       .list(storageDir, {
@@ -2423,7 +2435,7 @@ export const handler: Handler = async (event, context) => {
       });
     
     if (listError || !fileList || fileList.length === 0) {
-      console.warn(`${logPrefix} ERROR`, { error: 'File not found in bucket', storagePath: doc.storage_path });
+      console.warn(`${logPrefix} ERROR`, { error: 'File not found in bucket', storagePath: workerStoragePath });
       return { 
         statusCode: 200, 
         body: JSON.stringify({ 
@@ -2437,7 +2449,7 @@ export const handler: Handler = async (event, context) => {
     
     const storedFile = fileList.find(f => f.name === fileName);
     if (!storedFile) {
-      console.warn(`${logPrefix} ERROR`, { error: 'File not found in bucket listing', storagePath: doc.storage_path });
+      console.warn(`${logPrefix} ERROR`, { error: 'File not found in bucket listing', storagePath: workerStoragePath });
       return { 
         statusCode: 200, 
         body: JSON.stringify({ 
@@ -2472,10 +2484,10 @@ export const handler: Handler = async (event, context) => {
     // Step 3: Create signed URL for OCR service (only after completeness verified)
     const { data: signed, error: signedErr } = await sb.storage
       .from(BUCKET)
-      .createSignedUrl(doc.storage_path, 600); // 10 min expiry
+      .createSignedUrl(workerStoragePath, 600); // 10 min expiry
     
     if (signedErr || !signed) {
-      console.warn(`${logPrefix} ERROR`, { error: 'Failed to create signed URL', storagePath: doc.storage_path });
+      console.warn(`${logPrefix} ERROR`, { error: 'Failed to create signed URL', storagePath: workerStoragePath });
       return { 
         statusCode: 200, 
         body: JSON.stringify({ 
@@ -2510,7 +2522,7 @@ export const handler: Handler = async (event, context) => {
     try {
       const { data: downloadBlob, error: downloadErr } = await sb.storage
         .from(BUCKET)
-        .download(doc.storage_path);
+        .download(workerStoragePath);
       if (!downloadErr && downloadBlob) {
         const ab = await downloadBlob.arrayBuffer();
         downloadedStorageBuffer = Buffer.from(ab);
@@ -3823,7 +3835,7 @@ export const handler: Handler = async (event, context) => {
     }
 
     // Store REDACTED OCR output as JSON (never store raw)
-    const ocrKey = `${doc.storage_path}.ocr.json`;
+    const ocrKey = `${workerStoragePath}.ocr.json`;
     const normalizedForStorage: any = {
       ...normalized,
       rawText: undefined,

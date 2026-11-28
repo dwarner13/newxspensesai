@@ -11,6 +11,7 @@ import { Handler } from '@netlify/functions';
 import { admin, markDocStatus } from './_shared/upload.js';
 import { authorizeJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
 import { dispatchNormalize } from './_shared/normalizeHandoff.js';
+import { ownedStoragePath } from './_shared/ownedStorage.js';
 
 const BUCKET = 'docs';
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -165,7 +166,8 @@ export const handler: Handler = async (event) => {
         .eq('id', docId)
         .eq('user_id', userId)
         .maybeSingle();
-      const key = String(ownedDoc?.storage_path || '');
+      // F1 Stage 1: only a path inside the verified owner's folder is read (storage_path is customer-editable).
+      const key = ownedStoragePath(ownedDoc?.storage_path, userId, { site: 'smart-import-parse-csv', docId }) || '';
       const { data: file, error: downloadErr } = key
         ? await sb.storage.from(BUCKET).download(key)
         : { data: null, error: { message: 'no_storage_path' } };

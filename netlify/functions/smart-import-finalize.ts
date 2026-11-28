@@ -13,6 +13,7 @@ import {
 } from './_shared/internalJobAuth.js';
 import { buildInternalFunctionUrl } from './_shared/internalBaseUrl.js';
 import { checkChatDocumentFile, chatDocumentModeEnabled, isChatDocumentRow } from './_shared/documentPurpose.js';
+import { ownedStoragePath } from './_shared/ownedStorage.js';
 
 const BUCKET = 'docs';
 
@@ -77,6 +78,10 @@ export const handler: Handler = async (event, context) => {
 
     const { data: doc, error } = await sb.from('user_documents').select('*').eq('id', docId).eq('user_id', userId).single();
     if (error || !doc) return { statusCode: 404, body: 'doc not found' };
+    // F1 Stage 1: the stored path must sit inside the verified owner's folder before ANY storage call
+    // (storage_path is customer-editable today). Fail closed: no list, download or remove.
+    const storagePath = ownedStoragePath(doc.storage_path, userId, { site: 'smart-import-finalize', docId: String(docId) });
+    if (!storagePath) return json(403, { ok: false, error: 'storage_path_not_owned' });
     // retry comes from this user-authenticated request (an explicit user action), never from a job.
     const explicitRetry = retry === true;
 
@@ -85,13 +90,13 @@ export const handler: Handler = async (event, context) => {
     // Step 1: Verify file exists in bucket (HEAD request)
     const { data: fileInfo, error: headError } = await sb.storage
       .from(BUCKET)
-      .list(doc.storage_path.split('/').slice(0, -1).join('/'), {
+      .list(storagePath.split('/').slice(0, -1).join('/'), {
         limit: 1000,
-        search: doc.storage_path.split('/').pop(),
+        search: storagePath.split('/').pop(),
       });
     
     if (headError || !fileInfo || fileInfo.length === 0) {
-      console.warn(`[smart-import-finalize] File not found in bucket: ${doc.storage_path}`);
+      console.warn(`[smart-import-finalize] File not found in bucket: ${storagePath}`);
       return { 
         statusCode: 200, 
         body: JSON.stringify({ 
@@ -102,9 +107,9 @@ export const handler: Handler = async (event, context) => {
       };
     }
     
-    const storedFile = fileInfo.find(f => f.name === doc.storage_path.split('/').pop());
+    const storedFile = fileInfo.find(f => f.name === storagePath.split('/').pop());
     if (!storedFile) {
-      console.warn(`[smart-import-finalize] File not found in bucket listing: ${doc.storage_path}`);
+      console.warn(`[smart-import-finalize] File not found in bucket listing: ${storagePath}`);
       return { 
         statusCode: 200, 
         body: JSON.stringify({ 
@@ -135,9 +140,9 @@ export const handler: Handler = async (event, context) => {
     }
 
     // Step 3: Download file for processing (only after completeness verified)
-    const { data: file, error: dErr } = await sb.storage.from(BUCKET).download(doc.storage_path);
+    const { data: file, error: dErr } = await sb.storage.from(BUCKET).download(storagePath);
     if (dErr || !file) {
-      console.warn(`[smart-import-finalize] Failed to download file after verification: ${doc.storage_path}`);
+      console.warn(`[smart-import-finalize] Failed to download file after verification: ${storagePath}`);
       return { 
         statusCode: 200, 
         body: JSON.stringify({ 
@@ -157,7 +162,7 @@ export const handler: Handler = async (event, context) => {
         console.warn('[smart-import-finalize] chat document rejected', { code: check.code });
         await markDocStatus(docId, 'rejected', `chat_document_${check.code.toLowerCase()}`);
         try {
-          await sb.storage.from(BUCKET).remove([doc.storage_path]);
+          await sb.storage.from(BUCKET).remove([storagePath]);
         } catch {
           // best effort; the row is already rejected and the object stays private
         }
