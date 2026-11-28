@@ -1,22 +1,41 @@
 /**
- * Upload status lines for Byte, Tag and Prime, derived only from each queue item's result.
+ * Upload status lines for Byte, Tag and Prime, derived only from server results.
  *
- * Owner live defect 2026-11-27 ("LIVE BMO RETEST RESULT", relayed by Prime HQ; the owner's standing
- * rule is that statuses reflect actual results): after a BMO upload was refused as a duplicate, the
- * page said "Byte: All done! / Tag: All categorized! / Prime: Ready for briefing". The old lines only
- * looked at processing / held / allDone, never at failures. Success wording now needs at least one
- * item that actually completed.
+ * Owner live defect 2026-11-27 ("LIVE BMO RETEST RESULT"): a BMO upload refused as a duplicate
+ * showed "Byte: All done! / Tag: All categorized! / Prime: Ready for briefing".
+ * Owner "UPLOAD CENTRE STATUS" 2026-11-27 (direct): Tag distinguishes completed / needs review /
+ * failed / nothing to categorize from actual server confirmation, and Prime's readiness reflects
+ * actual available financial data; no separate status system, reuse existing server results.
+ * Sources agreed with Tag HQ and Prime HQ:
+ * - per statement: the import-scoped apply-category-rules call (non-200, ok !== true or a throw =
+ *   failed; its counts are NOT used, they can describe other imports), the committed transaction
+ *   count and the import status;
+ * - per batch, after commit: financial-summary scoped to the batch's committed importIds
+ *   (needsReview, status, transactionCount, dataQuality.allowed.recordedTotals).
  */
 
-export type UploadItemStatus = 'queued' | 'processing' | 'categorizing' | 'complete' | 'held' | 'failed';
+import type { SummaryResult } from '@/lib/financialSummary';
+
+export type UploadItemStatus ='queued' | 'processing' | 'categorizing' | 'complete' | 'held' | 'failed';
+
+/** Per statement, from the server: did the import-scoped categorization run, and was anything committed. */
+export type CategorizationOutcome = 'ran' | 'failed' | 'nothing';
 
 export interface UploadItemResult {
   status: UploadItemStatus;
   error?: string;
+  categorization?: CategorizationOutcome;
 }
 
 /** The queue's error text for a file refused as already uploaded (UploadPageV2 duplicate check). */
 export const DUPLICATE_ERROR = 'Duplicate file';
+
+/** financial-summary for the batch's committed imports, read once after the batch finishes. */
+export type BatchSummary =
+  | { state: 'none' }
+  | { state: 'loading' }
+  | { state: 'verified' | 'verified_zero'; transactionCount: number; recordedTotalsAllowed: boolean; needsReviewCount: number; needsReviewComplete: boolean }
+  | { state: 'partial' | 'unavailable' };
 
 export interface UploadCounts {
   total: number;
@@ -27,6 +46,10 @@ export interface UploadCounts {
   processing: number;
   categorizing: boolean;
   queued: number;
+  /** Completed statements whose import-scoped categorization ran / failed / had nothing committed. */
+  categorizationRan: number;
+  categorizationFailed: number;
+  nothingToCategorize: number;
   /** Every item reached a final state (complete, held or failed). */
   finished: boolean;
 }
@@ -34,7 +57,8 @@ export interface UploadCounts {
 export function countUploads(items: ReadonlyArray<UploadItemResult>): UploadCounts {
   const by = (s: UploadItemStatus) => items.filter(i => i.status === s).length;
   const failedItems = items.filter(i => i.status === 'failed');
-  const complete = by('complete');
+  const completeItems = items.filter(i => i.status === 'complete');
+  const complete = completeItems.length;
   const held = by('held');
   const failed = failedItems.length;
   return {
@@ -46,6 +70,10 @@ export function countUploads(items: ReadonlyArray<UploadItemResult>): UploadCoun
     processing: by('processing') + by('categorizing'),
     categorizing: items.some(i => i.status === 'categorizing'),
     queued: by('queued'),
+    categorizationRan: completeItems.filter(i => i.categorization === 'ran').length,
+    // A completed statement with no recorded outcome is not confirmed: count it as failed.
+    categorizationFailed: completeItems.filter(i => i.categorization === 'failed' || i.categorization === undefined).length,
+    nothingToCategorize: completeItems.filter(i => i.categorization === 'nothing').length,
     finished: items.length > 0 && complete + held + failed === items.length,
   };
 }
@@ -73,21 +101,47 @@ export function byteStatusLine(c: UploadCounts): string {
   return parts.join(' · ');
 }
 
-export function tagStatusLine(c: UploadCounts): string {
+export function tagStatusLine(c: UploadCounts, batch: BatchSummary = { state: 'none' }): string {
   if (c.categorizing) return 'Categorizing...';
   if (c.processing > 0) return 'Waiting for Byte...';
   if (!c.finished) return 'Standing by';
   if (c.complete === 0) return c.held > 0 ? 'Waiting for your review' : 'Nothing to categorize';
-  if (c.complete === c.total) return 'All categorized!';
-  return `Categorized ${c.complete} of ${c.total}`;
+  if (c.categorizationRan === 0 && c.categorizationFailed === 0) return 'Nothing to categorize';
+  const failedPart = c.categorizationFailed > 0
+    ? `${c.categorizationFailed} ${plural(c.categorizationFailed, "statement couldn't", "statements couldn't")} be categorized`
+    : null;
+  if (c.categorizationRan === 0) return failedPart ?? "Couldn't confirm categorization";
+  if (batch.state === 'loading' || batch.state === 'none') return failedPart ? `Checking categories... · ${failedPart}` : 'Checking categories...';
+  if ((batch.state !== 'verified' && batch.state !== 'verified_zero') || !batch.needsReviewComplete) {
+    return failedPart ? `Couldn't confirm categorization · ${failedPart}` : "Couldn't confirm categorization";
+  }
+  const parts: string[] = [];
+  if (batch.needsReviewCount > 0) parts.push(`${batch.needsReviewCount} ${plural(batch.needsReviewCount, 'transaction needs', 'transactions need')} review`);
+  if (failedPart) parts.push(failedPart);
+  return parts.length > 0 ? parts.join(' · ') : 'Categorization complete';
 }
 
-export function primeStatusLine(c: UploadCounts): string {
+export function primeStatusLine(c: UploadCounts, batch: BatchSummary = { state: 'none' }): string {
   if (c.processing > 0) return 'Waiting...';
   if (!c.finished) return 'Standing by';
   if (c.held > 0) return 'Waiting for review';
   if (c.complete === 0) return 'Nothing new to brief yet';
-  return 'Ready for briefing';
+  // Prime HQ 2026-11-27: ready = verified AND transactionCount > 0 AND recordedTotals allowed.
+  switch (batch.state) {
+    case 'none':
+    case 'loading':
+      return 'Checking your figures...';
+    case 'verified':
+      if (batch.transactionCount > 0 && batch.recordedTotalsAllowed) return 'Ready for briefing';
+      return batch.transactionCount === 0 ? 'Nothing new to brief yet' : "Some figures couldn't be read yet — Prime will wait for a complete read";
+    case 'verified_zero':
+      return 'Nothing new to brief yet';
+    case 'partial':
+      return "Some figures couldn't be read yet — Prime will wait for a complete read";
+    case 'unavailable':
+    default:
+      return "Couldn't load your figures right now";
+  }
 }
 
 /** Byte panel header line and pipeline step state. Steps count as done only when an item completed. */
@@ -97,4 +151,23 @@ export function panelStatus(c: UploadCounts): { line: string; step: 0 | 1 | 2 | 
   if (!c.finished) return { line: 'Ready', step: 0, stopped: false };
   if (c.complete === 0) return { line: byteStatusLine(c), step: 0, stopped: true };
   return { line: c.complete === c.total ? 'All done' : byteStatusLine(c), step: 3, stopped: false };
+}
+
+/** Reads a financial-summary result for the batch into BatchSummary. Never invents figures. */
+export function batchSummaryFrom(result: SummaryResult): BatchSummary {
+  if (result.status === 'verified' || result.status === 'verified_zero') {
+    const s = result.summary;
+    const nr = s.needsReview;
+    return {
+      state: result.status,
+      transactionCount: s.transactionCount,
+      recordedTotalsAllowed: s.dataQuality?.allowed?.recordedTotals === true,
+      needsReviewCount: nr && typeof nr.count === 'number' ? nr.count : s.needsReviewCount,
+      // No served needsReview, or a null count, = not confirmed (never assume a complete read).
+      needsReviewComplete: !!nr && nr.complete === true && typeof nr.count === 'number',
+    };
+  }
+  if (result.status === 'partial') return { state: 'partial' };
+  if (result.status === 'no_data') return { state: 'verified_zero', transactionCount: 0, recordedTotalsAllowed: false, needsReviewCount: 0, needsReviewComplete: true };
+  return { state: 'unavailable' };
 }

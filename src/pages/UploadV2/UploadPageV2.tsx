@@ -14,7 +14,8 @@ import StatementProcessingOverlay, { StatementImportResult } from "@/components/
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
 import JSZip from "jszip";
 import { UploadPrivacyNotice } from "./UploadPrivacyNotice";
-import { countUploads, byteStatusLine, tagStatusLine, primeStatusLine, panelStatus } from "./uploadStatus";
+import { countUploads, byteStatusLine, tagStatusLine, primeStatusLine, panelStatus, batchSummaryFrom, type BatchSummary, type CategorizationOutcome } from "./uploadStatus";
+import { fetchFinancialSummary, allTimeRange } from "@/lib/financialSummary";
 import { blocksReupload, liveImport, type ImportForDuplicateCheck } from "./duplicateRelease";
 
 function buildStatementLabel(filename: string): string {
@@ -279,7 +280,8 @@ async function handleSpreadsheetUpload(file: File, userId: string, authToken?: s
 }
 
 type QueueStatus = "queued" | "processing" | "categorizing" | "complete" | "held" | "failed";
-interface QueueItem { id: string; file: File; status: QueueStatus; txCount?: number; error?: string; progress?: number; stepText?: string; importId?: string; }
+/** categorization: server outcome of the import-scoped category step (owner "UPLOAD CENTRE STATUS", uploadStatus.ts). */
+interface QueueItem { id: string; file: File; status: QueueStatus; txCount?: number; error?: string; progress?: number; stepText?: string; importId?: string; categorization?: CategorizationOutcome; }
 
 // Pipeline stage labels that advance during processing. Same five stages as the
 // (now-demoted) StatementProcessingOverlay, shown inline on each queue row.
@@ -290,6 +292,17 @@ const PIPELINE_STEPS = [
   "Matching category rules\u2026",
   "Writing to database\u2026",
 ];
+
+/**
+ * Server outcome of the import-scoped category step for one statement (Tag HQ, 2026-11-27):
+ * failed = the call was not 200 with ok === true (or threw, or had no import id); nothing = the
+ * import committed with zero transactions; otherwise the rules ran on committed transactions.
+ * Zero transactions on an import that is not committed is a failure, not "nothing".
+ */
+function categorizationOutcome(rulesOk: boolean, txCount: number, importStatus: string | null): CategorizationOutcome {
+  if (txCount === 0) return importStatus === 'committed' ? 'nothing' : 'failed';
+  return rulesOk ? 'ran' : 'failed';
+}
 
 export default function UploadPageV2() {
   const navigate = useNavigate();
@@ -729,6 +742,8 @@ export default function UploadPageV2() {
         // ALWAYS runs, even if pipeline threw - general cleanup mode will still
         // catch rows that landed in the transactions table from a partial commit.
         console.log('[UploadV2] apply-category-rules gate:', { hasToken: !!session?.access_token, importId, pipelineError: !!pipelineError });
+        // Server confirmation (Tag HQ): only an import-scoped call that returns 200 with ok === true counts.
+        let rulesOk = false;
         if (session?.access_token) {
           const rulesBody: Record<string, unknown> = { limit: 500 };
           if (importId) rulesBody.import_id = importId;
@@ -748,6 +763,7 @@ export default function UploadPageV2() {
               console.error('[UploadV2] apply-category-rules failed', { status: rulesRes.status, body: rulesData });
             } else {
               console.log('[UploadV2] apply-category-rules result', rulesData);
+              rulesOk = !!importId && (rulesData as { ok?: unknown }).ok === true;
             }
           } catch (err) {
             console.error('[UploadV2] apply-category-rules threw', err);
@@ -801,7 +817,10 @@ export default function UploadPageV2() {
           const importStatusPA = importId ? await getImportStatus(importId, userId) : null;
           const isHeldPA = importStatusPA === 'parsed_unreconciled';
           console.log('[UploadV2] [DIAG] Marking complete (processAll):', { itemId: next.id, importId, importIdType: typeof importId, importIdLen: (importId || '').length, txCount, importStatus: importStatusPA });
-          updateItem(next.id, { status: isHeldPA ? "held" : "complete", txCount, progress: 100, importId: importId || undefined });
+          updateItem(next.id, {
+            status: isHeldPA ? "held" : "complete", txCount, progress: 100, importId: importId || undefined,
+            categorization: categorizationOutcome(rulesOk, txCount, importStatusPA),
+          });
 
           // Flip overlay to Tag summary phase
           setOverlayImportId(importId || null);
@@ -853,15 +872,18 @@ export default function UploadPageV2() {
       const importId = syncData?.importIds?.[0] || syncData?.importId || '';
       updateItem(queueItemId, { status: "categorizing", progress: 85, stepText: "Categorizing\u2026" });
 
-      // Apply category rules
+      // Apply category rules (server confirmation: 200 with ok === true, import-scoped)
+      let rulesOk = false;
       if (importId && session?.access_token) {
         try {
-          await fetch('/.netlify/functions/apply-category-rules', {
+          const rulesRes = await fetch('/.netlify/functions/apply-category-rules', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-user-id': userId, Authorization: `Bearer ${session.access_token}` },
             body: JSON.stringify({ import_id: importId, limit: 500 }),
           });
-        } catch { /* silent */ }
+          const rulesData = await rulesRes.json().catch(() => ({}));
+          rulesOk = rulesRes.ok && (rulesData as { ok?: unknown }).ok === true;
+        } catch { /* rulesOk stays false: shown as not categorized */ }
       }
 
       await new Promise(r => setTimeout(r, 1000));
@@ -875,7 +897,10 @@ export default function UploadPageV2() {
       const latestImportStatus = importId ? await getImportStatus(importId, userId) : null;
       const isHeld = latestImportStatus === 'parsed_unreconciled';
       void storeFileHash(userId, recoveryDialog.fileName, fileHash);
-      updateItem(queueItemId, { status: isHeld ? "held" : "complete", txCount, progress: 100, importId: importId || undefined });
+      updateItem(queueItemId, {
+        status: isHeld ? "held" : "complete", txCount, progress: 100, importId: importId || undefined,
+        categorization: categorizationOutcome(rulesOk, txCount, latestImportStatus),
+      });
       toast.success(isHeld ? 'Import resumed — needs review' : `Import resumed — ${txCount} transactions`);
       setHistoryRefreshKey(k => k + 1);
     } catch (err: unknown) {
@@ -925,6 +950,30 @@ export default function UploadPageV2() {
     }
   }, [recoveryDialog, userId, session, recoveryBusy, updateItem, processAll]);
 
+  // Owner "UPLOAD CENTRE STATUS" 2026-11-27: once the batch has finished, read financial-summary ONCE for
+  // the batch's committed imports (Prime HQ: one read per batch after commit, never polled). Tag's
+  // review count and Prime's readiness come from this server read only.
+  const [batchSummary, setBatchSummary] = useState<BatchSummary>({ state: 'none' });
+  const batchKeyRef = useRef<string>('');
+  const batchFinished = queue.length > 0 && queue.every(q => q.status === "complete" || q.status === "held" || q.status === "failed");
+  const batchImportKey = queue
+    .filter(q => q.status === "complete" && q.categorization === 'ran' && q.importId)
+    .map(q => q.importId as string).sort().join(',');
+  useEffect(() => {
+    if (!batchFinished || !batchImportKey) {
+      if (!batchFinished) { batchKeyRef.current = ''; setBatchSummary({ state: 'none' }); }
+      return;
+    }
+    if (batchKeyRef.current === batchImportKey) return;
+    batchKeyRef.current = batchImportKey;
+    setBatchSummary({ state: 'loading' });
+    let cancelled = false;
+    fetchFinancialSummary({ ...allTimeRange(), importIds: batchImportKey.split(',') })
+      .then(result => { if (!cancelled && batchKeyRef.current === batchImportKey) setBatchSummary(batchSummaryFrom(result)); })
+      .catch(() => { if (!cancelled && batchKeyRef.current === batchImportKey) setBatchSummary({ state: 'unavailable' }); });
+    return () => { cancelled = true; };
+  }, [batchFinished, batchImportKey]);
+
   const stats = {
     total: queue.length,
     complete: queue.filter(q => q.status === "complete").length,
@@ -939,8 +988,8 @@ export default function UploadPageV2() {
   // Owner live defect 2026-11-27: statuses come only from each item's actual result (uploadStatus.ts).
   const uploadCounts = countUploads(queue);
   const byteStatus = byteStatusLine(uploadCounts);
-  const tagStatus = tagStatusLine(uploadCounts);
-  const primeStatus = primeStatusLine(uploadCounts);
+  const tagStatus = tagStatusLine(uploadCounts, batchSummary);
+  const primeStatus = primeStatusLine(uploadCounts, batchSummary);
 
   return (
     <>
