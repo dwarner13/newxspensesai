@@ -303,11 +303,79 @@ export type ImportReadiness = {
     held: { code: string; details: unknown } | null;
     /** Deposits / Withdrawals preview; the card hides it unless complete (and pages complete). */
     stagedTotals: unknown;
+    /** For a statement without printed totals: the section 3 evidence (E1-E4) and whether it suffices. */
+    limitedEvidence?: LimitedEvidence | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
   version: string;
+  /**
+   * P4 (plan 9.7 / 9.9): which approval this evaluation allows when its state is 'limited', or null.
+   *   'limited'            a statement whose alternative evidence meets the owner's 3 sufficiency rule
+   *                        (E3 + E1 independent + E2/E4). Not produced until those checks exist (held).
+   *   'customer_attested'  a spreadsheet whose structural checks passed (section 9), confirmed by the customer.
+   */
+  limitedApproval: 'limited' | 'customer_attested' | null;
+  /** What the customer must confirm to approve (a sorted SET, inside the evaluationId). Empty when none. */
+  requiredConfirmations: string[];
 };
+
+/**
+ * Owner section 3 / AR-1c C8 sufficiency for a statement WITHOUT printed totals (joint review 9.9, binding):
+ * approvable 'limited' ONLY when ALL hold, otherwise HELD:
+ *   E3  complete page coverage;
+ *   E1  the opening/closing balance identity holds within $0.05, from balances identified by their LABEL and read
+ *       by a channel OTHER than the rows (the universal text reader on the statement's own text while the rows
+ *       came from Claude Vision). Claude's own balances never count;
+ *   E2  running-balance continuity where the layout prints running balances, otherwise
+ *   E4  one-to-one transaction matches from another channel (Step 6).
+ * Pages, currency, period and seal are preconditions, not evidence. E2 / E4 are not built yet, so today no
+ * statement is sufficient: they stay held. 'transactions_reviewed' is required IN ADDITION, never instead.
+ */
+export type LimitedEvidence = {
+  e3: boolean;
+  e1: 'pass' | 'fail' | 'unavailable';
+  e2: 'pass' | 'fail' | 'unavailable';
+  e4: 'pass' | 'fail' | 'unavailable';
+  sufficient: boolean;
+};
+const E1_TOLERANCE = 0.05;
+export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; stagedRows: readonly StagedRow[]; coverageComplete: boolean }): LimitedEvidence {
+  const src = ((input.sbd.printedTotalsSources || {}) as Record<string, Record<string, unknown> | undefined>).ocr_text;
+  const rowsSource = (input.sbd.printedTotalsCheck as { rowsSource?: unknown } | undefined)?.rowsSource;
+  let e1: LimitedEvidence['e1'] = 'unavailable';
+  const open = Number(src?.openingBalance);
+  const close = Number(src?.closingBalance);
+  const independent = Boolean(src) && rowsSource === 'claude_vision' && src?.source !== 'claude_vision';
+  if (independent && src?.openingBalance != null && src?.closingBalance != null && Number.isFinite(open) && Number.isFinite(close)) {
+    let out = 0;
+    let inn = 0;
+    for (const r of input.stagedRows) {
+      const a = gateRowOf(r).amount;
+      if (a < 0) out += Math.abs(a); else if (a > 0) inn += a;
+    }
+    const owed = src?.accountClass === 'owed';
+    const expected = owed ? open + out - inn : open - out + inn;
+    e1 = Math.abs(round2(expected) - close) <= E1_TOLERANCE ? 'pass' : 'fail';
+  }
+  // E2 / E4: not built yet (Step 6 / running-balance reader) → unavailable, which is never a pass.
+  const e2: LimitedEvidence['e2'] = 'unavailable';
+  const e4: LimitedEvidence['e4'] = 'unavailable';
+  const sufficient = input.coverageComplete && e1 === 'pass' && (e2 === 'pass' || e4 === 'pass');
+  return { e3: input.coverageComplete, e1, e2, e4, sufficient };
+}
+
+/** A sorted set of confirmation codes (unique, strings only). */
+export function confirmationSet(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((x): x is string => typeof x === 'string' && /^[a-z_]{1,64}$/.test(x)))].sort();
+}
+export function sameConfirmations(a: unknown, b: unknown): boolean {
+  const x = confirmationSet(a);
+  const y = confirmationSet(b);
+  return Array.isArray(a) && Array.isArray(b) && x.length === (a as unknown[]).length && y.length === (b as unknown[]).length
+    && x.length === y.length && x.every((v, i) => v === y[i]);
+}
 
 /**
  * Pure evaluation from the same inputs commit-import uses: the document's extracted_data (page coverage),
@@ -374,25 +442,50 @@ export function evaluateReadinessFromInputs(input: {
   // The evaluation id covers the rules version, the rows and everything the decision read, AND the exact OCR
   // run (its document-seal signature): a re-read voids an earlier approval even when it reads the same rows.
   const docRunSig = (input.extractedData as { docSeal?: { sig?: unknown } } | null | undefined)?.docSeal?.sig;
+  // P4 (joint review 9.9): 'limited' means approvable WITH the customer's acknowledgement, nothing else.
+  // A statement without printed totals is 'limited' only with the section 3 / C8 evidence; otherwise held.
+  // Customer-typed balances are never evidence: held. Spreadsheets (customer_attested) are added in section 9.
+  let limitedApproval: ImportReadiness['limitedApproval'] = null;
+  const requiredConfirmations: string[] = [];
+  let limitedEvidence: LimitedEvidence | null = null;
+  if (state === 'limited') {
+    if (reason === 'no_statement_totals') {
+      limitedEvidence = statementLimitedEvidence({ sbd, stagedRows: input.stagedRows, coverageComplete: Boolean(cov) && !coverage });
+      if (limitedEvidence.sufficient) {
+        limitedApproval = 'limited';
+        requiredConfirmations.push('transactions_reviewed');
+        if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed'); // Arch C3
+      }
+    }
+    if (!limitedApproval) state = 'held';
+  }
+  evidence.limitedEvidence = limitedEvidence;
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
+    la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence,
     run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
   }));
-  return { state, verification, reason, evidence, rowsFingerprint: fp, evaluationId, version: READINESS_VERSION };
+  return {
+    state, verification, reason, evidence, rowsFingerprint: fp, evaluationId, version: READINESS_VERSION,
+    limitedApproval, requiredConfirmations: confirmationSet(requiredConfirmations),
+  };
 }
 
 // ── Signed customer approval (design §8.3 / §8.10-2) ──────────────────────────────────────────────────
 
-export type ApprovalKind = 'verified_independent' | 'verified_same_source' | 'limited';
+/** One name per meaning (Arch C2 / Prime P2): statement 'limited' is evidence-based; 'customer_attested' is a spreadsheet. */
+export type ApprovalKind = 'verified_independent' | 'verified_same_source' | 'limited' | 'customer_attested';
 export type CustomerApproval = {
   importId: string;
   userId: string;
   evaluationId: string;
   rowsFingerprint: string;
   kind: ApprovalKind;
+  /** What the customer confirmed (a sorted set; inside the signature). Empty for a 'ready' statement. */
+  confirms: string[];
   approvedAt: string;
   via: 'user_jwt';
   sig: string;
@@ -411,7 +504,7 @@ function approvalKey(): Buffer | null {
 }
 
 const approvalPayload = (a: Omit<CustomerApproval, 'sig'>) =>
-  stable({ i: a.importId, u: a.userId, e: a.evaluationId, f: a.rowsFingerprint, k: a.kind, t: a.approvedAt, v: a.via });
+  stable({ i: a.importId, u: a.userId, e: a.evaluationId, f: a.rowsFingerprint, k: a.kind, c: confirmationSet(a.confirms), t: a.approvedAt, v: a.via });
 
 export function signApproval(a: Omit<CustomerApproval, 'sig'>): CustomerApproval | null {
   const key = approvalKey();
@@ -431,7 +524,9 @@ export function approvalSignatureValid(a: unknown): a is CustomerApproval {
 
 export function approvalKindFor(r: ImportReadiness): ApprovalKind | null {
   if (r.state === 'ready') return r.verification === 'independent' ? 'verified_independent' : 'verified_same_source';
-  return null; // 'limited' is not approvable until P4's evidence (§3) exists; 'held' never.
+  // 'limited' only with the server's own decision of which limited approval applies; 'held' never.
+  if (r.state === 'limited' && (r.limitedApproval === 'limited' || r.limitedApproval === 'customer_attested')) return r.limitedApproval;
+  return null;
 }
 
 /**
@@ -449,6 +544,8 @@ export function approvalCheck(approval: unknown, current: ImportReadiness, ctx: 
   if (a.evaluationId !== current.evaluationId || a.rowsFingerprint !== current.rowsFingerprint || a.kind !== kind) {
     return { ok: false, code: 'approval_stale' };
   }
+  // P4 (Arch C2): the confirmations signed into the approval must be EXACTLY the current required set.
+  if (!sameConfirmations(Array.isArray(a.confirms) ? a.confirms : [], current.requiredConfirmations)) return { ok: false, code: 'approval_stale' };
   return { ok: true };
 }
 

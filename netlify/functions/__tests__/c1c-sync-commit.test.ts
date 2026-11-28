@@ -661,11 +661,14 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(r.json.error).toBe('not_approvable');
   });
 
-  it('limited verification is not approvable until P4 evidence exists', async () => {
+  it('a statement without printed totals and without the section 3 evidence is HELD (joint review 9.9), not approvable', async () => {
     db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = {};
     await sealAsServer(IMP_A);
     const c = await current();
-    expect(c.state).toBe('limited');
+    expect(c.state).toBe('held');
+    expect(c.verification).toBe('limited'); // verification stays a separate field
+    expect(c.limitedApproval).toBeNull();
+    expect(c.evidence.limitedEvidence).toMatchObject({ sufficient: false, e2: 'unavailable', e4: 'unavailable' });
     const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
     expect(r.json.error).toBe('not_approvable');
   });
@@ -958,12 +961,62 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(src).toMatch(/for \(const k of EVIDENCE_SBD_KEYS\) delete resetSbd\[k\];/);
   });
 
+  // P4 (joint review 9.9, binding): Prime HQ + AI Architecture HQ.
+  describe('P4: limited-verification approval', () => {
+    const rows = (amounts: number[]) => amounts.map((a, i) => ({ id: `r${i}`, import_id: IMP_A, user_id: USER_A, data_json: { amount: a, date: '2026-03-0' + (i + 1) } }));
+    const indep = (open: number, close: number) => ({ printedTotalsSources: { ocr_text: { source: 'universal_text_reader', openingBalance: open, closingBalance: close, totalDeducted: null, totalAdded: null, accountClass: 'deposit' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } });
+
+    it('E1 is computed from the INDEPENDENT reading only; Claude\'s own balances or a same-channel reading never count', () => {
+      const f = readinessLib.statementLimitedEvidence;
+      // deposit: 100 - 12.50 + 300 = 387.50
+      expect(f({ sbd: indep(100, 387.5), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('pass');
+      expect(f({ sbd: indep(100, 387.6), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('fail'); // > $0.05
+      expect(f({ sbd: { ...indep(100, 387.5), printedTotalsCheck: { rowsSource: 'ocr_text' } }, stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('unavailable');
+      expect(f({ sbd: { printedTotalsSources: { claude_vision: { openingBalance: 100, closingBalance: 387.5, source: 'claude_vision' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } }, stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('unavailable');
+    });
+
+    it('E1 + E3 alone are NOT sufficient (E2 / E4 required): held, not approvable even WITH an acknowledgement', async () => {
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(indep(100, 387.5))) };
+      await sealAsServer(IMP_A);
+      const c = await current();
+      expect(c.reason).toBe('no_statement_totals');
+      expect(c.evidence.limitedEvidence).toMatchObject({ e3: true, e1: 'pass', sufficient: false });
+      expect(c.state).toBe('held');
+      const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed'] } });
+      expect(r.statusCode).toBe(409);
+      expect(r.json.error).toBe('not_approvable');
+      expect(db.transactions).toHaveLength(0);
+    });
+
+    it('mechanics: kinds are closed and distinct; a statement limited approval is never customer_attested', () => {
+      const base = { state: 'limited', verification: 'limited', reason: 'no_statement_totals', evidence: {}, rowsFingerprint: 'f', evaluationId: 'e', version: 'v' };
+      expect(readinessLib.approvalKindFor({ ...base, limitedApproval: 'limited', requiredConfirmations: ['transactions_reviewed'] } as never)).toBe('limited');
+      expect(readinessLib.approvalKindFor({ ...base, limitedApproval: 'customer_attested', requiredConfirmations: ['transactions_reviewed'] } as never)).toBe('customer_attested');
+      expect(readinessLib.approvalKindFor({ ...base, limitedApproval: null, requiredConfirmations: [] } as never)).toBeNull();
+      expect(readinessLib.approvalKindFor({ ...base, state: 'held', limitedApproval: 'limited', requiredConfirmations: [] } as never)).toBeNull();
+    });
+
+    it('mechanics: the confirmations are a SET signed into the approval; forged / partial / extra / old confirms → stale at commit', () => {
+      const cur = { state: 'limited', verification: 'limited', reason: 'no_statement_totals', evidence: {}, rowsFingerprint: 'f'.repeat(64), evaluationId: 'e'.repeat(64), version: 'v', limitedApproval: 'limited', requiredConfirmations: ['currency_confirmed', 'transactions_reviewed'] } as never;
+      const sign = (confirms: string[]) => readinessLib.signApproval({ importId: IMP_A, userId: USER_A, evaluationId: 'e'.repeat(64), rowsFingerprint: 'f'.repeat(64), kind: 'limited', confirms, approvedAt: '2026-11-28T00:00:00Z', via: 'user_jwt' })!;
+      const ctx = { importId: IMP_A, userId: USER_A };
+      expect(readinessLib.approvalCheck(sign(['transactions_reviewed', 'currency_confirmed']), cur, ctx)).toEqual({ ok: true }); // order-independent set
+      expect(readinessLib.approvalCheck(sign(['transactions_reviewed']), cur, ctx)).toMatchObject({ ok: false, code: 'approval_stale' }); // partial
+      expect(readinessLib.approvalCheck(sign(['transactions_reviewed', 'currency_confirmed', 'mapping_confirmed']), cur, ctx)).toMatchObject({ ok: false, code: 'approval_stale' }); // extra
+      const forged = { ...sign(['transactions_reviewed']), confirms: ['currency_confirmed', 'transactions_reviewed'] }; // edited after signing
+      expect(readinessLib.approvalCheck(forged, cur, ctx)).toMatchObject({ ok: false, code: 'approval_required' });
+      const kindSwap = { ...sign(['currency_confirmed', 'transactions_reviewed']), kind: 'customer_attested' };
+      expect(readinessLib.approvalCheck(kindSwap, cur, ctx)).toMatchObject({ ok: false, code: 'approval_required' });
+      expect(readinessLib.sameConfirmations(['a', 'a'], ['a'])).toBe(false); // duplicates are not a set match
+    });
+  });
+
   it('balances the CUSTOMER typed in (attestedBalances) never make a statement approvable', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { attestedBalances: { openingBalance: 100, closingBalance: 387.5, attestedBy: 'customer' } };
     await sealAsServer(IMP_A);
     const c = await current();
-    expect(c).toMatchObject({ state: 'limited' });
+    expect(c).toMatchObject({ state: 'held', limitedApproval: null });
     expect(c.evidence.held?.code).toBe('customer_attested_balances');
     const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
     expect(a.json.error).toBe('not_approvable');
