@@ -1,10 +1,13 @@
 /**
  * Delete Upload Endpoint
  * 
- * Securely deletes an upload and all related data:
- * - Deletes file from Supabase Storage
+ * Removes an upload (used by "Remove this upload and try again"):
  * - Deletes related DB rows (imports, transactions_staging, transactions)
- * - Marks user_documents status as 'discarded'
+ * - Tries to delete the original file (and OCR sidecars) from Supabase Storage; a failed removal is
+ *   REPORTED (original_file: 'removal_failed') and tracked in metadata.pending_storage_removal
+ * - Marks user_documents 'discarded' and clears storage_path, ocr_text and the hashes
+ * - Does NOT clear raw_text, normalized_json or extracted_data (extracted_data_retained: true),
+ *   so this is not "deleting the statement"
  * - Logs guardrail event
  * 
  * Auth: Requires Supabase JWT in Authorization header
@@ -199,6 +202,10 @@ export const handler: Handler = async (event) => {
 
     // 5. Delete file from Storage
     let storageDeleted = false;
+    // U-A (honest states): a failed removal is reported, never presented as a clean success, and the
+    // leftover file stays TRACKED (metadata.pending_storage_removal) instead of being orphaned when
+    // storage_path is cleared below. storage_path is still cleared, so no tool can read a removed upload.
+    let storageRemovalFailed = false;
     if (upload.storage_path) {
       try {
         const { error: storageError } = await sb.storage
@@ -206,8 +213,8 @@ export const handler: Handler = async (event) => {
           .remove([upload.storage_path]);
 
         if (storageError) {
-          console.error('[delete-upload] Error deleting storage file:', storageError);
-          // Don't fail if storage delete fails - DB cleanup is more important
+          console.error('[delete-upload] Error deleting storage file:', storageError?.message || storageError);
+          storageRemovalFailed = true;
         } else {
           storageDeleted = true;
         }
@@ -222,22 +229,31 @@ export const handler: Handler = async (event) => {
           // Ignore errors for .txt files (may not exist)
         });
       } catch (storageErr: any) {
-        console.error('[delete-upload] Storage deletion error:', storageErr);
+        console.error('[delete-upload] Storage deletion error:', storageErr?.message || storageErr);
+        if (!storageDeleted) storageRemovalFailed = true;
       }
     }
 
     // 6. Mark user_documents status as 'discarded'
+    const discardUpdate: Record<string, unknown> = {
+      status: 'discarded',
+      upload_hash: null,
+      file_hash: null,
+      content_hash: null,
+      ocr_text: null,
+      storage_path: null,
+      updated_at: new Date().toISOString(),
+    };
+    if (storageRemovalFailed) {
+      const priorMetadata = upload.metadata && typeof upload.metadata === 'object' ? upload.metadata : {};
+      discardUpdate.metadata = {
+        ...priorMetadata,
+        pending_storage_removal: { bucket: BUCKET, path: upload.storage_path, failedAt: new Date().toISOString() },
+      };
+    }
     const { error: updateError } = await sb
       .from('user_documents')
-      .update({
-        status: 'discarded',
-        upload_hash: null,
-        file_hash: null,
-        content_hash: null,
-        ocr_text: null,
-        storage_path: null,
-        updated_at: new Date().toISOString(),
-      })
+      .update(discardUpdate)
       .eq('id', uploadId)
       .eq('user_id', userId);
 
@@ -271,14 +287,22 @@ export const handler: Handler = async (event) => {
       console.error('[delete-upload] Error logging guardrail event:', logError);
     }
 
+    // The upload's import, staged rows and transactions are removed; the original file's state is
+    // reported as it is. Extracted text and data on the document row (raw_text, normalized_json,
+    // extracted_data) are NOT cleared here, so callers must not describe this as deleting the statement.
+    const originalFile = storageDeleted ? 'removed' : storageRemovalFailed ? 'removal_failed' : 'not_stored';
     return {
       statusCode: 200,
       headers,
       body: JSON.stringify({
         success: true,
-        message: 'Upload discarded successfully',
+        message: storageRemovalFailed
+          ? 'Upload removed, but its original file could not be removed yet.'
+          : 'Upload removed.',
         deleted: deletionSummary,
         storage_deleted: storageDeleted,
+        original_file: originalFile,
+        extracted_data_retained: true,
       }),
     };
   } catch (error: any) {
