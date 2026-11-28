@@ -97,7 +97,8 @@ describe('registry: authorization is not evidence', () => {
 
 describe('partial or non-compliant totals cannot pass verification', () => {
   it('partial engine read (queryStatus partial) → its total is unsupported', () => {
-    const partial = { queryStatus: 'partial', income: 4000, spending: 2500.25, totalInflow: 4321 };
+    // shape of the real cash_flow_summary output: income = confirmed, also served as incomeConfirmed
+    const partial = { queryStatus: 'partial', income: 4000, incomeConfirmed: 4000, spending: 2500.25, totalInflow: 4321 };
     expect(verify('Your income was $4,000.00 this month.', [['cash_flow_summary', partial]]).ok).toBe(false);
     expect(verify('Your income was $4,000.00 this month.', [['cash_flow_summary', { ...partial, queryStatus: 'verified' }]]).ok).toBe(true);
   });

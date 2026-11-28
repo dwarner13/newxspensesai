@@ -29,6 +29,20 @@ export interface AggregateRow {
   type?: string | null;
   category?: string | null;
   subcategory?: string | null;
+  /** Who set the category — decides the confirmed tier only (owner two-tier rule). */
+  category_source?: string | null;
+}
+
+/**
+ * Owner two-tier rule (2026-11-28): the CONFIRMED portion of each purpose bucket (customer-set or
+ * customer-approved category). The rest of the bucket is only SUGGESTED by an automatic label.
+ * Subsets of the matching `cents` buckets; never added to totals separately.
+ */
+export interface ConfirmedPortions {
+  income: number;
+  refunds: number;
+  transferIn: number;
+  transferOut: number;
 }
 
 /** What the fetch knows about the row set it returned. */
@@ -117,6 +131,12 @@ export interface PeriodAggregate {
     otherNonSpend: number;
     classificationConflict: number;
   };
+  /**
+   * Owner two-tier rule: confirmed portions (customer-set / customer-approved category) of income,
+   * refunds and transfers. `cents.income − confirmed.cents.income` is income SUGGESTED by an
+   * automatic category label only — never presented as confirmed (Actual Income = confirmed).
+   */
+  confirmed: { cents: ConfirmedPortions; counts: ConfirmedPortions };
   /** Sorted by totalCents desc, then category, then purpose. */
   categories: AggregateCategoryTotal[];
   completeness: {
@@ -247,6 +267,8 @@ export function buildPeriodAggregate(
     negative_inflow: 0,
   };
   const categoryMap = new Map<string, AggregateCategoryTotal>();
+  const confirmedCents: ConfirmedPortions = { income: 0, refunds: 0, transferIn: 0, transferOut: 0 };
+  const confirmedCounts: ConfirmedPortions = { income: 0, refunds: 0, transferIn: 0, transferOut: 0 };
 
   for (const row of rows) {
     const date = typeof row.date === 'string' && ISO_DATE.test(row.date) ? row.date.slice(0, 10) : null;
@@ -268,6 +290,10 @@ export function buildPeriodAggregate(
     sums[key] += amount;
     counts[key]++;
     counts.included++;
+    if (c.confirmed && (key === 'income' || key === 'refunds' || key === 'transferIn' || key === 'transferOut')) {
+      confirmedCents[key] += amount;
+      confirmedCounts[key]++;
+    }
 
     const category = (row.category || '').trim() || 'Uncategorized';
     const mapKey = `${category}\u0000${c.purpose}`;
@@ -305,6 +331,7 @@ export function buildPeriodAggregate(
         sums.income + sums.refunds + sums.unconfirmedInflow - (sums.spending + sums.debtPayments + sums.otherNonSpend + sums.classificationConflict),
     },
     counts,
+    confirmed: { cents: confirmedCents, counts: confirmedCounts },
     categories,
     completeness: {
       complete,

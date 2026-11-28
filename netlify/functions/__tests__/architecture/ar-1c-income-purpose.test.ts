@@ -85,14 +85,43 @@ describe('AR-1c §C7: totals (owner O-C7-1)', () => {
   it('Prime can never present unconfirmed money in as income (meaning check)', async () => {
     const { verifyReplyFigures } = await import('../../../../src/shared/turn-evidence-ledger');
     const { figuresFromToolResult, meaningFiguresFromToolResult } = await import('../../../../src/shared/statement-reconciliation-guard');
-    const tool = { queryStatus: 'verified', income: 3000, unconfirmedInflow: 250, totalInflow: 3770 };
+    // real cash_flow_summary shape: income/incomeConfirmed = confirmed; suggested and unconfirmed served apart
+    const tool = { queryStatus: 'verified', income: 3000, incomeConfirmed: 3000, incomeSuggestedByCategory: 900, unconfirmedMoneyIn: 250, totalInflow: 4150 };
     const ev = { toolFigures: figuresFromToolResult(tool, []), meaningFigures: meaningFiguresFromToolResult(tool), userMessage: 'how much did I earn?' };
     expect(verifyReplyFigures('Your income was $3,000.00.', ev).ok).toBe(true);
-    expect(verifyReplyFigures('Your income was $250.00.', ev).ok).toBe(false);
+    expect(verifyReplyFigures('Your income was $250.00.', ev).ok).toBe(false);   // unconfirmed money in
+    expect(verifyReplyFigures('Your income was $900.00.', ev).ok).toBe(false);   // suggested by an automatic label
+    // a by-category bucket alone (no confirmed figure served) never verifies an income claim
+    const raw = { queryStatus: 'verified', cents: { income: 390000 } };
+    expect(verifyReplyFigures('Your income was $3,900.00.', { toolFigures: figuresFromToolResult(raw, []), meaningFigures: meaningFiguresFromToolResult(raw), userMessage: 'x' }).ok).toBe(false);
+    // the suggestion may be described as a suggestion
+    expect(verifyReplyFigures('Tag suggests $900.00 might be income, based on automatic category labels.', ev).ok).toBe(true);
   });
   it('the label is the owner\'s wording, identical on server and client', () => {
     expect(SUMMARY_WORDING.labels.unconfirmedMoneyIn).toBe('Money in — purpose not confirmed');
     expect(FINANCIAL_LABELS.unconfirmedMoneyIn).toBe(SUMMARY_WORDING.labels.unconfirmedMoneyIn);
+  });
+});
+
+describe('owner two-tier rule (2026-11-28): automatic labels are suggestions', () => {
+  it('confirmed category sources = Tag\'s verified-customer sources + tag_confirmed (kept in step)', async () => {
+    const { CUSTOMER_CONFIRMED_CATEGORY_SOURCES } = await import('../../../../src/shared/financial-taxonomy');
+    const { VERIFIED_CUSTOMER_SOURCES } = await import('../../../../src/shared/tag-status');
+    expect([...CUSTOMER_CONFIRMED_CATEGORY_SOURCES].sort()).toEqual([...VERIFIED_CUSTOMER_SOURCES, 'tag_confirmed'].sort());
+  });
+  it('the same deposits split into confirmed vs suggested by who set the category; totals unchanged', () => {
+    const rows = [
+      { date: '2026-10-01', type: 'income', amount: 3000, category: 'Salary', category_source: 'user_edit' },
+      { date: '2026-10-02', type: 'income', amount: 1200, category: 'Salary', category_source: 'ai' },
+      { date: '2026-10-03', type: 'income', amount: 20, category: 'Groceries', category_source: 'merchant_map' },
+      { date: '2026-10-04', type: 'income', amount: 500, category: 'Transfers', category_source: 'user_edit' },
+    ];
+    const agg = buildPeriodAggregate(rows, { fetch: { complete: true, truncated: false, rowsFetched: rows.length } });
+    expect(agg.cents.income).toBe(420000);              // by category (internal)
+    expect(agg.confirmed.cents.income).toBe(300000);    // Actual Income
+    expect(agg.confirmed.cents.refunds).toBe(0);        // the Groceries refund is only suggested
+    expect(agg.confirmed.cents.transferIn).toBe(50000);
+    expect(agg.cents.totalInflow).toBe(472000);         // Deposits include everything
   });
 });
 

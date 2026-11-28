@@ -145,7 +145,8 @@ export const handler: Handler = async (event) => {
       period: null,
     });
     const complete = !fetched.error && agg.completeness.complete;
-    const totalIncome = agg.cents.income / 100;
+    // Owner two-tier rule (2026-11-28): confirmed income only.
+    const totalIncome = agg.confirmed.cents.income / 100;
     const totalExpenses = agg.cents.spending / 100;
     // G15 (owner 2026-11-26): net cash flow = total deposits − total withdrawals.
     const netFlow = agg.cents.rawNetCashMovement / 100;
@@ -164,7 +165,9 @@ export const handler: Handler = async (event) => {
 
     const booksBlock = complete
       ? `OVERALL BOOKS (scope: ${scopeLine}):
-- Income: ${money(agg.cents.income)} (${agg.counts.income} transactions)
+- Actual income (confirmed): ${money(agg.confirmed.cents.income)} (${agg.confirmed.counts.income} transactions)
+- Income suggested by category, NOT confirmed (describe as a suggestion, never as income): ${money(agg.cents.income - agg.confirmed.cents.income)} (${agg.counts.income - agg.confirmed.counts.income} transactions)
+- Money in, purpose not confirmed: ${money(agg.cents.unconfirmedInflow)} (${agg.counts.unconfirmedInflow} transactions)
 - Spending (excludes transfers, debt payments, savings/investments): ${money(agg.cents.spending)} (${agg.counts.spending} transactions)
 - Net cash flow (total deposits minus total withdrawals): ${netFlow >= 0 ? '+' : '-'}${money(Math.abs(agg.cents.rawNetCashMovement))}
 - Uncategorized: ${uncategorized} of ${totalTxs} (${100 - categorizedPct}%)

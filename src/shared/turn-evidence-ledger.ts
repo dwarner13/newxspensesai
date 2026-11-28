@@ -133,6 +133,10 @@ export function verifyReplyFigures(reply: string, input: VerifyInput): ReplyVeri
       if (asserted && sameMeaning && sameMeaning.size > 0 && !near(sameMeaning as ReadonlySet<number>, cents)) {
         // meaning mismatch: the tools served this total and the reply's figure is not it
         category = 'unverified_actual';
+      } else if (asserted === 'income' && !(sameMeaning && near(sameMeaning as ReadonlySet<number>, cents)) && !near(customerSet, cents) && !HYPOTHETICAL.test(sentence)) {
+        // Owner two-tier rule (2026-11-28): an income claim is verified ONLY by a confirmed-income
+        // figure (actualIncome / incomeConfirmed) — never by a by-category or other matching number.
+        category = 'unverified_actual';
       } else if (near(toolSet, cents)) category = 'verified';
       else if (records.size > 0 && records.has(cents) && !NAMED_TOTAL.test(sentence)) category = 'verified';
       else if (near(customerSet, cents)) category = 'customer';

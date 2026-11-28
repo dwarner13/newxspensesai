@@ -29,8 +29,15 @@ describe('Crystal summaries on the shared engine', () => {
     state.client = makeCappedClient({ transactions: ROWS });
     const { execute } = await import('../../agent/tools/impl/crystal_summarize_income');
     const r: any = await execute({ startDate: '2026-03-01', endDate: '2026-03-31' }, { userId: U });
-    expect(r.value).toMatchObject({ total: 2000, count: 1, refunds: 30, queryStatus: 'verified' });
-    expect(r.value.topMerchants[0]).toMatchObject({ merchant: 'EMPLOYER', total: 2000 });
+    // owner two-tier rule: these rows have no customer category source → the income is only suggested;
+    // confirmed income (total) is 0, never padded with automatic labels
+    expect(r.value).toMatchObject({ total: 0, count: 0, refunds: 0, queryStatus: 'verified_zero', suggestedByCategory: { total: 2000, count: 1 } });
+    expect(r.value.topMerchants).toEqual([]);
+    // the same rows confirmed by the customer count as income / refunds
+    state.client = makeCappedClient({ transactions: ROWS.map(x => (x.category === 'Income' || x.category === 'Shopping' ? { ...x, category_source: 'user_edit' } : x)) });
+    const r2: any = await execute({ startDate: '2026-03-01', endDate: '2026-03-31' }, { userId: U });
+    expect(r2.value).toMatchObject({ total: 2000, count: 1, refunds: 30, queryStatus: 'verified' });
+    expect(r2.value.topMerchants[0]).toMatchObject({ merchant: 'EMPLOYER', total: 2000 });
   });
 
   it('expenses = actual spending only (no mortgage, transfers or cash)', async () => {

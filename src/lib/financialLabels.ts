@@ -11,6 +11,9 @@ export const FINANCIAL_LABELS = {
   refunds: 'Refunds',
   // Owner O-C7-1 (2026-11-27): included in Deposits; never income, refunds or transfers.
   unconfirmedMoneyIn: 'Money in — purpose not confirmed',
+  // Owner two-tier rule (2026-11-28): automatic category labels are suggestions, not facts.
+  incomeSuggested: 'Income suggested by category — not confirmed',
+  refundsSuggested: 'Refunds suggested by category — not confirmed',
   netExcludingTransfersAndSavings: 'Net Excluding Transfers and Savings',
   possibleBusinessExpenses: 'Possible business expenses',
   possibleBusinessExpensesSub: 'Needs your review (not a tax decision)',

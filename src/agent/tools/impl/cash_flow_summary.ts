@@ -78,10 +78,22 @@ export const outputSchema = z.object({
   rawNetCashMovement: z.number().optional(),
   /** income − (spending + debtPayments + otherNonSpend + classificationConflict): transfers and savings/investment excluded. */
   netExcludingInternalMovements: z.number().optional(),
-  /** P-LIVE-03: refunds (money back on a spending category) — never part of income. */
+  /** P-LIVE-03: refunds (money back on a spending category) — never part of income. CONFIRMED only. */
   refunds: z.number().optional(),
-  /** The same values in integer cents. */
-  cents: centsSchema.optional(),
+  /**
+   * Owner two-tier rule (2026-11-28). `income` and `refunds` above are CONFIRMED only (customer-set or
+   * customer-approved category). These are the amounts carried only by an automatic category label —
+   * suggestions, never stated as income or refunds. Money in with no purpose at all is unconfirmedMoneyIn.
+   */
+  incomeConfirmed: z.number().optional(),
+  incomeSuggestedByCategory: z.number().optional(),
+  refundsSuggestedByCategory: z.number().optional(),
+  transfersInSuggestedByCategory: z.number().optional(),
+  transfersOutSuggestedByCategory: z.number().optional(),
+  unconfirmedMoneyIn: z.number().optional(),
+  purposeNote: z.string().optional(),
+  /** Raw by-category buckets in integer cents (income/refunds here INCLUDE suggestions; never quote them as income). */
+  cents: centsSchema.passthrough().optional(),
   /**
    * P-LIVE-03 (owner 2026-11-26): the reconciled statement breakdown. Every line comes from the
    * shared classification; inflow lines sum to totalDeposits and outflow lines to totalWithdrawals.
@@ -190,14 +202,24 @@ export function toCashFlowOutput(input: Input, agg: PeriodAggregate, breakdown?:
   return {
     startDate: input.startDate,
     endDate: input.endDate,
-    income: centsToDollars(c.income),
-    refunds: centsToDollars(c.refunds),
+    // Owner two-tier rule: income / refunds are the CONFIRMED portions only.
+    income: centsToDollars(agg.confirmed.cents.income),
+    refunds: centsToDollars(agg.confirmed.cents.refunds),
+    incomeConfirmed: centsToDollars(agg.confirmed.cents.income),
+    incomeSuggestedByCategory: centsToDollars(c.income - agg.confirmed.cents.income),
+    refundsSuggestedByCategory: centsToDollars(c.refunds - agg.confirmed.cents.refunds),
+    transfersInSuggestedByCategory: centsToDollars(c.transferIn - agg.confirmed.cents.transferIn),
+    transfersOutSuggestedByCategory: centsToDollars(c.transferOut - agg.confirmed.cents.transferOut),
+    unconfirmedMoneyIn: centsToDollars(c.unconfirmedInflow),
+    purposeNote: 'income and refunds are confirmed only (customer-set or customer-approved categories). '
+      + '"Suggested by category" amounts come from automatic labels: describe them as suggestions, never as income or refunds. '
+      + 'Deposits, withdrawals, net cash flow and spending are unchanged.',
     spending: centsToDollars(c.spending),
     nonSpend: centsToDollars(nonSpendCents),
     netCashFlow: centsToDollars(c.rawNetCashMovement),
     netExcludingTransfersAndSavings: centsToDollars(c.netExcludingTransfersAndSavings),
     transactionCount: n.included,
-    incomeTransactionCount: n.income,
+    incomeTransactionCount: agg.confirmed.counts.income,
     spendingTransactionCount: n.spending,
     nonSpendTransactionCount: nonSpendCount,
     queryStatus: aggregateQueryStatus(agg),

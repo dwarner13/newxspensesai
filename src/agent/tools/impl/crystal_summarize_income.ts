@@ -21,6 +21,8 @@ export const outputSchema = z.object({
   })),
   /** Money back on spending categories; never part of income. */
   refunds: z.number().nullable(),
+  /** Owner two-tier rule: income carried only by an automatic category label (a suggestion, not in total). */
+  suggestedByCategory: z.object({ total: z.number(), count: z.number() }).nullable().optional(),
   queryStatus: z.enum(['verified', 'verified_zero', 'partial', 'query_error']),
   definition: z.string(),
 });

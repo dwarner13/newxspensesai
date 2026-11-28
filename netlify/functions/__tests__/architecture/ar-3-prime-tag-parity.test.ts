@@ -44,7 +44,9 @@ describe('AR-3: Prime and Tag report the same spending', () => {
     expect(prime.cents!.spending).toBe((80 + 25 + 35) * 100);
     expect(tag.spending.cents).toBe(prime.cents!.spending);
     expect(tag.spending.count).toBe(3);
-    expect(prime.refunds).toBe(55);
+    // owner two-tier rule: refunds here are automatic labels → served as suggestions, not confirmed refunds
+    expect(prime.refunds).toBe(0);
+    expect(prime.refundsSuggestedByCategory).toBe(55);
     expect(prime.statementBreakdown!.reconciled).toBe(true);
   });
 });

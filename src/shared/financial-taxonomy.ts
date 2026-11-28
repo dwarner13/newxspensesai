@@ -266,6 +266,27 @@ export interface CashFlowClassification {
   /** Why the row cannot contribute to money totals (null = it can). */
   excluded: CashFlowExclusion | null;
   conflicts: CashFlowConflict[];
+  /**
+   * Owner two-tier rule (AR-1c ENGINE REVIEW, 2026-11-28): true only when the purpose is confirmed —
+   * the category was set or approved by the customer (CUSTOMER_CONFIRMED_CATEGORY_SOURCES). An
+   * automatic label (AI, rule, merchant map, import default, unknown source) is only a SUGGESTION.
+   * Statement evidence (refund markers, own-account matches) will also confirm once it exists.
+   */
+  confirmed: boolean;
+}
+
+/**
+ * Category sources that prove the customer set or approved the category (owner two-tier rule).
+ * Equal to tag-status VERIFIED_CUSTOMER_SOURCES plus 'tag_confirmed' — the distinct source Tag
+ * writes for a change the customer explicitly confirmed (AR test keeps the two in step).
+ * 'tag_chat' / 'tag_rule' are NOT here: automatic writers used them too (origin unverified).
+ */
+export const CUSTOMER_CONFIRMED_CATEGORY_SOURCES: ReadonlySet<string> = new Set([
+  'user_edit', 'user_split', 'user_type_fix', 'tag_confirmed',
+]);
+
+export function isCustomerConfirmedCategorySource(source: unknown): boolean {
+  return typeof source === 'string' && CUSTOMER_CONFIRMED_CATEGORY_SOURCES.has(source.trim().toLowerCase());
 }
 
 /**
@@ -432,10 +453,12 @@ export function classifyCashFlow(tx: {
   category?: string | null;
   subcategory?: string | null;
   amount?: unknown;
+  /** Who set the category (live column). Decides `confirmed` only — never the purpose itself. */
+  category_source?: string | null;
 }): CashFlowClassification {
   const direction = cashFlowDirectionForType(tx.type);
   if (direction === 'unclassified') {
-    return { direction, purpose: 'unclassified', amountCents: null, excluded: 'unclassified_type', conflicts: [] };
+    return { direction, purpose: 'unclassified', amountCents: null, excluded: 'unclassified_type', conflicts: [], confirmed: false };
   }
 
   const parsed = parseTransactionAmount(tx.amount);
@@ -481,10 +504,13 @@ export function classifyCashFlow(tx: {
     purpose = 'spending';
   }
 
+  // Two-tier rule: a purpose is confirmed only by the customer's own category decision.
+  // (unconfirmed_inflow has no purpose to confirm; it stays unconfirmed until Tag / the customer decides.)
+  const confirmed = purpose !== 'unconfirmed_inflow' && isCustomerConfirmedCategorySource(tx.category_source);
   if (parsed === null) {
-    return { direction, purpose, amountCents: null, excluded: 'missing_amount', conflicts };
+    return { direction, purpose, amountCents: null, excluded: 'missing_amount', conflicts, confirmed };
   }
-  return { direction, purpose, amountCents: Math.round(Math.abs(parsed) * 100), excluded: null, conflicts };
+  return { direction, purpose, amountCents: Math.round(Math.abs(parsed) * 100), excluded: null, conflicts, confirmed };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

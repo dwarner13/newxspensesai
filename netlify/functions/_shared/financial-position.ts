@@ -247,8 +247,9 @@ export async function buildFinancialPosition(
     : {
         status,
         source: 'verified_db',
-        periodTotal: value(all.cents.income, all.counts.income, firstTx!, lastTx!),
-        monthlyIncome: value(month.cents.income, month.counts.income, monthStart, monthEnd),
+        // Owner two-tier rule (2026-11-28): CONFIRMED income only; automatic-label income is a suggestion.
+        periodTotal: value(all.confirmed.cents.income, all.confirmed.counts.income, firstTx!, lastTx!),
+        monthlyIncome: value(month.confirmed.cents.income, month.confirmed.counts.income, monthStart, monthEnd),
       };
 
   // ── Spending (ordinary consumption only; transfers, debt, savings excluded) ──

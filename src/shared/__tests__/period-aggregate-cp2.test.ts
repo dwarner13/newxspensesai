@@ -80,7 +80,21 @@ describe('classifyCashFlow — type decides direction, category/subcategory deci
     ['expense', 100, 'Income', 'TFSA', 'outflow', 'classification_conflict', 10000, ['income_category_on_outflow']],
   ])('%s %s %s/%s → %s / %s / %s¢', (type, amount, category, subcategory, direction, purpose, cents, conflicts) => {
     const c = classifyCashFlow({ type: type as string, amount, category: category as string, subcategory: subcategory as string });
-    expect(c).toEqual({ direction, purpose, amountCents: cents, excluded: null, conflicts });
+    // no category_source in these rows → automatic / unknown origin → not confirmed (owner two-tier rule)
+    expect(c).toEqual({ direction, purpose, amountCents: cents, excluded: null, conflicts, confirmed: false });
+  });
+
+  it('two-tier rule: only customer-set / customer-approved category sources confirm the purpose', () => {
+    for (const src of ['user_edit', 'user_split', 'user_type_fix', 'tag_confirmed', ' USER_EDIT ']) {
+      expect(classifyCashFlow({ type: 'income', amount: 1, category: 'Salary', category_source: src }).confirmed, src).toBe(true);
+    }
+    for (const src of [null, undefined, '', 'ai', 'rule', 'merchant_map', 'learned', 'tag_chat', 'tag_rule', 'tag_single', 'manual']) {
+      expect(classifyCashFlow({ type: 'income', amount: 1, category: 'Salary', category_source: src as string }).confirmed, String(src)).toBe(false);
+    }
+    // the source never changes the purpose itself
+    expect(classifyCashFlow({ type: 'income', amount: 1, category: 'Salary', category_source: 'ai' }).purpose).toBe('income');
+    // money in with no purpose is never "confirmed", whoever categorized it
+    expect(classifyCashFlow({ type: 'income', amount: 1, category: 'Other', category_source: 'user_edit' }).confirmed).toBe(false);
   });
 
   it('subcategory never flips direction', () => {
@@ -107,7 +121,7 @@ describe('classifyCashFlow — type decides direction, category/subcategory deci
     expect(cashFlowDirectionForType(' purchase ')).toBe('outflow');
     for (const t of ['Credit', 'credit', 'Debit', 'transfer', '', null, undefined]) {
       expect(classifyCashFlow({ type: t, amount: 5, category: 'Income' })).toEqual({
-        direction: 'unclassified', purpose: 'unclassified', amountCents: null, excluded: 'unclassified_type', conflicts: [],
+        direction: 'unclassified', purpose: 'unclassified', amountCents: null, excluded: 'unclassified_type', conflicts: [], confirmed: false,
       });
     }
   });

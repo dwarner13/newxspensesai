@@ -55,7 +55,8 @@ export interface TransactionRangeFetchResult {
 export const TRANSACTION_RANGE_PAGE_SIZE = 500;
 /** Hard safety ceiling on rows fetched for one aggregate. */
 export const TRANSACTION_RANGE_MAX_ROWS = 20_000;
-export const TRANSACTION_RANGE_COLUMNS = 'id, date, amount, type, category, subcategory';
+// category_source: owner two-tier rule — the confirmed tier needs to know who set the category.
+export const TRANSACTION_RANGE_COLUMNS = 'id, date, amount, type, category, subcategory, category_source';
 /** Extra fields the integrity signals need (merchant text, import) — FST-1. */
 export const TRANSACTION_SIGNAL_COLUMNS: ReadonlyArray<string> = ['merchant_name', 'description', 'import_id'];
 

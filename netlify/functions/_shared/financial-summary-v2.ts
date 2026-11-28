@@ -52,6 +52,9 @@ export const SUMMARY_WORDING = {
     // AR-1c §C7 / owner O-C7-1 (2026-11-27): included in Deposits; never in income, refunds or
     // transfers. Confirmed income only is "Actual Income".
     unconfirmedMoneyIn: 'Money in — purpose not confirmed',
+    // Owner two-tier rule (2026-11-28): automatic category labels are suggestions, not facts.
+    incomeSuggested: 'Income suggested by category — not confirmed',
+    refundsSuggested: 'Refunds suggested by category — not confirmed',
     netExcludingTransfersAndSavings: 'Net Excluding Transfers and Savings',
   },
   insights: {
@@ -73,9 +76,14 @@ function labelsOf(agg: PeriodAggregate) {
     deposits: money(c.totalInflow, n.income + n.refunds + n.unconfirmedInflow + n.transferIn + n.debtRepaymentsIn),
     withdrawals: money(c.totalOutflow, n.spending + n.transferOut + n.debtPayments + n.savingsInvestment + n.otherNonSpend + n.classificationConflict),
     netCashFlow: money(c.rawNetCashMovement),
-    actualIncome: money(c.income, n.income),
+    // Owner two-tier rule (2026-11-28): Actual Income and Refunds are CONFIRMED only (customer-set or
+    // customer-approved category). Amounts carried only by an automatic category label are served
+    // separately as suggestions — never inside Actual Income or Refunds.
+    actualIncome: money(agg.confirmed.cents.income, agg.confirmed.counts.income),
+    incomeSuggested: money(c.income - agg.confirmed.cents.income, n.income - agg.confirmed.counts.income),
     actualSpending: money(c.spending, n.spending),
-    refunds: money(c.refunds, n.refunds),
+    refunds: money(agg.confirmed.cents.refunds, agg.confirmed.counts.refunds),
+    refundsSuggested: money(c.refunds - agg.confirmed.cents.refunds, n.refunds - agg.confirmed.counts.refunds),
     unconfirmedMoneyIn: money(c.unconfirmedInflow, n.unconfirmedInflow),
   };
 }
@@ -86,6 +94,7 @@ function periodRow(label: string, start: string, end: string, agg: PeriodAggrega
     start, end, label,
     deposits: l.deposits.amount, withdrawals: l.withdrawals.amount, netCashFlow: l.netCashFlow.amount,
     actualIncome: l.actualIncome.amount, actualSpending: l.actualSpending.amount, refunds: l.refunds.amount,
+    incomeSuggested: l.incomeSuggested.amount, refundsSuggested: l.refundsSuggested.amount,
     unconfirmedMoneyIn: l.unconfirmedMoneyIn.amount,
     count: agg.counts.included,
   };

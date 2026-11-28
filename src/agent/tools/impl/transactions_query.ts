@@ -58,9 +58,15 @@ export const outputSchema = z.object({
     deposits: money,
     withdrawals: money,
     netCashFlow: money,
+    /** Owner two-tier rule: CONFIRMED income / refunds only (customer-set or customer-approved category). */
     actualIncome: money,
     actualSpending: money,
     refunds: money,
+    /** Carried only by automatic category labels — suggestions, never stated as income or refunds. */
+    incomeSuggestedByCategory: money,
+    refundsSuggestedByCategory: money,
+    /** Owner O-C7-1: money in whose purpose is not confirmed (part of deposits). */
+    unconfirmedMoneyIn: money,
     excludedFromSpending: z.object({ transfersOut: money, debtPayments: money, savingsInvestment: money }),
     note: z.string(),
   }),
@@ -137,7 +143,7 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
     const supabase = getSupabaseServerClient();
     const offset = Math.max(0, input.offset || 0);
     const limit = Math.min(MAX_PAGE, Math.max(1, input.limit || MAX_PAGE));
-    const cols = 'id, date, description, merchant, amount, category, subcategory, type';
+    const cols = 'id, date, description, merchant, amount, category, subcategory, type, category_source';
 
     const [pageRes, countRes, full] = await Promise.all([
       // 1) display page (ordered, limited) — for showing rows only
@@ -179,9 +185,12 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
         deposits: c ? dollars(c.totalInflow) : null,
         withdrawals: c ? dollars(c.totalOutflow) : null,
         netCashFlow: c ? dollars(c.rawNetCashMovement) : null,
-        actualIncome: c ? dollars(c.income) : null,
+        actualIncome: c && agg ? dollars(agg.confirmed.cents.income) : null,
         actualSpending: c ? dollars(c.spending) : null,
-        refunds: c ? dollars(c.refunds) : null,
+        refunds: c && agg ? dollars(agg.confirmed.cents.refunds) : null,
+        incomeSuggestedByCategory: c && agg ? dollars(c.income - agg.confirmed.cents.income) : null,
+        refundsSuggestedByCategory: c && agg ? dollars(c.refunds - agg.confirmed.cents.refunds) : null,
+        unconfirmedMoneyIn: c ? dollars(c.unconfirmedInflow) : null,
         excludedFromSpending: {
           transfersOut: c ? dollars(c.transferOut) : null,
           debtPayments: c ? dollars(c.debtPayments) : null,

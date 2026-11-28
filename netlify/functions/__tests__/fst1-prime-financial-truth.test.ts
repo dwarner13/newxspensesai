@@ -61,7 +61,9 @@ describe('P-G1 financial position: complete, exact, labelled', () => {
       { id: 'c', user_id: 'u', date: '2026-01-04', amount: -300, type: 'expense', category: 'Credit Card Payments' },
       { id: 'd', user_id: 'u', date: '2026-01-05', amount: -200, type: 'expense', category: 'Loan Payments' },
       { id: 'e', user_id: 'u', date: '2026-01-06', amount: -50, type: 'expense', category: 'Investments' },
-      { id: 'f', user_id: 'u', date: '2026-01-07', amount: 2000, type: 'income', category: 'Income' },
+      { id: 'f', user_id: 'u', date: '2026-01-07', amount: 2000, type: 'income', category: 'Income', category_source: 'user_edit' },
+      // owner two-tier rule: an automatically labelled "Income" row is a suggestion, never in income
+      { id: 'f2', user_id: 'u', date: '2026-01-07', amount: 700, type: 'income', category: 'Income', category_source: 'ai' },
       { id: 'g', user_id: 'u', date: '2026-01-08', amount: 40, type: 'Credit', category: 'Shopping' },
       { id: 'h', user_id: 'u', date: '2026-01-09', amount: 25, type: 'income', category: 'Shopping', merchant_name: 'Store', import_id: 'i1' },
     ];
@@ -197,7 +199,9 @@ describe('P-G3 Prime briefing', () => {
       const want = expectedTotals(n);
       expect(p).toContain('Generate a briefing for Avery');
       expect(p).not.toMatch(/Darrell/);
-      expect(p).toContain(`Income: $${(want.income / 100).toFixed(2)}`);
+      // owner two-tier rule: the briefing states CONFIRMED income (this fixture's payroll is customer-confirmed)
+      expect(p).toContain(`Actual income (confirmed): $${(want.income / 100).toFixed(2)}`);
+      expect(p).toContain('Income suggested by category, NOT confirmed');
       expect(p).toContain(`$${(want.spending / 100).toFixed(2)}`);
       expect(p).toContain(`${n} transactions; complete`);
       expect(p).toContain('never give tax advice');
