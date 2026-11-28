@@ -53,6 +53,9 @@ export const handler: Handler = async (event) => {
       readiness,
       // Approved for THIS evaluation (the card then only needs to commit); never shown as approved otherwise.
       approvedCurrent: Boolean(approval && approval.evaluationId === readiness.evaluationId),
+      // After commit: Byte's notice and Tag's categorization status (the card continues Tag while it is
+      // pending / incomplete / timeout; 'finished' only when Tag answered ok && complete).
+      postCommit: ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).postCommit ?? null,
     };
   };
 
