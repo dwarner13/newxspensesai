@@ -38,8 +38,9 @@ function seed() {
   db = {
     user_documents: [
       { id: DOC_A, user_id: USER_A, status: 'ocr_processing', ocr_status: 'processing', storage_path: `${USER_A}/${DOC_A}/a.pdf`, created_at: '2026-10-01', updated_at: new Date().toISOString() },
-      // Reusable CSV for A (same upload hash as the reuse test request).
-      { id: DOC_A_REUSE, user_id: USER_A, status: 'uploading', storage_path: `${USER_A}/${DOC_A_REUSE}/stmt.csv`, original_name: 'stmt.csv', mime_type: 'text/csv', upload_hash: uploadHash(USER_A, 'stmt.csv', 10, 'text/csv', 1), created_at: '2026-10-02' },
+      // Reusable CSV for A (same upload hash as the reuse test request). Created 1 hour ago: reuse is
+      // allowed only inside the 72-hour window (U-A); the expired case is covered in attachments-b1.
+      { id: DOC_A_REUSE, user_id: USER_A, status: 'uploading', storage_path: `${USER_A}/${DOC_A_REUSE}/stmt.csv`, original_name: 'stmt.csv', mime_type: 'text/csv', upload_hash: uploadHash(USER_A, 'stmt.csv', 10, 'text/csv', 1), created_at: new Date(Date.now() - 3600 * 1000).toISOString() },
       // A's row whose storage_path was tampered to point into B's folder.
       { id: DOC_A_TAMPERED, user_id: USER_A, status: 'uploading', storage_path: `${USER_B}/${DOC_B}/b.csv`, original_name: 'evil.csv', mime_type: 'text/csv', upload_hash: uploadHash(USER_A, 'evil.csv', 10, 'text/csv', 1), created_at: '2026-10-03' },
       { id: DOC_B, user_id: USER_B, status: 'ready', ocr_status: 'ready', storage_path: `${USER_B}/${DOC_B}/b.csv`, extracted_data: { secret: SECRET_OCR }, upload_hash: uploadHash(USER_A, 'victim.csv', 10, 'text/csv', 1), created_at: '2026-10-01' },

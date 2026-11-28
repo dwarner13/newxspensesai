@@ -333,6 +333,65 @@ describe('smart-import-init — purpose is decided server-side', () => {
     expect(r.json.purpose).toBe('import');
   });
 
+  // U-A (owner 2026-11-27): a re-upload may reuse an existing row only while its original is inside the
+  // 72-hour window. Past it, the re-upload is a GENUINE NEW upload (fresh row, new id and path, own
+  // created_at), and the old row's timestamp is never reset.
+  describe('U-A re-upload vs the 72-hour window', () => {
+    const csv = { fileName: 'stmt.csv', mimeType: 'text/csv', fileSize: 10, lastModified: 1 };
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3600 * 1000).toISOString();
+
+    it('inside 72 h → the existing row is reused (unchanged behaviour)', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const first = created();
+      first.created_at = hoursAgo(71);
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before);
+      expect(r.json.docId ?? r.json.documentId ?? r.json.id).toBe(first.id);
+    });
+
+    it('past 72 h → a fresh row (new id, new storage path, its own clock); the old row is untouched', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      const oldCreatedAt = hoursAgo(73);
+      old.created_at = oldCreatedAt;
+      const before = db.user_documents.length;
+      const r = await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(r.statusCode).toBe(200);
+      expect(db.user_documents.length).toBe(before + 1);
+      const fresh = created();
+      expect(fresh.id).not.toBe(old.id);
+      expect(fresh.storage_path).not.toBe(old.storage_path);
+      expect(String(fresh.storage_path).startsWith(`${USER_A}/${fresh.id}/`)).toBe(true);
+      expect(Date.now() - Date.parse(fresh.created_at)).toBeLessThan(60_000);
+      expect(old.created_at).toBe(oldCreatedAt); // never reset
+    });
+
+    it('a row with no usable created_at counts as expired (fail closed) → fresh row', async () => {
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      const old = created();
+      old.created_at = null;
+      const before = db.user_documents.length;
+      await invoke(init.handler, bearer(TOKEN_A), csv);
+      expect(db.user_documents.length).toBe(before + 1);
+      expect(created().id).not.toBe(old.id);
+      expect(old.created_at).toBeNull();
+    });
+
+    it('isReusableExistingDocument: ownership AND retention are both required', () => {
+      const now = new Date('2026-11-27T12:00:00Z');
+      const at = (h: number) => new Date(now.getTime() - h * 3600 * 1000).toISOString();
+      const own = `${USER_A}/doc/x.csv`;
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: at(1) }, USER_A, now)).toBe(true);
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: at(72.01) }, USER_A, now)).toBe(false);
+      expect(init.isReusableExistingDocument({ storage_path: `other/doc/x.csv`, created_at: at(1) }, USER_A, now)).toBe(false);
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: 'not a date' }, USER_A, now)).toBe(false);
+      expect(init.isReusableExistingDocument({ storage_path: own, created_at: at(-1) }, USER_A, now)).toBe(false); // future date
+      expect(init.isReusableExistingDocument(null, USER_A, now)).toBe(false);
+    });
+  });
+
   it('chat_document → created with that purpose in the verified user\'s folder', async () => {
     const r = await invoke(init.handler, bearer(TOKEN_A), { ...baseBody, purpose: 'chat_document', userId: USER_A });
     expect(r.statusCode).toBe(200);

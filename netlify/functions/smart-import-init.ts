@@ -12,6 +12,7 @@ import {
   type DocumentPurpose,
 } from './_shared/documentPurpose.js';
 import { claimChatDocumentUpload, resolveChatDocumentLimits } from './_shared/chatDocumentQuota.js';
+import { isOriginalWithinRetention } from '../../src/shared/document-access';
 
 const MAX_FILE_NAME_LENGTH = 180;
 
@@ -41,6 +42,22 @@ export function sanitizeUploadFileName(raw: unknown): string {
 function isOwnedStoragePath(storagePath: string | null | undefined, userId: string): boolean {
   const p = String(storagePath || '');
   return p.startsWith(`${userId}/`) && !p.split('/').includes('..');
+}
+
+/**
+ * U-A (owner 2026-11-27): an existing document row may be reused for a re-upload only while its
+ * original is inside the 72-hour retention window (shared rule: src/shared/document-access.ts).
+ * Past that window a re-upload is treated as a GENUINE NEW upload: a fresh row with a new id, a new
+ * storage path and its own created_at. An old row's timestamp is never reset, so access to an
+ * expired original is never extended. A missing or invalid created_at counts as expired (fail closed).
+ */
+export function isReusableExistingDocument(
+  doc: { storage_path?: string | null; created_at?: string | null } | null | undefined,
+  userId: string,
+  now: Date = new Date(),
+): boolean {
+  if (!doc) return false;
+  return isOwnedStoragePath(doc.storage_path, userId) && isOriginalWithinRetention(doc.created_at ?? null, now);
 }
 
 type ExistingDoc = {
@@ -378,11 +395,12 @@ export const handler: Handler = async (event) => {
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
-    // Only reuse a document whose storage path is inside this user's folder.
+    // Only reuse a document whose storage path is inside this user's folder AND whose original is
+    // still inside the 72-hour window; otherwise this is a genuine new upload (fresh row below).
     if (
       !existingDocError &&
       existingDocData &&
-      isOwnedStoragePath(existingDocData.storage_path, userId) &&
+      isReusableExistingDocument(existingDocData, userId) &&
       effectivePurpose(existingDocData) === purpose
     ) {
       existingByUploadHash = existingDocData;
@@ -434,6 +452,8 @@ export const handler: Handler = async (event) => {
       status: 'uploading',
       upload_hash: uploadHash,
       purpose,
+      // A genuinely new row starts its own 72-hour clock (never copied from, or written to, an older row).
+      created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
     if (normalizedFileSize > 0) {
@@ -507,7 +527,7 @@ export const handler: Handler = async (event) => {
       if (
         racedDoc?.id &&
         (!insertedDoc || insertError) &&
-        isOwnedStoragePath(racedDoc.storage_path, userId) &&
+        isReusableExistingDocument(racedDoc, userId) &&
         effectivePurpose(racedDoc) === purpose
       ) {
         console.log('[smart-import-init] doc_row_reused', {
