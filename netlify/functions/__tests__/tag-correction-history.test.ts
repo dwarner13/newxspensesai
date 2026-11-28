@@ -27,7 +27,7 @@ function builder(table: string) {
   const run = () => {
     if (op === 'insert' && Array.isArray(payload)) {
       if (table === 'tag_activity_log' && faults.activityLog) return { data: null, error: { message: 'log down' } };
-      const inserted = (payload as unknown as Row[]).map(one => ({ id: `${table}-${rows().length + 1}`, ...one })).map(r => { rows().push(r); return r; });
+      const inserted = (payload as unknown as Row[]).map(one => { const r = { id: `${table}-${rows().length + 1}`, ...one }; rows().push(r); return r; });
       return { data: inserted, error: null };
     }
     if (op === 'insert') {
@@ -63,6 +63,11 @@ function builder(table: string) {
     gte: (c: string, v: string) => { filters.push(r => r[c] != null && r[c] >= v); return b; },
     lte: (c: string, v: string) => { filters.push(r => r[c] != null && r[c] <= v); return b; },
     is: (c: string, v: unknown) => { filters.push(r => (r[c] ?? null) === v); return b; },
+    like: (c: string, pat: string) => {
+      const re = new RegExp('^' + pat.split('%').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+      filters.push(r => re.test(String(r[c] ?? '')));
+      return b;
+    },
     ilike: (c: string, pat: string) => {
       const re = new RegExp('^' + pat.split('%').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
       filters.push(r => re.test(String(r[c] ?? '')));
@@ -165,7 +170,7 @@ const history = async (id: string) => call('tag-correction-history', 'GET', null
 
 beforeEach(() => {
   for (const k of Object.keys(db)) delete db[k];
-  Object.assign(faults, { txUpdate: false, assistantInsert: false, uniqueOnClaim: false, activityLog: false });
+  Object.assign(faults, { txUpdate: false, assistantInsert: false, uniqueOnClaim: false, activityLog: false, historyRead: false });
   txUpdateCalls = 0; authState.userId = ALICE;
   db.transactions = [r(TX, 'Uncategorized', null), r(TX2, 'Food & Dining', 'ai'), r('eeeeeeee-0000-4000-8000-00000000c0b0', 'Travel', null, BOB)];
   for (const m of ['log', 'warn', 'error', 'info'] as const) vi.spyOn(console, m).mockImplementation(() => {});
@@ -231,5 +236,69 @@ describe('tag-correction-history returns the authoritative history', () => {
     faults.historyRead = true;
     const h = await history(TX);
     expect(h.res.statusCode).toBe(503);
+  });
+});
+
+describe('Undo a confirmed Tag change (Integrity revert_correction; signed, bound to the original receipt)', () => {
+  const moved = () => ['eeeeeeee-0000-4000-8000-00000000d001', 'eeeeeeee-0000-4000-8000-00000000d002'];
+  const setup = async () => {
+    db.transactions.push(r(moved()[0], 'Travel', 'ai'), r(moved()[1], 'Travel', null));
+    const p = await act({ intent: 'propose_bulk_move', fromCategory: 'Travel', toCategory: 'Shopping', ...convo('move travel to shopping', 'msg_rev_0001') });
+    await act({ intent: 'commit_proposal', action: p.json.proposal.action, subject: p.json.proposal.subject, ...convo('yes', 'msg_rev_0002', { sessionId: p.json.conversation.sessionId }) });
+    const h = await history(moved()[0]);
+    return h.json.entries[0].receiptRef as string;
+  };
+  const undo = async (receiptRef: string, id: string) => act({ intent: 'propose_revert', receiptRef, ...convo('undo that', id) });
+  it('the receipt from the history proposes the undo with the exact count; "yes" restores category AND source', async () => {
+    const ref = await setup();
+    expect(ref).toBe('msg_rev_0001');
+    const u = await undo(ref, 'msg_rev_0003');
+    expect(u.json.conversation.receipt).toMatchObject({ state: 'proposed', action: 'revert_tag_change', result: { matchCount: 2 } });
+    expect(u.json.conversation.reply).toMatch(/Undo that change for \*\*2\*\* transactions/);
+    const c = await act({ intent: 'commit_proposal', action: u.json.proposal.action, subject: u.json.proposal.subject, ...convo('yes', 'msg_rev_0004', { sessionId: u.json.conversation.sessionId }) });
+    expect(c.json.conversation.receipt).toMatchObject({ state: 'completed', count: 2 });
+    expect(t(moved()[0])).toMatchObject({ category: 'Travel', category_source: 'ai' });
+    expect(t(moved()[1])).toMatchObject({ category: 'Travel' });
+    expect(t(moved()[1]).category_source === null || t(moved()[1]).category_source === 'tag_revert').toBe(true);
+    const h = await history(moved()[0]);
+    expect(h.json.entries.map((e: { action: string }) => e.action)).toEqual(['bulk_move_category', 'revert_tag_change']);
+  });
+  it('a row the customer edited since the change is left alone (counted as kept)', async () => {
+    const ref = await setup();
+    await call('tx-update-category', 'POST', { id: moved()[1], category: 'Groceries', applyToVendor: false });
+    const u = await undo(ref, 'msg_rev_0005');
+    expect(u.json.conversation.reply).toMatch(/\*\*1\*\* transaction, .*1 transaction changed again since will stay as they are/);
+    await act({ intent: 'commit_proposal', action: u.json.proposal.action, subject: u.json.proposal.subject, ...convo('yes', 'msg_rev_0006', { sessionId: u.json.conversation.sessionId }) });
+    expect(t(moved()[0]).category).toBe('Travel');
+    expect(t(moved()[1])).toMatchObject({ category: 'Groceries', category_source: 'user_edit' });
+  });
+  it('a row the customer re-confirmed with the SAME category since is theirs now — the undo leaves it', async () => {
+    const ref = await setup();
+    await call('tx-update-category', 'POST', { id: moved()[1], category: 'Shopping', applyToVendor: false });
+    const u = await undo(ref, 'msg_rev_0013');
+    expect(u.json.conversation.receipt).toMatchObject({ state: 'proposed', result: { matchCount: 1 } });
+    await act({ intent: 'commit_proposal', action: u.json.proposal.action, subject: u.json.proposal.subject, ...convo('yes', 'msg_rev_0014', { sessionId: u.json.conversation.sessionId }) });
+    expect(t(moved()[1])).toMatchObject({ category: 'Shopping', category_source: 'user_edit' });
+    expect(t(moved()[0]).category).toBe('Travel');
+  });
+  it('the undo is recorded first: if its record cannot be saved, nothing is undone', async () => {
+    const ref = await setup();
+    const u = await undo(ref, 'msg_rev_0007');
+    faults.activityLog = true;
+    const c = await act({ intent: 'commit_proposal', action: u.json.proposal.action, subject: u.json.proposal.subject, ...convo('yes', 'msg_rev_0008', { sessionId: u.json.conversation.sessionId }) });
+    expect(c.json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'history_not_saved' });
+    expect(moved().map(id => t(id).category)).toEqual(['Shopping', 'Shopping']);
+  });
+  it('a change since the undo was proposed → stale, nothing undone', async () => {
+    const ref = await setup();
+    const u = await undo(ref, 'msg_rev_0009');
+    await call('tx-update-category', 'POST', { id: moved()[0], category: 'Groceries', applyToVendor: false });
+    const c = await act({ intent: 'commit_proposal', action: u.json.proposal.action, subject: u.json.proposal.subject, ...convo('yes', 'msg_rev_0010', { sessionId: u.json.conversation.sessionId }) });
+    expect(c.json.conversation.receipt.reason).toBe('stale');
+    expect(t(moved()[1]).category).toBe('Shopping');
+  });
+  it('an unknown or malformed receipt proposes nothing', async () => {
+    expect((await undo('msg_nothing_here', 'msg_rev_0011')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'nothing_to_undo' });
+    expect((await undo('bad receipt!', 'msg_rev_0012')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'invalid_receipt' });
   });
 });

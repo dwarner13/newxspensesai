@@ -29,7 +29,7 @@ function builder(table: string) {
     if (op === 'insert' && Array.isArray(payload)) {
       // Batch insert (history-first change records): one row per element; returns the inserted rows.
       if (table === 'tag_activity_log' && faults.activityLog) return { data: null, error: { message: 'log down' } };
-      const inserted = (payload as unknown as Row[]).map(one => ({ id: `${table}-${rows().length + 1}`, ...one })).map(r => { rows().push(r); return r; });
+      const inserted = (payload as unknown as Row[]).map(one => { const r = { id: `${table}-${rows().length + 1}`, ...one }; rows().push(r); return r; });
       return { data: inserted, error: null };
     }
     if (op === 'insert') {
@@ -185,7 +185,7 @@ describe('Safeguard 5 (a) — a rule changes existing transactions only when the
     // Reversibility: one record per changed transaction with its value before the change.
     expect(history().map(h => [h.transaction_id, h.previous_category, h.new_category]).sort())
       .toEqual([['ar5-ai', 'Food & Dining', 'Shopping'], ['ar5-gap', 'Uncategorized', 'Shopping']]);
-    expect(history().every(h => /Before this change \(receipt msg_ar5_0001\); reversible/.test(String(h.change_note)))).toBe(true);
+    expect(history().every(h => /Before this change \(receipt msg_ar5_0001; prev_source=(ai|none)\); reversible/.test(String(h.change_note)))).toBe(true);
     // The records are enough to put every row back exactly.
     for (const h of history()) t(String(h.transaction_id)).category = h.previous_category;
     expect([t('ar5-gap').category, t('ar5-ai').category]).toEqual(['Uncategorized', 'Food & Dining']);

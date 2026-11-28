@@ -26,7 +26,7 @@ import {
 } from './_shared/conversation-platform.js';
 import { resolveCategoryRequest } from './_shared/tagCategories.js';
 import { TAG_SINGLE_ACTION, UUID_RE, loadOwnedTransaction, buildSingleProposal, catLabel } from './_shared/tagSingleTransaction.js';
-import { TAG_PROPOSAL_ACTIONS, TAG_RULE_ACTION, TAG_SUGGESTIONS_ACTION, sameProposalSubject, executeActionProposal, buildActionProposal, buildImportSuggestionsProposal, type ProposalSubject, type TagActivityEntry, toActivityRow, TAG_BULK_ACTION } from './_shared/tagProposals.js';
+import { TAG_PROPOSAL_ACTIONS, TAG_RULE_ACTION, TAG_SUGGESTIONS_ACTION, sameProposalSubject, executeActionProposal, buildActionProposal, buildImportSuggestionsProposal, type ProposalSubject, type TagActivityEntry, toActivityRow, TAG_BULK_ACTION, TAG_REVERT_ACTION, buildRevertProposal } from './_shared/tagProposals.js';
 import { isAutoWritable, AUTO_UPDATE_CATEGORY_FILTER, AUTO_UPDATE_SOURCE_FILTER } from './_shared/categorySource.js';
 
 const CORS = {
@@ -211,7 +211,7 @@ const sameSubject = (a: ActionReceipt['subject'] | undefined, b: Subject) => !!a
 async function handleConversationalAction(
   supabase: TagSupabase,
   userId: string,
-  intent: 'preview' | 'commit' | 'cancel_proposal' | 'preview_single' | 'commit_single' | 'commit_proposal' | 'propose_import_suggestions' | 'propose_bulk_move',
+  intent: 'preview' | 'commit' | 'cancel_proposal' | 'preview_single' | 'commit_single' | 'commit_proposal' | 'propose_import_suggestions' | 'propose_bulk_move' | 'propose_revert',
   convo: ConversationFields,
   ctx: {
     subject: Subject | null; importId?: string | null; affectedIds?: unknown; parsedTarget?: { category: string; subcategory: string | null };
@@ -225,6 +225,8 @@ async function handleConversationalAction(
     suggestions?: { importId: string };
     /** Owner safeguard 5: a customer button "move every X to Y" — the same signed bulk-move proposal. */
     bulkMove?: { fromCategory: string; toCategory: string };
+    /** Integrity revert_correction: undo the confirmed change with this receipt. */
+    revert?: { receiptRef: string };
   },
 ) {
   const isSingle = intent === 'preview_single' || intent === 'commit_single';
@@ -234,7 +236,8 @@ async function handleConversationalAction(
       : intent === 'preview' && ctx.typed ? TAG_RULE_ACTION
         : intent === 'propose_import_suggestions' ? TAG_SUGGESTIONS_ACTION
           : intent === 'propose_bulk_move' ? TAG_BULK_ACTION
-            : TAG_ACTION;
+            : intent === 'propose_revert' ? TAG_REVERT_ACTION
+              : TAG_ACTION;
   // 1. The customer's own Tag conversation.
   let sessionId: string | null = null;
   try {
@@ -452,6 +455,18 @@ async function handleConversationalAction(
       receipt = { ...base, state: 'failed', reason: outcome.reason };
       legacy = { ok: false, error: outcome.reason };
     }
+  } else if (intent === 'propose_revert' && ctx.revert) {
+    // Integrity revert_correction (non-migration): a signed proposal bound to the original receipt;
+    // only rows still exactly as that change left them; the undo is recorded first and reversible.
+    const outcome = await buildRevertProposal(supabase, userId, ctx.revert.receiptRef);
+    reply = outcome.reply;
+    if (outcome.state === 'proposed') {
+      receipt = { ...base, subject: outcome.subject, state: 'proposed', result: { matchCount: Number(outcome.subject.affected ?? 0) } };
+      legacy = { ok: true, matchCount: Number(outcome.subject.affected ?? 0), proposal: { kind: 'action', action: outcome.action, subject: outcome.subject } };
+    } else {
+      receipt = { ...base, state: 'failed', reason: outcome.reason };
+      legacy = { ok: false, error: outcome.reason };
+    }
   } else if (intent === 'propose_bulk_move' && ctx.bulkMove) {
     // Owner safeguard 5: a customer button that moves every transaction in one category to another is
     // the SAME signed bulk-move proposal as Tag's: exact count stated, protected rows kept, nothing
@@ -665,6 +680,14 @@ export const handler: Handler = async (event) => {
     const importIdIn = typeof body.importId === 'string' ? body.importId.trim() : '';
     if (!importIdIn) return err('Missing importId');
     return handleConversationalAction(supabase, userId, 'propose_import_suggestions', conversation, { subject: null, suggestions: { importId: importIdIn } });
+  }
+
+  // ── Integrity revert_correction: undo a confirmed change (by its receipt), as a signed proposal ──
+  if (intent === 'propose_revert') {
+    if (!conversation) return err('propose_revert requires conversation');
+    const receiptRef = typeof body.receiptRef === 'string' ? body.receiptRef.trim().slice(0, 80) : '';
+    if (!receiptRef) return err('Missing receiptRef');
+    return handleConversationalAction(supabase, userId, 'propose_revert', conversation, { subject: null, revert: { receiptRef } });
   }
 
   // ── Owner safeguard 5: "move every X to Y" from a customer button, as a signed proposal ──

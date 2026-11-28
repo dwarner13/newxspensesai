@@ -31,7 +31,9 @@ export const TAG_BULK_ACTION = 'bulk_move_category';
 export const TAG_RENAME_ACTION = 'rename_merchant';
 /** Owner GO 2026-11-25: "Apply suggestions" after an import is a confirmed bulk change. */
 export const TAG_SUGGESTIONS_ACTION = 'apply_import_suggestions';
-export const TAG_PROPOSAL_ACTIONS: ReadonlyArray<string> = [TAG_RULE_ACTION, TAG_BULK_ACTION, TAG_RENAME_ACTION, TAG_SUGGESTIONS_ACTION];
+/** Integrity Engine revert_correction (non-migration; owner GO 2026-11-27): undo one confirmed Tag change. */
+export const TAG_REVERT_ACTION = 'revert_tag_change';
+export const TAG_PROPOSAL_ACTIONS: ReadonlyArray<string> = [TAG_RULE_ACTION, TAG_BULK_ACTION, TAG_RENAME_ACTION, TAG_SUGGESTIONS_ACTION, TAG_REVERT_ACTION];
 
 /** Tool name (tag-copilot) → action name (receipt). */
 export const TOOL_TO_ACTION: Readonly<Record<string, string>> = {
@@ -117,6 +119,8 @@ export type ActionExecutionOutcome = {
 
 export type RowChange = {
   transaction_id: string;
+  /** category_source before the change (restored by an undo); null when unknown. */
+  previous_source?: string | null;
   previous_category: string | null;
   previous_subcategory: string | null;
   new_category: string;
@@ -136,7 +140,7 @@ export function scopeFingerprint(ids: ReadonlyArray<string>): string {
 }
 
 interface ScopeRow { id: string; merchant_name?: string | null; category?: string | null; subcategory?: string | null; category_source?: string | null }
-interface Scope { matched: number; eligible: string[]; kept: number; complete: boolean; previous: Map<string, { category: string | null; subcategory: string | null }> }
+interface Scope { matched: number; eligible: string[]; kept: number; complete: boolean; previous: Map<string, { category: string | null; subcategory: string | null; source?: string | null }> }
 
 type Params =
   | { action: typeof TAG_RULE_ACTION; merchantPattern: string; targetCategory: string; targetSubcategory: string | null; applyToExisting: boolean; exact?: boolean }
@@ -157,7 +161,7 @@ async function readScope(sb: SupabaseClient, userId: string, p: Params): Promise
   let kept = 0;
   const eligible: string[] = [];
   const previous: Scope['previous'] = new Map();
-  for (const r of rows) previous.set(String(r.id), { category: r.category ?? null, subcategory: r.subcategory ?? null });
+  for (const r of rows) previous.set(String(r.id), { category: r.category ?? null, subcategory: r.subcategory ?? null, source: r.category_source ?? null });
   for (const r of rows) {
     if (p.action === TAG_RENAME_ACTION) {
       // A rename changes the display name only (never a category): every matching row is in scope.
@@ -363,7 +367,7 @@ async function historyFirstUpdate(
     const rows = chunk.map(id => {
       const c = describe(id);
       return toActivityRow(userId, {
-        change_source: `${history.action}.row`, change_note: `Before this change (receipt ${history.receiptRef ?? 'unknown'}); reversible`,
+        change_source: `${history.action}.row`, change_note: `Before this change (receipt ${history.receiptRef ?? 'unknown'}; prev_source=${c.previous_source ?? 'none'}); reversible`,
         merchant_name: null, transaction_id: id,
         previous_category: c.previous_category, previous_subcategory: c.previous_subcategory,
         new_category: c.new_category, new_subcategory: c.new_subcategory,
@@ -395,12 +399,124 @@ async function historyFirstUpdate(
   return { count, ids: done, error: false, historyFailed: false, voidFailed };
 }
 
+/** Sources Tag itself writes on a confirmed change (an undo only touches rows Tag still owns). */
+const TAG_WRITTEN_SOURCES = new Set(['tag_chat', 'tag_rule']);
+const RECEIPT_REF = /^[A-Za-z0-9_-]{3,80}$/;
+type RevertRecord = { transaction_id: string; previous_category: string | null; previous_subcategory: string | null; previous_source: string | null; new_category: string | null; new_subcategory: string | null; current_source?: string | null };
+type RevertScope = { complete: boolean; eligible: RevertRecord[]; kept: number; total: number };
+
+/** The rows a confirmed change (by its receipt) moved, still exactly as Tag left them. */
+async function readRevertScope(sb: SupabaseClient, userId: string, receiptRef: string): Promise<RevertScope> {
+  const hist = await pagedSelectAll<{ id: string; transaction_id: string | null; change_source: string | null; change_note: string | null; previous_category: string | null; previous_subcategory: string | null; new_category: string | null; new_subcategory: string | null }>(() =>
+    sb.from('tag_activity_log')
+      .select('id, transaction_id, change_source, change_note, previous_category, previous_subcategory, new_category, new_subcategory')
+      .eq('user_id', userId)
+      .like('change_note', `%(receipt ${receiptRef};%`)
+      .order('id', { ascending: true }) as unknown as PagedQuery);
+  if (hist.error || !hist.complete) return { complete: false, eligible: [], kept: 0, total: 0 };
+  const recs = new Map<string, RevertRecord>();
+  for (const h of hist.rows) {
+    const src = String(h.change_source ?? '');
+    if (!h.transaction_id || !src.endsWith('.row') || src === 'user_edit.row' || src.startsWith(`${TAG_REVERT_ACTION}.`)) continue;
+    const ps = /prev_source=([^);\s]+)/.exec(String(h.change_note ?? ''));
+    recs.set(String(h.transaction_id), {
+      transaction_id: String(h.transaction_id), previous_category: h.previous_category, previous_subcategory: h.previous_subcategory,
+      previous_source: ps && ps[1] !== 'none' ? ps[1] : null, new_category: h.new_category, new_subcategory: h.new_subcategory,
+    });
+  }
+  const ids = [...recs.keys()];
+  if (ids.length === 0) return { complete: true, eligible: [], kept: 0, total: 0 };
+  const current = new Map<string, { category: string | null; subcategory: string | null; category_source: string | null }>();
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const { data, error } = await sb.from('transactions').select('id, category, subcategory, category_source').eq('user_id', userId).in('id', ids.slice(i, i + CHUNK));
+    if (error) return { complete: false, eligible: [], kept: 0, total: 0 };
+    for (const r of (data ?? []) as Array<{ id: unknown; category: string | null; subcategory: string | null; category_source: string | null }>) current.set(String(r.id), r);
+  }
+  const eligible: RevertRecord[] = [];
+  let kept = 0;
+  for (const rec of recs.values()) {
+    const cur = current.get(rec.transaction_id);
+    // Only rows still exactly as the confirmed change left them, and still Tag's (not edited since).
+    const untouched = cur && cur.category === rec.new_category && (cur.subcategory ?? null) === (rec.new_subcategory ?? null) && TAG_WRITTEN_SOURCES.has(String(cur.category_source ?? ''));
+    if (untouched) eligible.push({ ...rec, current_source: cur!.category_source ?? null }); else kept++;
+  }
+  eligible.sort((a, b) => a.transaction_id.localeCompare(b.transaction_id));
+  return { complete: true, eligible, kept, total: recs.size };
+}
+
+export async function buildRevertProposal(sb: SupabaseClient, userId: string, receiptRef: string): Promise<ActionProposalOutcome> {
+  const action = TAG_REVERT_ACTION;
+  if (!RECEIPT_REF.test(receiptRef)) return failed(action, 'invalid_receipt', "I couldn't find that change, so nothing has changed.");
+  try {
+    const scope = await readRevertScope(sb, userId, receiptRef);
+    if (!scope.complete) return failed(action, 'scope_incomplete', INCOMPLETE);
+    if (scope.total === 0) return failed(action, 'nothing_to_undo', "I couldn't find a recorded change for that confirmation, so there's nothing to undo.");
+    if (scope.eligible.length === 0) return failed(action, 'nothing_to_undo', `All ${plural(scope.total, 'transaction')} from that change have been changed again since, so I'll leave them as they are.`);
+    const keptLine = scope.kept > 0 ? ` ${plural(scope.kept, 'transaction')} changed again since will stay as they are.` : '';
+    return {
+      state: 'proposed', action, matched: scope.eligible.length,
+      reply: `Undo that change for **${scope.eligible.length}** ${scope.eligible.length === 1 ? 'transaction' : 'transactions'}, putting back the categories they had before?${keptLine} Say yes to confirm.`,
+      subject: { receiptRef, affected: scope.eligible.length, fingerprint: scopeFingerprint(scope.eligible.map(e => e.transaction_id)) },
+    };
+  } catch {
+    return failed(action, 'preview_error', 'Something went wrong checking that change, so nothing has changed. Try again?');
+  }
+}
+
+async function executeRevert(sb: SupabaseClient, userId: string, subject: ProposalSubject, hist: HistoryContext): Promise<ActionExecutionOutcome> {
+  const action = TAG_REVERT_ACTION;
+  const receiptRef = typeof subject.receiptRef === 'string' ? subject.receiptRef : '';
+  if (!RECEIPT_REF.test(receiptRef)) return { state: 'failed', action, reason: 'invalid_proposal', count: 0, reply: "I couldn't read that proposal, so nothing has changed." };
+  const scope = await readRevertScope(sb, userId, receiptRef);
+  if (!scope.complete) return { state: 'failed', action, reason: 'scope_incomplete', count: 0, reply: INCOMPLETE.replace("haven't proposed anything", "haven't changed anything") };
+  if (scope.eligible.length !== Number(subject.affected) || scopeFingerprint(scope.eligible.map(e => e.transaction_id)) !== subject.fingerprint) {
+    return { state: 'failed', action, reason: 'stale', count: 0, reply: 'Those transactions changed since I proposed the undo, so I didn\'t change anything. Want me to check again?' };
+  }
+  let count = 0;
+  const changes: RowChange[] = [];
+  for (const rec of scope.eligible) {
+    // History first (Part 2 §9): the undo is itself recorded before it happens.
+    const { data: written, error: histErr } = await sb.from('tag_activity_log').insert(toActivityRow(userId, {
+      change_source: `${action}.row`, change_note: `Undo of receipt ${receiptRef} (receipt ${hist.receiptRef ?? 'unknown'}; prev_source=${rec.current_source ?? 'none'}); reversible`,
+      merchant_name: null, transaction_id: rec.transaction_id,
+      previous_category: rec.new_category, previous_subcategory: rec.new_subcategory, new_category: rec.previous_category, new_subcategory: rec.previous_subcategory,
+    })).select('id').maybeSingle();
+    const histId = !histErr && written && (written as { id?: unknown }).id !== undefined ? String((written as { id: unknown }).id) : null;
+    if (!histId) {
+      return count === 0
+        ? { state: 'failed', action, reason: 'history_not_saved', count: 0, reply: HISTORY_FAILED_REPLY }
+        : { state: 'failed', action, reason: 'partial', count, changes, reply: `I undid ${count} of ${scope.eligible.length} before I couldn't save the record of the rest, so I stopped.` };
+    }
+    let q = sb.from('transactions').update({
+      category: rec.previous_category, subcategory: rec.previous_subcategory, category_source: rec.previous_source ?? 'tag_revert', updated_at: new Date().toISOString(),
+    }).eq('id', rec.transaction_id).eq('user_id', userId);
+    // Re-checked in the write: only if the row is still exactly as the confirmed change left it.
+    q = rec.new_category === null ? q.is('category', null) : q.eq('category', rec.new_category);
+    q = q.in('category_source', [...TAG_WRITTEN_SOURCES]);
+    const { data, error } = await q.select('id');
+    const ok = !error && Array.isArray(data) && data.length === 1;
+    if (!ok) {
+      await sb.from('tag_activity_log').update({ change_source: `${action}.row.void`, change_note: 'Not applied (row unchanged); kept for the record' }).eq('id', histId).eq('user_id', userId);
+      continue;
+    }
+    count++;
+    changes.push({ transaction_id: rec.transaction_id, previous_category: rec.new_category, previous_subcategory: rec.new_subcategory, new_category: String(rec.previous_category ?? ''), new_subcategory: rec.previous_subcategory });
+  }
+  return {
+    state: 'completed', action, count, changes,
+    reply: count === scope.eligible.length
+      ? `Done — undid that change for **${count}** ${count === 1 ? 'transaction' : 'transactions'}; they have their earlier categories again.`
+      : `Undid that change for **${count}** of ${scope.eligible.length} transactions; the rest changed in the meantime and were left as they are.`,
+    log: { change_source: action, merchant_name: null, previous_category: null, new_category: null, change_note: `Undid receipt ${receiptRef} for ${count} transactions (customer confirmed)` },
+  };
+}
+
 const HISTORY_FAILED_REPLY = "I couldn't save the record of this change, so I didn't change anything. Please try again.";
 
 function rowChanges(ids: ReadonlyArray<string>, previous: Scope['previous'], category: string, subcategory: string | null, keepSub: boolean): RowChange[] {
   return ids.map(id => {
-    const prev = previous.get(id) ?? { category: null, subcategory: null };
-    return { transaction_id: id, previous_category: prev.category, previous_subcategory: prev.subcategory, new_category: category, new_subcategory: keepSub ? prev.subcategory : subcategory };
+    const prev = previous.get(id) ?? { category: null, subcategory: null, source: null };
+    return { transaction_id: id, previous_category: prev.category, previous_subcategory: prev.subcategory, previous_source: prev.source ?? null, new_category: category, new_subcategory: keepSub ? prev.subcategory : subcategory };
   });
 }
 
@@ -438,6 +554,11 @@ export async function executeActionProposal(
 ): Promise<ActionExecutionOutcome> {
   const now = new Date().toISOString();
   const hist: HistoryContext = history ?? { action, receiptRef: null };
+  if (action === TAG_REVERT_ACTION) {
+    try { return await executeRevert(sb, userId, subject, hist); } catch {
+      return { state: 'failed', action, reason: 'commit_error', count: 0, reply: "I couldn't make that change, so nothing was changed. Please try again." };
+    }
+  }
   if (action === TAG_SUGGESTIONS_ACTION) {
     const importId = typeof subject.importId === 'string' ? subject.importId : '';
     if (!importId) return { state: 'failed', action, reason: 'invalid_proposal', count: 0, reply: "I couldn't read that proposal, so nothing has changed." };
