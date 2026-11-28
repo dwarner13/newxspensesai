@@ -7,7 +7,7 @@
  *   · TAX_SECTIONS (possible business expenses, needs review only).
  * Contract: Desktop/xspensesai-security-evidence/FST2_SUMMARY_2_CONTRACT.md.
  */
-import { buildPeriodAggregate, type AggregateRow, type PeriodAggregate } from '../../../src/shared/period-aggregate';
+import { buildPeriodAggregate, type AggregateRow, type PeriodAggregate, type AggregateFetchCompleteness } from '../../../src/shared/period-aggregate';
 import { buildStatementBreakdown } from '../../../src/shared/statement-breakdown';
 import { toBreakdownOutput } from '../../../src/agent/tools/impl/cash_flow_summary';
 import type { StatementCoverage } from '../../../src/shared/statement-coverage';
@@ -85,6 +85,32 @@ function labelsOf(agg: PeriodAggregate) {
     refunds: money(agg.confirmed.cents.refunds, agg.confirmed.counts.refunds),
     refundsSuggested: money(c.refunds - agg.confirmed.cents.refunds, n.refunds - agg.confirmed.counts.refunds),
     unconfirmedMoneyIn: money(c.unconfirmedInflow, n.unconfirmedInflow),
+  };
+}
+
+/**
+ * Deposits / Withdrawals / Net for one import's STAGED rows, before commit (shared import approval
+ * plan §8.8: the approval card shows the statement's totals before the customer approves).
+ * Same engine and the same labels as perStatement, so the figure the card shows equals the figure
+ * served after commit for the same rows. Only direction-based totals are served: categories aren't
+ * confirmed before import, so Actual Income / Spending / Refunds are deliberately absent here.
+ * `rows` must be read server-side from the database (never posted by the browser).
+ */
+export function stagedStatementTotals(rows: ReadonlyArray<AggregateRow>, fetch: AggregateFetchCompleteness) {
+  // AI Arch: the caller's read completeness (e.g. pagedSelectAll) — staged rows can exceed the 1,000-row
+  // cap, and a truncated read must never be shown as the statement's totals.
+  const agg = buildPeriodAggregate(rows, { fetch });
+  const l = labelsOf(agg);
+  const ex = agg.completeness.excluded;
+  const excluded = ex.missingAmount + ex.missingDate + ex.unclassifiedType;
+  return {
+    deposits: l.deposits, withdrawals: l.withdrawals, netCashFlow: l.netCashFlow,
+    labels: { deposits: SUMMARY_WORDING.labels.deposits, withdrawals: SUMMARY_WORDING.labels.withdrawals, netCashFlow: SUMMARY_WORDING.labels.netCashFlow },
+    count: agg.counts.included,
+    // Every staged row must be counted; otherwise the card must not show these as the statement's totals.
+    complete: fetch.complete === true && fetch.truncated !== true && excluded === 0,
+    readComplete: fetch.complete === true && fetch.truncated !== true,
+    excluded,
   };
 }
 
