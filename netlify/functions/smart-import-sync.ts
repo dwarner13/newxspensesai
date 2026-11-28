@@ -1632,6 +1632,7 @@ export const handler: Handler = async (event) => {
           const inputs = await refreshSealIfRowsChanged(sb, loaded.inputs, importId, userId);
           const readiness = evaluateReadinessFromInputs({
             extractedData: inputs.extractedData, sbd: inputs.importRow.statement_breakdown_json, stagedRows: inputs.stagedRows, importId, userId,
+            documentId: inputs.importRow.document_id,
           });
           importReadiness[importId] = readiness;
           const { data: fresh } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();

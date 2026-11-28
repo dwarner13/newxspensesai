@@ -60,7 +60,7 @@ export const handler: Handler = async (event) => {
   const { importRow, extractedData, stagedRows } = loaded.inputs;
   if (importRow.status === 'committed') return reply(200, { ok: true, error: 'already_committed', importId });
 
-  const readiness = evaluateReadinessFromInputs({ extractedData, sbd: importRow.statement_breakdown_json, stagedRows, importId, userId });
+  const readiness = evaluateReadinessFromInputs({ extractedData, sbd: importRow.statement_breakdown_json, stagedRows, importId, userId, documentId: importRow.document_id });
   if (readiness.evaluationId !== evaluationId || readiness.rowsFingerprint !== fingerprint) {
     return reply(409, { ok: false, error: 'approval_stale', importId, readiness });
   }

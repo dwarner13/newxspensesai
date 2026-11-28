@@ -163,7 +163,7 @@ describe('normalize-transactions uses the detection', () => {
     const path = await import('path');
     const src = fs.readFileSync(path.join(__dirname, '../normalize-transactions.ts'), 'utf8');
     expect(src).toMatch(/const statementCurrency = detectStatementCurrency\(guardedOcrInputText\);/);
-    expect(src).toMatch(/statement_breakdown_json: \{ \.\.\.existingSbdCur, statementCurrency \}/);
+    expect(src).toMatch(/const currencyPayload = \{ \.\.\.existingSbdCur, statementCurrency \};[\s\S]*statement_breakdown_json: currencyPayload/);
     expect(src).not.toMatch(/currency: 'CAD'/);
     expect(src).not.toMatch(/\|\| 'CAD',/);
   });

@@ -206,7 +206,7 @@ async function commitAsCustomer(importId: string) {
   const loaded = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
   if (loaded.ok) {
     const r = readinessLib.evaluateReadinessFromInputs({
-      extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId, userId: USER_A,
+      extractedData: loaded.inputs.extractedData, sbd: loaded.inputs.importRow.statement_breakdown_json, stagedRows: loaded.inputs.stagedRows, importId, userId: USER_A, documentId: loaded.inputs.importRow.document_id,
     });
     await invoke(approveStatement.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId, evaluationId: r.evaluationId, rowsFingerprint: r.rowsFingerprint });
   }
@@ -325,7 +325,9 @@ describe('commit-import — ownership', () => {
 
   it('complete coverage (every page read) commits as before', async () => {
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
-    doc.extracted_data = { pageCoverage: { pagesTotal: 3, pagesRead: 3, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read' } };
+    const cov = { pagesTotal: 3, pagesRead: 3, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read' };
+    // Signed by the OCR worker when it records it (owner decision 3); unsigned coverage is never trusted.
+    doc.extracted_data = { pageCoverage: cov, pageCoverageSig: readinessLib.signPageCoverage(DOC_A, USER_A, cov) };
     const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
@@ -534,7 +536,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     const l = await readinessLib.loadReadinessInputs(fakeClient as any, importId, USER_A);
     if (!l.ok) throw new Error('setup');
-    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId, userId: USER_A });
+    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId, userId: USER_A, documentId: l.inputs.importRow.document_id });
   }
   const setReady = async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); await sealAsServer(IMP_A); };
 
@@ -704,6 +706,62 @@ describe('shared import approval: one signed customer approval per statement (ow
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     if (l.ok) await readinessLib.refreshSealIfRowsChanged(fakeClient as any, l.inputs, IMP_A, USER_A);
     expect((await current()).reason).toBe('evidence_unverified');
+  });
+
+  // AI Architecture HQ + Prime HQ seal reviews: the WRITER seals only what it wrote, from text it wrote.
+  it('evidence rewritten between the writer\'s writes and the seal is NOT sealed (held)', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    const whatTheWriterWrote = readinessLib.pickEvidence(READY);
+    imp.statement_breakdown_json.printedTotalsSources = { ocr_text: { totalDeducted: 1, totalAdded: 1, source: 'universal_text_reader' } }; // browser rewrite
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const r = await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize', whatTheWriterWrote);
+    expect(r).toBe('evidence_mismatch');
+    expect(imp.statement_breakdown_json.evidenceSeal).toBeUndefined();
+    expect((await current()).reason).toBe('evidence_unverified');
+  });
+
+  it('page coverage rewritten after the OCR worker signed it → never trusted (held, and never sealed)', async () => {
+    await setReady();
+    const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+    const cov = { pagesTotal: 3, pagesRead: 1, incomplete: true, reason: 'page_cap' };
+    doc.extracted_data = { pageCoverage: cov, pageCoverageSig: readinessLib.signPageCoverage(DOC_A, USER_A, cov) };
+    await sealAsServer(IMP_A);
+    doc.extracted_data = { ...doc.extracted_data, pageCoverage: { ...cov, pagesRead: 3, incomplete: false } }; // browser rewrite
+    expect((await current()).reason).toBe('evidence_unverified');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('coverage_unsigned');
+  });
+
+  it('document text: only the text the OCR worker signed is trusted; any edit after OCR is not', () => {
+    const text = ['Statement period 2026-03-01 to 2026-03-31', 'Total withdrawals 12.50', 'Total deposits 300.00'].join('\n');
+    const sig = readinessLib.signDocumentText(DOC_A, USER_A, text);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, { textSig: sig })).toBe(true);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text.replace('12.50', '99.00'), { textSig: sig })).toBe(false);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_B, text, { textSig: sig })).toBe(false); // another customer
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, {})).toBe(false); // unsigned
+  });
+
+  it('normalize seals only from trusted text: request text only from an internal job, stored text only when OCR-signed', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, '..', 'normalize-transactions.ts'), 'utf8');
+    expect(src).toMatch(/let documentTextTrusted = transientTextPathActive\s*\?\s*options\?\.callerVia === 'job_token'\s*:\s*documentTextVerified\(/);
+    expect(src).toMatch(/const sealed = !documentTextTrusted\s*\?\s*'document_text_unsigned'\s*:\s*await writeEvidenceSeal\(sb, String\(importRecord\.id\), userIdText, 'normalize', evidenceWritten\)/);
+    expect(src).toMatch(/callerVia: authz\.via/);
+    expect(src).toMatch(/for \(const k of EVIDENCE_SBD_KEYS\) delete resetSbd\[k\];/);
+  });
+
+  it('balances the CUSTOMER typed in (attestedBalances) never make a statement approvable', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { attestedBalances: { openingBalance: 100, closingBalance: 387.5, attestedBy: 'customer' } };
+    await sealAsServer(IMP_A);
+    const c = await current();
+    expect(c).toMatchObject({ state: 'limited' });
+    expect(c.evidence.held?.code).toBe('customer_attested_balances');
+    const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    expect(a.json.error).toBe('not_approvable');
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(db.transactions).toHaveLength(0);
   });
 
   it('the evaluation the card shows equals the commit gate\'s decision on the same inputs', async () => {

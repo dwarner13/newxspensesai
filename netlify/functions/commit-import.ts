@@ -1353,7 +1353,12 @@ export const handler: Handler = async (event, context) => {
         return { statusCode: 503, headers, body: JSON.stringify({ ok: false, error: 'approval_check_unavailable', retryable: true, importId }) };
       }
       const apprSbd = (apprImport?.statement_breakdown_json || {}) as Record<string, unknown>;
-      const readiness = evaluateReadinessFromInputs({ extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText });
+      const readiness = evaluateReadinessFromInputs({ extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText, documentId: documentId ? String(documentId) : null });
+      const LEGACY_GATE_HOLDS = new Set(['pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals', 'rows_outside_period', 'invalid_statement_totals', 'sbd_read_failed', 'no_staged_rows']);
+      if (readiness.state !== 'ready' && readiness.reason !== 'evidence_unverified' && !LEGACY_GATE_HOLDS.has(readiness.reason) && readiness.evidence.held?.code !== 'no_statement_totals') {
+        console.warn('[CommitImport][Approval] HELD — not approvable', { importId, code: readiness.evidence.held?.code });
+        return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: readiness.evidence.held?.code || 'not_approvable', importId, status: 'parsed_unreconciled', readiness }) };
+      }
       if (readiness.reason === 'evidence_unverified') {
         // Owner decision 3: missing / invalid / modified / stale evidence is never committed. The legacy
         // gate below does not know about the seal, so this hold is returned here.
