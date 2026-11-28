@@ -11,6 +11,7 @@
  * The browser never decides readiness, never retries an approval on its own and never sends rows:
  * every result below is the server's.
  */
+import type { HoldSentence } from '@/shared/importHoldSentences';
 
 export type ReadinessState = 'ready' | 'limited' | 'held';
 export type ReadinessVerification = 'independent' | 'same_source' | 'limited' | 'failed' | null;
@@ -49,12 +50,18 @@ export interface ImportReadiness {
 export type TagStatus = 'finished' | 'pending' | 'incomplete' | 'failed' | 'timeout' | 'not_started';
 export interface PostCommit { tag?: { status: TagStatus; updated?: number | null; total?: number | null } | null }
 
+/** The server's hold sentence and action (src/shared/importHoldSentences, Attachments HQ a7fc2bbf). */
+export type { HoldSentence, HoldAction } from '@/shared/importHoldSentences';
+
 export interface ReadinessItem {
   importId: string;
   status: string;
   readiness: ImportReadiness;
   approvedCurrent: boolean;
   postCommit?: PostCommit | null;
+  /** Served per item: the hold's customer sentence and action, or null when not held. Never mapped here. */
+  hold?: HoldSentence | null;
+  originalWithinRetention?: boolean;
 }
 
 const FN = '/.netlify/functions';
@@ -155,6 +162,38 @@ export async function commitApproved(importId: string, token: string): Promise<C
     if (res.status === 409 && b.error === 'approval_required') return { kind: 'approval_required' };
     if (res.status === 409 && (b.error === 'approval_stale' || b.error === 'not_approvable')) return { kind: 'stale', readiness: b.readiness as ImportReadiness | undefined };
     if (res.status === 422) return { kind: 'held', code: String(b.error || 'not_approvable'), readiness: b.readiness as ImportReadiness | undefined };
+    if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
+    return { kind: 'error', code: String(b.error || res.status) };
+  } catch { return { kind: 'unavailable', retryable: true }; }
+}
+
+export type RereadResult =
+  | { kind: 'started' }
+  /** The server's message: the original is gone or the daily limit is reached; upload again instead. */
+  | { kind: 'upload_again'; message: string | null }
+  | { kind: 'limit'; message: string | null }
+  | { kind: 'in_progress' }
+  | { kind: 'not_needed' }
+  | { kind: 'already_committed' }
+  | { kind: 'unavailable'; retryable: boolean }
+  | { kind: 'error'; code: string };
+
+/** Customer-initiated re-read of a held statement (reread-statement, Attachments HQ 040d3482). */
+export async function rereadStatement(importId: string, token: string): Promise<RereadResult> {
+  try {
+    const res = await fetch(`${FN}/reread-statement`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth(token) },
+      body: JSON.stringify({ importId }),
+    });
+    const b = await body(res);
+    const message = typeof b.message === 'string' ? b.message : null;
+    if (res.status === 202 || (res.ok && b.started === true)) return { kind: 'started' };
+    if (res.status === 410) return { kind: 'upload_again', message };
+    if (res.status === 429) return { kind: 'limit', message };
+    if (res.status === 409 && b.error === 'reread_in_progress') return { kind: 'in_progress' };
+    if (res.status === 409 && b.error === 'reread_not_needed') return { kind: 'not_needed' };
+    if (res.status === 409 && b.error === 'already_committed') return { kind: 'already_committed' };
     if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
     return { kind: 'error', code: String(b.error || res.status) };
   } catch { return { kind: 'unavailable', retryable: true }; }

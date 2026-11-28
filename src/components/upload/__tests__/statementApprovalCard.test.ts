@@ -1,0 +1,71 @@
+/**
+ * Owner GO (direct to UI/UX, 2026-11-28): the shared approval card. Everything it says comes from the
+ * server or the shared vocabularies; approval is one explicit customer action.
+ */
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as path from 'path';
+import { CARD_TEXT } from '../StatementApprovalCard';
+import { containsBannedVerificationWord } from '@/shared/verificationWording';
+import { holdSentence, HOLD_CODES } from '@/shared/importHoldSentences';
+import { rereadStatement } from '@/lib/importApproval';
+
+const card = fs.readFileSync(path.resolve(__dirname, '../StatementApprovalCard.tsx'), 'utf8');
+
+describe('approval card wording', () => {
+  it('contains no banned verification words', () => {
+    const texts = Object.values(CARD_TEXT).map(v => (typeof v === 'function' ? v(3) : v));
+    for (const t of texts) expect(containsBannedVerificationWord(t)).toBe(false);
+  });
+  it('takes the verification headline from the shared vocabulary, from the server state', () => {
+    expect(card).toMatch(/verificationHeadline\(\{ state: readiness\.state, verification: readiness\.verification \}\)/);
+  });
+  it('shows a hold only as served (no code mapping, no own hold copy)', () => {
+    expect(card).toMatch(/shownHold\.sentence/);
+    expect(card).not.toMatch(/pages_not_read|currency_not_supported|evidence_unverified/);
+  });
+  it('the fallback upload-again label equals the server label', () => {
+    const served = HOLD_CODES.map(c => holdSentence(c, null, { originalWithinRetention: false })).find(h => h.action === 'upload_again');
+    expect(served?.actionLabel).toBe('Upload this statement again');
+    expect(card).toContain('>Upload this statement again</button>');
+  });
+  it('approves only on an explicit click, then commits; never retries the approval itself', () => {
+    expect(card).toMatch(/onClick=\{\(\) => \{ void approve\(\); \}\}/);
+    expect((card.match(/approveStatement\(/g) || []).length).toBe(1);
+    expect(card).toMatch(/if \(a\.kind === "approved"\) \{ await commit\(\); return; \}/);
+  });
+  it('a limited statement needs the acknowledgement before Approve is enabled', () => {
+    expect(card).toMatch(/\(!limited \|\| acknowledged\)/);
+    expect(card).toMatch(/acknowledgement: LIMITED_VERIFICATION\.acknowledgementValue/);
+  });
+  it('held statements never show Approve', () => {
+    expect(card).toMatch(/const canApprove = !held && !imported/);
+  });
+  it('follows Tag at most MAX_TAG_FOLLOW_UPS times, then the plan\'s line', () => {
+    expect(card).toMatch(/for \(let i = 0; i < MAX_TAG_FOLLOW_UPS; i\+\+\)/);
+    expect(CARD_TEXT.tagStillCategorizing).toBe('Tag is still categorizing; this continues next time you open the statement');
+  });
+  it('totals only when served complete with every page read', () => {
+    expect(card).toMatch(/const totals = displayableStagedTotals\(readiness\);/);
+  });
+});
+
+describe('re-read client', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const respond = (status: number, body: unknown) =>
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status })));
+  it('maps every server answer', async () => {
+    respond(202, { ok: true, started: true });
+    expect((await rereadStatement('i1', 't')).kind).toBe('started');
+    respond(410, { error: 'original_expired', action: 'upload_again', message: 'The original is no longer stored.' });
+    expect(await rereadStatement('i1', 't')).toEqual({ kind: 'upload_again', message: 'The original is no longer stored.' });
+    respond(429, { error: 'reread_limit', limit: 3, message: 'Limit reached.' });
+    expect((await rereadStatement('i1', 't')).kind).toBe('limit');
+    respond(409, { error: 'reread_in_progress' });
+    expect((await rereadStatement('i1', 't')).kind).toBe('in_progress');
+    respond(409, { error: 'reread_not_needed' });
+    expect((await rereadStatement('i1', 't')).kind).toBe('not_needed');
+    respond(503, { retryable: true });
+    expect(await rereadStatement('i1', 't')).toEqual({ kind: 'unavailable', retryable: true });
+  });
+});

@@ -6,8 +6,8 @@
  * Everything it says comes from the server:
  * - state and verification from importReadiness (src/lib/importApproval);
  * - verification wording from the shared vocabulary (src/shared/verificationWording);
- * - the hold sentence and the hold action from the server's code → sentence function, passed in by
- *   the caller (`holdSentence`); this card never words a hold itself;
+ * - the hold sentence and its action exactly as import-readiness serves them (`hold`, from Attachments
+ *   HQ's src/shared/importHoldSentences); this card never words a hold or chooses its action;
  * - totals only when the server's staged totals are complete and every page was read.
  * Approval is one explicit customer action; the card never approves or retries an approval on its own.
  */
@@ -15,8 +15,8 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { formatMoney } from "@/components/finance/FinancialState";
 import {
-  approveStatement, commitApproved, displayableStagedTotals, getReadiness, tagFinished, tagFollowUp,
-  MAX_TAG_FOLLOW_UPS, type ImportReadiness, type PostCommit,
+  approveStatement, commitApproved, displayableStagedTotals, getReadiness, rereadStatement, tagFinished, tagFollowUp,
+  MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
   verificationHeadline, pagesReadLine, secondReadingLine, periodLine, APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
@@ -24,9 +24,6 @@ import {
 
 const TEAL = "#2dd4bf";
 const T = { surface: "#0f1729", surface2: "#0b1424", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd", amber: "#fbbf24", red: "#f87171", in: "#34d399", out: "#f8a4a4" };
-
-/** The server's customer sentence and action for a hold (from Attachments HQ's shared function). */
-export interface HoldPresentation { sentence: string; action?: { label: string; onClick: () => void } | null }
 
 export const CARD_TEXT = {
   ready: "Ready for your approval",
@@ -42,18 +39,26 @@ export const CARD_TEXT = {
   commitFailed: "Approved, but it couldn't be added yet.",
   commitRetry: "Try adding it again",
   tagStillCategorizing: "Tag is still categorizing; this continues next time you open the statement",
+  rereading: "Byte is reading this statement again…",
+  rereadUnavailable: "Couldn't start reading this statement again right now. Try again.",
   importedCount: (n: number) => `${n} transaction${n === 1 ? "" : "s"} added`,
 } as const;
 
-type Phase = "idle" | "approving" | "committing" | "commit_failed" | "imported";
+type Phase = "idle" | "approving" | "committing" | "commit_failed" | "imported" | "rereading";
+
+/** Re-read polling: every 3 s, at most 40 reads (about 2 minutes), then the latest served state. */
+const REREAD_POLL_MS = 3000;
+const REREAD_POLL_MAX = 40;
 
 export interface StatementApprovalCardProps {
   importId: string;
   title: string;
   subtitle?: string;
   readiness: ImportReadiness;
-  /** Required for held statements: the server's sentence (and action) for readiness.evidence.held. */
-  holdSentence?: (held: NonNullable<ImportReadiness["evidence"]["held"]> | null, readiness: ImportReadiness) => HoldPresentation | null;
+  /** import-readiness's `hold` for this statement (null when not held). Shown as served. */
+  hold?: HoldSentence | null;
+  /** The page's own upload, for the server's 'upload_again' action. */
+  onUploadAgain?: () => void;
   reviewHref?: string;
   currency?: string;
   defaultExpanded?: boolean;
@@ -62,12 +67,14 @@ export interface StatementApprovalCardProps {
 }
 
 export function StatementApprovalCard({
-  importId, title, subtitle, readiness: initial, holdSentence, reviewHref, currency = "CAD", defaultExpanded = false,
-  onImported, onReadinessChange,
+  importId, title, subtitle, readiness: initial, hold: initialHold = null, onUploadAgain, reviewHref, currency = "CAD",
+  defaultExpanded = false, onImported, onReadinessChange,
 }: StatementApprovalCardProps) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
   const [readiness, setReadiness] = useState<ImportReadiness>(initial);
+  const [hold, setHold] = useState<HoldSentence | null>(initialHold);
+  const [uploadAgainOffered, setUploadAgainOffered] = useState(false);
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [phase, setPhase] = useState<Phase>("idle");
   const [notice, setNotice] = useState<string | null>(null);
@@ -77,12 +84,48 @@ export function StatementApprovalCard({
   const tagRunRef = useRef(false);
 
   useEffect(() => { setReadiness(initial); }, [initial]);
+  useEffect(() => { setHold(initialHold); }, [initialHold]);
   const update = (r: ImportReadiness | undefined) => { if (r) { setReadiness(r); onReadinessChange?.(importId, r); } };
 
-  const refresh = async () => {
-    if (!token) return;
+  // A fresh server read: readiness AND its served hold sentence/action.
+  const refresh = async (): Promise<string | null> => {
+    if (!token) return null;
     const r = await getReadiness(importId, token);
-    if (r.kind === "ok") update(r.item.readiness);
+    if (r.kind !== "ok") return null;
+    update(r.item.readiness);
+    setHold(r.item.hold ?? null);
+    return r.item.status;
+  };
+
+  const reread = async () => {
+    if (!token || phase !== "idle") return;
+    setNotice(null);
+    setPhase("rereading");
+    const r = await rereadStatement(importId, token);
+    if (r.kind === "started" || r.kind === "in_progress") {
+      setNotice(CARD_TEXT.rereading);
+      for (let i = 0; i < REREAD_POLL_MAX; i++) {
+        await new Promise(res => setTimeout(res, REREAD_POLL_MS));
+        const status = await refresh();
+        if (status && status !== "ocr_processing") break;
+      }
+      setNotice(null);
+      setPhase("idle");
+      return;
+    }
+    setPhase("idle");
+    if (r.kind === "upload_again" || r.kind === "limit") { setNotice(r.message); setUploadAgainOffered(r.kind === "upload_again"); return; }
+    if (r.kind === "not_needed") { await refresh(); return; }
+    if (r.kind === "already_committed") { setPhase("imported"); onImported?.(importId); return; }
+    setNotice(CARD_TEXT.rereadUnavailable);
+  };
+
+  const onHoldAction = () => {
+    if (!hold) return;
+    if (hold.action === "reread") { void reread(); return; }
+    if (hold.action === "upload_again") { onUploadAgain?.(); return; }
+    if (hold.action === "retry") { void refresh(); return; }
+    if (hold.action === "review_again" && reviewHref) { window.location.assign(reviewHref); }
   };
 
   const followTag = async (pc: PostCommit | null) => {
@@ -108,12 +151,12 @@ export function StatementApprovalCard({
     if (c.kind === "stale" || c.kind === "approval_required") {
       setPhase("idle");
       setNotice(CARD_TEXT.stale);
-      if (c.kind === "stale" && c.readiness) update(c.readiness); else await refresh();
+      await refresh();
       return;
     }
     if (c.kind === "held") {
       setPhase("idle");
-      if (c.readiness) update(c.readiness); else await refresh();
+      await refresh();
       return;
     }
     setPhase("commit_failed");
@@ -130,8 +173,8 @@ export function StatementApprovalCard({
     if (a.kind === "approved") { await commit(); return; }
     if (a.kind === "already_committed") { setPhase("imported"); onImported?.(importId); return; }
     setPhase("idle");
-    if (a.kind === "stale") { setNotice(CARD_TEXT.stale); if (a.readiness) update(a.readiness); else await refresh(); return; }
-    if (a.kind === "not_approvable") { if (a.readiness) update(a.readiness); else await refresh(); return; }
+    if (a.kind === "stale") { setNotice(CARD_TEXT.stale); await refresh(); return; }
+    if (a.kind === "not_approvable") { await refresh(); return; }
     setNotice(CARD_TEXT.approveUnavailable);
   };
 
@@ -139,7 +182,7 @@ export function StatementApprovalCard({
   const limited = readiness.state === "limited";
   const imported = phase === "imported";
   const totals = displayableStagedTotals(readiness);
-  const hold = held ? holdSentence?.(readiness.evidence.held, readiness) ?? null : null;
+  const shownHold = held ? hold : null;
   const headline = verificationHeadline({ state: readiness.state, verification: readiness.verification });
   const evidenceLines = [
     pagesReadLine(readiness.evidence.pages),
@@ -163,7 +206,7 @@ export function StatementApprovalCard({
           {subtitle && <span style={{ fontSize: 12.5, color: T.dim, whiteSpace: "nowrap" }}>{subtitle}</span>}
         </div>
         <div role="status" style={{ fontSize: 14, fontWeight: 700, marginTop: 4, color: stateColor }}>{stateText}</div>
-        {hold && <div style={{ fontSize: 13.5, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{hold.sentence}</div>}
+        {shownHold && <div style={{ fontSize: 13.5, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{shownHold.sentence}</div>}
         {totals && (
           <div style={{ display: "flex", gap: 18, marginTop: 10, flexWrap: "wrap" }}>
             <Figure label={totals.labels?.deposits ?? "Deposits"} value={formatMoney(totals.deposits.amount, currency)} color={T.in} />
@@ -191,11 +234,15 @@ export function StatementApprovalCard({
           {tagLine && <div style={{ color: T.dim, marginTop: 4 }}>{tagLine}</div>}
         </div>
       ) : held ? (
-        hold?.action ? (
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", padding: "0 14px 14px" }}>
-            <button type="button" onClick={hold.action.onClick} style={btn("ghost")}>{hold.action.label}</button>
-          </div>
-        ) : null
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", padding: "0 14px 14px" }}>
+          {shownHold && shownHold.action !== "none" && shownHold.actionLabel && (
+            shownHold.action !== "review_again" || reviewHref) && (shownHold.action !== "upload_again" || onUploadAgain) && (
+            <button type="button" onClick={onHoldAction} disabled={phase !== "idle"} style={btn("ghost", phase !== "idle")}>{shownHold.actionLabel}</button>
+          )}
+          {uploadAgainOffered && onUploadAgain && shownHold?.action !== "upload_again" && (
+            <button type="button" onClick={onUploadAgain} style={btn("ghost")}>Upload this statement again</button>
+          )}
+        </div>
       ) : (
         <div style={{ padding: "0 14px 14px" }}>
           {limited ? (
