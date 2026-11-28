@@ -465,6 +465,30 @@ describe('commit-import — ownership', () => {
     expect(db.transactions).toHaveLength(0);
   });
 
+  // Step 6 (E4) first check: rows must sit inside the printed statement period (staged rows are dated 2026-10-01).
+  it.each([
+    ['inside the printed period', { start: '2026-09-15', end: '2026-10-14' }, 200, 'ok'],
+    ['outside the printed period → held, never independent', { start: '2026-08-01', end: '2026-08-31' }, 422, null],
+    ['no readable period → unavailable, recorded, no effect', null, 200, 'unavailable'],
+  ])('%s', async (_l, period, status, recorded) => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' },
+      printedTotalsSources: { ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
+      printedTotalsCheck: { rowsSource: 'claude_vision' },
+      ...(period ? { printedPeriodFromText: { ...period, source: 'statement_text' } } : {}),
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(status);
+    if (status === 422) {
+      expect(r.json).toMatchObject({ reason: 'rows_outside_period', verification: 'failed' });
+      expect(r.json.message).toMatch(/dated outside its statement period/);
+      expect(db.transactions).toHaveLength(0);
+    } else {
+      expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'independent', evidence: { periodCheck: recorded } });
+    }
+  });
+
   it('rows read from the OCR text itself: the OCR-text totals are the same channel, never "independent"', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = {

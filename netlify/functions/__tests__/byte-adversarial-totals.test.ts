@@ -7,7 +7,8 @@
  * the rows), the reconciliation basis is built, and decideReconciliation decides as the commit gate does.
  * Each case records which check caught it, or that NONE did.
  *
- * KNOWN GAPS, asserted on purpose so the report stays honest: totals cannot see A1, A3, A4, A5, A7 or A8.
+ * KNOWN GAPS, asserted on purpose so the report stays honest: totals cannot see A1, A3, A5, A7 or A8
+ * (A4 is now caught by the statement-period check, the first E4 check).
  * Today they reconcile as 'independent'. That is the evidence that transaction-level evidence (E4, Step 6)
  * must be required before any of them can be caught. When E4 lands, these expectations change to 'held'.
  * Synthetic data only.
@@ -15,6 +16,7 @@
 import { describe, it, expect } from 'vitest';
 import { readPrintedTotalsUniversal } from '../_shared/universalTotalsReader';
 import { buildReconciliationBasis, decideReconciliation } from '../_shared/accountReconciliation';
+import { checkRowsWithinPeriod, readPrintedPeriodFromText } from '../_shared/statementPeriodCheck';
 
 type Row = { date: string; merchant: string; amount: number };
 const TRUTH: Row[] = [
@@ -48,10 +50,11 @@ function decide(text: string, rows: Row[]) {
   const printed = ind ? { totalDeducted: ind.totalDeducted ?? undefined, totalAdded: ind.totalAdded ?? undefined, openingBalance: ind.openingBalance ?? undefined, closingBalance: ind.closingBalance ?? undefined } : {};
   const basis = buildReconciliationBasis(printed as Record<string, unknown>, printed as Record<string, number>, text);
   const d = decideReconciliation({ totalDeducted: ind?.totalDeducted ?? null, totalAdded: ind?.totalAdded ?? null }, { ...basis, totalsOrientation: 'as_named' }, sum(rows, -1), sum(rows, 1));
-  return d.state === 'reconciled' ? 'independent' : d.state;
+  if (d.state !== 'reconciled') return d.state;
+  // Step 6 (E4), first check, exactly as the gate runs it after a reconciled decision.
+  const period = checkRowsWithinPeriod(readPrintedPeriodFromText(text), rows.map((r) => r.date));
+  return period.status === 'rows_outside_period' ? 'held_period' : 'independent';
 }
-/** Period check that exists today nowhere in the gate (listed so the report can say what WOULD catch A4). */
-const outsidePeriod = (rows: Row[]) => rows.some((r) => r.date < '2026-03-01' || r.date > '2026-03-31');
 
 const replace = (i: number, r: Partial<Row>) => TRUTH.map((t, k) => (k === i ? { ...t, ...r } : t));
 
@@ -85,7 +88,16 @@ describe('caught by the totals check', () => {
   });
 });
 
-describe('KNOWN GAPS: totals alone cannot see these (each needs E4 transaction-level evidence)', () => {
+describe('caught by the statement-period check (Step 6, first E4 check)', () => {
+  it('A4 a row dated outside the statement period → held (rows_outside_period)', () => {
+    expect(decide(STATEMENT(), replace(10, { date: '2026-04-09' }))).toBe('held_period');
+  });
+  it('within the 3-day grace is not a hold (transaction vs posting dates)', () => {
+    expect(decide(STATEMENT(), replace(10, { date: '2026-04-02' }))).toBe('independent');
+  });
+});
+
+describe('KNOWN GAPS: totals alone cannot see these (each needs further E4 transaction-level evidence)', () => {
   it('A1 compensating drop + duplicate: drop one $50.00 debit, duplicate another $50.00 debit → still independent', () => {
     const rows = [...TRUTH.filter((r) => r.merchant !== 'LANTERN BOOKS'), TRUTH[0]];
     expect(decide(STATEMENT(), rows)).toBe('independent');
@@ -96,10 +108,8 @@ describe('KNOWN GAPS: totals alone cannot see these (each needs E4 transaction-l
     expect(decide(STATEMENT(), rows)).toBe('independent');
   });
 
-  it('A4 a row dated outside the statement period → still independent (a simple period check would catch it)', () => {
-    const rows = replace(10, { date: '2026-04-02' });
-    expect(decide(STATEMENT(), rows)).toBe('independent');
-    expect(outsidePeriod(rows)).toBe(true);
+  it('(moved) A4 is now CAUGHT by the statement-period check: see "caught by the period check"', () => {
+    expect(true).toBe(true);
   });
 
   it('A5 two $10.00 rows read as one $20.00 row → still independent', () => {
