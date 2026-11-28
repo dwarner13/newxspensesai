@@ -119,11 +119,14 @@ export type ActionExecutionOutcome = {
 
 export type RowChange = {
   transaction_id: string;
+  /** Merchant renames: the merchant name before and after (the category is unchanged). */
+  previous_merchant?: string | null;
+  new_merchant?: string | null;
   /** category_source before the change (restored by an undo); null when unknown. */
   previous_source?: string | null;
   previous_category: string | null;
   previous_subcategory: string | null;
-  new_category: string;
+  new_category: string | null;
   new_subcategory: string | null;
 };
 
@@ -356,7 +359,7 @@ type HistoryResult = { count: number; ids: string[]; error: boolean; historyFail
 
 export async function historyFirstUpdate(
   sb: SupabaseClient, userId: string, ids: string[], payload: Record<string, unknown>,
-  opts: { gapOnly?: boolean },
+  opts: { gapOnly?: boolean; renameOnly?: boolean },
   history: HistoryContext,
   describe: (id: string) => RowChange,
 ): Promise<HistoryResult> {
@@ -367,8 +370,11 @@ export async function historyFirstUpdate(
     const rows = chunk.map(id => {
       const c = describe(id);
       return toActivityRow(userId, {
-        change_source: `${history.action}.row`, change_note: `Before this change (receipt ${history.receiptRef ?? 'unknown'}; prev_source=${c.previous_source ?? 'none'}); reversible`,
-        merchant_name: null, transaction_id: id,
+        change_source: `${history.action}.row`,
+        change_note: c.new_merchant !== undefined
+          ? `Before this change (receipt ${history.receiptRef ?? 'unknown'}; prev_source=${c.previous_source ?? 'none'}); merchant renamed`
+          : `Before this change (receipt ${history.receiptRef ?? 'unknown'}; prev_source=${c.previous_source ?? 'none'}); reversible`,
+        merchant_name: c.new_merchant !== undefined ? (c.previous_merchant ?? null) : null, transaction_id: id,
         previous_category: c.previous_category, previous_subcategory: c.previous_subcategory,
         new_category: c.new_category, new_subcategory: c.new_subcategory,
       });
@@ -381,7 +387,8 @@ export async function historyFirstUpdate(
     const historyIdByTx = new Map((written as Array<{ id: unknown; transaction_id: unknown }>).map(w => [String(w.transaction_id), String(w.id)]));
     // 2. The guarded update (the same conditions as before).
     let q = sb.from('transactions').update(payload).in('id', chunk).eq('user_id', userId);
-    q = q.or(AUTO_UPDATE_SOURCE_FILTER);
+    // A rename never changes a category, so a protected category is no reason to skip it.
+    if (!opts.renameOnly) q = q.or(AUTO_UPDATE_SOURCE_FILTER);
     if (opts.gapOnly) q = q.or(AUTO_UPDATE_CATEGORY_FILTER);
     const { data, error } = await q.select('id');
     const got = !error && Array.isArray(data) ? (data as Array<{ id: unknown }>).map(r => String(r.id)) : [];
@@ -417,7 +424,7 @@ async function readRevertScope(sb: SupabaseClient, userId: string, receiptRef: s
   const recs = new Map<string, RevertRecord>();
   for (const h of hist.rows) {
     const src = String(h.change_source ?? '');
-    if (!h.transaction_id || !src.endsWith('.row') || src === 'user_edit.row' || src === 'type_fix.row' || src.startsWith(`${TAG_REVERT_ACTION}.`)) continue;
+    if (!h.transaction_id || !src.endsWith('.row') || src === 'user_edit.row' || src === 'type_fix.row' || src === `${TAG_RENAME_ACTION}.row` || src.startsWith(`${TAG_REVERT_ACTION}.`)) continue;
     const ps = /prev_source=([^);\s]+)/.exec(String(h.change_note ?? ''));
     recs.set(String(h.transaction_id), {
       transaction_id: String(h.transaction_id), previous_category: h.previous_category, previous_subcategory: h.previous_subcategory,
@@ -520,26 +527,6 @@ function rowChanges(ids: ReadonlyArray<string>, previous: Scope['previous'], cat
   });
 }
 
-async function updateIds(
-  sb: SupabaseClient, userId: string, ids: string[], payload: Record<string, unknown>, opts: { gapOnly?: boolean; renameOnly?: boolean } = {},
-): Promise<{ count: number; error: boolean; ids: string[] }> {
-  let count = 0;
-  const done: string[] = [];
-  for (let i = 0; i < ids.length; i += CHUNK) {
-    // A row that became protected after the proposal is never overwritten (re-checked here).
-    let q = sb.from('transactions').update(payload).in('id', ids.slice(i, i + CHUNK)).eq('user_id', userId);
-    // A rename never changes a category, so a protected category is no reason to skip it.
-    if (!opts.renameOnly) q = q.or(AUTO_UPDATE_SOURCE_FILTER);
-    if (opts.gapOnly) q = q.or(AUTO_UPDATE_CATEGORY_FILTER);
-    const { data, error } = await q.select('id');
-    if (error) return { count, error: true, ids: done };
-    const got = Array.isArray(data) ? (data as Array<{ id: unknown }>).map(r => String(r.id)) : [];
-    done.push(...got);
-    count += got.length;
-  }
-  return { count, error: false, ids: done };
-}
-
 /**
  * Execute a proposal the customer confirmed. `subject` MUST be the server-signed proposal's subject
  * (the caller verified the binding). The scope is re-read: if the rows differ from what was proposed,
@@ -635,7 +622,12 @@ export async function executeActionProposal(
 
     if (p.action === TAG_RENAME_ACTION) {
       // merchant_name only: the imported `merchant` and `description` stay as the audit trail.
-      const r = await updateIds(sb, userId, ids, { merchant_name: p.toName, updated_at: now }, { renameOnly: true });
+      // Owner ruling (correction-history integrity): the rename is recorded FIRST, per row; no record → no change.
+      const r = await historyFirstUpdate(sb, userId, ids, { merchant_name: p.toName, updated_at: now }, { renameOnly: true }, hist, id => {
+        const b = previous.get(id);
+        return { transaction_id: id, previous_source: b?.source ?? null, previous_category: b?.category ?? null, previous_subcategory: b?.subcategory ?? null, new_category: b?.category ?? null, new_subcategory: b?.subcategory ?? null, previous_merchant: p.fromName, new_merchant: p.toName };
+      });
+      if (r.historyFailed && r.count === 0) return { state: 'failed', action, reason: 'history_not_saved', count: 0, reply: HISTORY_FAILED_REPLY };
       if (r.error) return { state: 'failed', action, reason: r.count ? 'partial' : 'update_failed', count: r.count, reply: r.count ? `I renamed ${r.count} of ${ids.length} before an error stopped me. Please check your transactions before trying again.` : "I couldn't rename those transactions, so nothing was changed." };
       return {
         state: 'completed', action, count: r.count,

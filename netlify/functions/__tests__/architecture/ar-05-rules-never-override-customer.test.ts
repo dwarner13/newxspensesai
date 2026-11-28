@@ -315,7 +315,6 @@ describe('Safeguard 5 (c) — every rule / automation path is classified and gua
     'netlify/functions/tx-update-category.ts': { kind: 'customer_direct', must: [/CUSTOMER_EDIT_SOURCE/, /ai_origin_refused/] },
     'netlify/functions/tx-split.ts': { kind: 'customer_direct', must: [/user_id/] },
     'netlify/functions/_shared/receiptMatching.ts': { kind: 'not_category', must: [] },
-    'netlify/functions/_shared/transactions_store.ts': { kind: 'not_category', must: [] },
     'netlify/functions/update-vendor-category.ts': { kind: 'retired', must: [/UPDATE_VENDOR_CATEGORY_RETIRED = true/, /statusCode: 410/] },
   };
   const writersNow = (() => {
