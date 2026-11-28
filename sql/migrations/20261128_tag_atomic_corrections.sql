@@ -1,261 +1,443 @@
--- Tag HQ: atomic transaction corrections with a reliable change record (owner "CORRECTION HISTORY
--- INTEGRITY", 2026-11-28).
+-- Atomic transaction corrections with a reliable change record.
+-- Owner "ATOMIC CORRECTION HISTORY" GO (2026-11-28) to PREPARE; Tag HQ.
 --
 -- STATUS: prepared locally for OWNER REVIEW. NOT applied to any shared, staging or production
--- database. Do not run without the owner's explicit migration GO.
+-- database. Do not run without the owner's explicit migration approval.
+-- Tested only on a disposable local PostgreSQL 17 with a Supabase-like role setup and synthetic
+-- data (evidence: TAG_ATOMIC_CORRECTION_TEST_EVIDENCE.md).
 --
--- Why: today (no migration) Tag writes the change record FIRST, then updates the transaction, then
--- VOIDS the record if the update did not apply. A crash or a failed void between those steps can still
--- leave a record of a change that never happened. Here the change and its record are ONE database
--- transaction: both happen, or neither does.
+-- GUARANTEE
+--   Every committed change to a transaction's correction fields has exactly one change record, written
+--   in the SAME database transaction by a trigger. If either the change or the record fails, both are
+--   rolled back. No path (server, browser, agent tool, SQL editor) can change those fields without a
+--   record, and no record can exist for a change that did not commit.
 --
--- What this adds (all server-side; called only by Netlify functions with the service role):
---   1. public.transaction_change_history — append-only, hash-chained per customer (Integrity Part 3).
---   2. public.tag_apply_category_change(...) — locks the customer's rows, checks ownership, checks the
---      proposal is not stale (every row still exactly as the proposal saw it, and the row set matches
---      the signed fingerprint), refuses protected rows for automatic/Tag kinds, updates the rows and
---      appends the records — all or nothing.
---   2b. public.tag_apply_type_change(...) — the drawer's income/expense (DIRECTION) change + record, atomic.
---   3. public.tag_revert_change(...) — atomic undo of one confirmed change (by its receipt): only if
---      every row is still exactly as that change left it; appends 'tag_revert' records bound to the
---      originals; all or nothing.
---   4. public.tag_verify_change_history(user) — read-only chain check (first broken record, if any).
+-- CORRECTION FIELDS (recorded when changed):
+--   category, subcategory, category_source, subcategory_source, type and direction (income/expense),
+--   merchant_name, merchant, amount. A field that does not exist on the table is simply never recorded.
 --
--- Rollback (only if needed; keeps the history by default — the records are the customer's audit trail):
---   begin;
---   drop function if exists public.tag_verify_change_history(uuid);
---   drop function if exists public.tag_revert_change(uuid, text, text, text);
---   drop function if exists public.tag_apply_type_change(uuid, uuid, text, text, text, text, text);
---   drop function if exists public.tag_apply_category_change(uuid, text, text, text, jsonb, text, text[]);
---   -- the application falls back to the current history-first path (tag_activity_log), unchanged.
---   -- Only with a separate owner decision (after exporting it):
---   --   drop trigger if exists transaction_change_history_append_only on public.transaction_change_history;
---   --   drop function if exists public.transaction_change_history_block_mutation();
---   --   drop table if exists public.transaction_change_history;
---   commit;
+-- WHAT THIS ADDS
+--   1. public.transaction_change_history — append-only (UPDATE always blocked; DELETE only through the
+--      account-deletion purge), hash-chained per customer, customer-readable (own rows only).
+--   2. Trigger transaction_change_history_record (AFTER UPDATE on public.transactions): writes the record
+--      with previous and new values of the changed fields, who/what made it (change_kind, db role,
+--      customer id) and the confirmation identity when the change came through 3./4.
+--      Trigger transaction_owner_immutable (BEFORE UPDATE): a transaction can never move to another
+--      customer, and a browser session can only change its own customer's rows.
+--   3. public.apply_transaction_correction(...) — the server's way to change transactions: ownership
+--      (row locks), stale-proposal protection (row-set fingerprint + exact per-row snapshot), protected
+--      customer choices refused for Tag kinds, confirmation identity required for Tag-confirmed
+--      changes; all rows or none.
+--   4. public.revert_transaction_correction(...) — signed undo of one confirmed Tag change: only if every
+--      row is still exactly as that change left it; each undo record points to the record it reverses;
+--      a record can be undone at most once.
+--   4b. public.split_transaction(...) — the customer's split: the original's new amount/category and
+--      every new split row, with their records, in one transaction; the parts must add up to the
+--      original to the cent.
+--   5. public.verify_transaction_change_history(customer) — read-only chain check.
+--   6. public.purge_transaction_change_history(customer) — account deletion only.
+--
+-- NOT CHANGED: no existing row of any table is rewritten; nothing is backfilled; tag_activity_log is
+-- untouched (stays the activity feed and legacy history).
+--
+-- ROLLBACK: see sql/migrations/20261128_tag_atomic_corrections.ROLLBACK.sql (keeps the history table by
+-- default). After rollback the application's history-first path (tag_activity_log) keeps working.
 
 begin;
 set local lock_timeout = '5s';
-set local statement_timeout = '60s';
+set local statement_timeout = '120s';
 
--- ── 1. Append-only, hash-chained change history ──────────────────────────────
+-- ── 1. History table ─────────────────────────────────────────────────────────
 create table if not exists public.transaction_change_history (
   id bigint generated always as identity primary key,
-  user_id uuid not null,
-  seq bigint not null,                              -- per-customer sequence (chain order)
-  transaction_id uuid not null,
-  change_kind text not null check (change_kind in ('customer_edit', 'customer_type_change', 'tag_confirmed', 'tag_revert')),
-  action text not null,                             -- e.g. bulk_move_category, save_merchant_rule, customer_edit
-  receipt_ref text,                                 -- the signed proposal turn (client message id)
+  user_id uuid not null,                  -- the customer who owns the transaction
+  seq bigint not null,                    -- per-customer chain order
+  transaction_id uuid not null,           -- no FK: the record outlives a deleted transaction
+  change_kind text not null check (change_kind in (
+    'customer_edit',        -- the customer changed it (server path with confirmation identity)
+    'customer_type_change', -- the customer changed income/expense (direction)
+    'tag_confirmed',        -- Tag changed it after the customer confirmed a signed proposal
+    'tag_revert',           -- signed undo of a tag_confirmed change
+    'tag_automatic',        -- Tag's automatic categorizer (gap-filling, never a customer choice)
+    'direct_client',        -- written straight from a signed-in browser session
+    'server_unattributed',  -- written by a server path that does not yet pass a context
+    'system'                -- database owner (SQL editor / maintenance)
+  )),
+  action text,                            -- e.g. bulk_move_category, save_merchant_rule, type_fix
+  db_role text not null,                  -- database role that made the change
+  actor_user_id uuid,                     -- signed-in customer for browser changes
+  session_id text,                        -- confirmation identity: chat session of the proposal
+  proposal_ref text,                      --   the proposal turn the customer confirmed
+  confirm_ref text,                       --   the customer's confirming turn
+  proposal_fingerprint text,              --   the proposal's signed fingerprint
   reverts_id bigint references public.transaction_change_history(id),
-  previous_category text,
-  previous_subcategory text,
-  previous_source text,
-  new_category text,
-  new_subcategory text,
-  new_source text,
-  previous_type text,                               -- income / expense (type changes only)
-  new_type text,
+  previous_values jsonb not null,         -- only the fields that changed
+  new_values jsonb not null,
+  db_txid bigint not null default txid_current(),
   created_at timestamptz not null default now(),
   prev_hash text,
   hash text not null,
   unique (user_id, seq)
 );
-create index if not exists transaction_change_history_tx on public.transaction_change_history (user_id, transaction_id, seq);
-create index if not exists transaction_change_history_receipt on public.transaction_change_history (user_id, receipt_ref);
-create unique index if not exists transaction_change_history_one_revert on public.transaction_change_history (reverts_id) where reverts_id is not null;
+create index if not exists tch_tx on public.transaction_change_history (user_id, transaction_id, seq);
+create index if not exists tch_proposal on public.transaction_change_history (user_id, proposal_ref) where proposal_ref is not null;
+create unique index if not exists tch_one_revert on public.transaction_change_history (reverts_id) where reverts_id is not null;
 
--- Customers may READ their own history; nobody writes it except the functions below (service role).
 alter table public.transaction_change_history enable row level security;
-revoke all on table public.transaction_change_history from public, anon, authenticated;
-grant select on table public.transaction_change_history to authenticated;
-drop policy if exists transaction_change_history_owner_read on public.transaction_change_history;
-create policy transaction_change_history_owner_read on public.transaction_change_history
+revoke all on table public.transaction_change_history from public, anon, authenticated, service_role;
+grant select on table public.transaction_change_history to authenticated, service_role;
+drop policy if exists tch_owner_read on public.transaction_change_history;
+create policy tch_owner_read on public.transaction_change_history
   for select to authenticated using (user_id = auth.uid());
 
--- Append-only, for every role (including the service role): no UPDATE or DELETE, ever.
-create or replace function public.transaction_change_history_block_mutation()
-returns trigger language plpgsql as $$
+-- Append-only for every role. DELETE only inside purge_transaction_change_history (account deletion).
+create or replace function public.tch_block_mutation()
+returns trigger language plpgsql set search_path = public, pg_temp as $$
 begin
+  if tg_op = 'DELETE' and current_setting('xai.tch_purge_user', true) = old.user_id::text then
+    return old;
+  end if;
   raise exception 'transaction_change_history is append-only' using errcode = 'P0001';
 end $$;
-drop trigger if exists transaction_change_history_append_only on public.transaction_change_history;
-create trigger transaction_change_history_append_only
-  before update or delete on public.transaction_change_history
-  for each row execute function public.transaction_change_history_block_mutation();
+drop trigger if exists tch_append_only on public.transaction_change_history;
+create trigger tch_append_only before update or delete on public.transaction_change_history
+  for each row execute function public.tch_block_mutation();
+drop trigger if exists tch_no_truncate on public.transaction_change_history;
+create trigger tch_no_truncate before truncate on public.transaction_change_history
+  for each statement execute function public.tch_block_mutation();
 
--- Canonical text of one record for the chain (stable field order; nulls explicit).
-create or replace function public.tch_record_text(
-  p_user uuid, p_seq bigint, p_tx uuid, p_kind text, p_action text, p_receipt text, p_reverts bigint,
-  p_pc text, p_ps text, p_psrc text, p_nc text, p_ns text, p_nsrc text, p_pt text, p_nt text, p_prev_hash text
-) returns text language sql immutable as $$
-  select concat_ws('|', p_user::text, p_seq::text, p_tx::text, p_kind, p_action, coalesce(p_receipt, '∅'), coalesce(p_reverts::text, '∅'),
-    coalesce(p_pc, '∅'), coalesce(p_ps, '∅'), coalesce(p_psrc, '∅'), coalesce(p_nc, '∅'), coalesce(p_ns, '∅'), coalesce(p_nsrc, '∅'),
-    coalesce(p_pt, '∅'), coalesce(p_nt, '∅'), coalesce(p_prev_hash, '∅'))
+-- ── Chain helpers ────────────────────────────────────────────────────────────
+create or replace function public.tch_record_hash(
+  p_user uuid, p_seq bigint, p_tx uuid, p_kind text, p_action text, p_role text, p_actor uuid,
+  p_session text, p_proposal text, p_confirm text, p_fp text, p_reverts bigint,
+  p_prev jsonb, p_new jsonb, p_prev_hash text
+) returns text language sql immutable set search_path = public, pg_temp as $$
+  select encode(sha256(convert_to(concat_ws('|',
+    p_user::text, p_seq::text, p_tx::text, p_kind, coalesce(p_action, '-'), p_role, coalesce(p_actor::text, '-'),
+    coalesce(p_session, '-'), coalesce(p_proposal, '-'), coalesce(p_confirm, '-'), coalesce(p_fp, '-'),
+    coalesce(p_reverts::text, '-'), p_prev::text, p_new::text, coalesce(p_prev_hash, '-')), 'UTF8')), 'hex')
 $$;
 
--- Append one record to the customer's chain. Caller holds the customer's advisory lock.
-create or replace function public.tch_append(
-  p_user uuid, p_tx uuid, p_kind text, p_action text, p_receipt text, p_reverts bigint,
-  p_pc text, p_ps text, p_psrc text, p_nc text, p_ns text, p_nsrc text, p_pt text default null, p_nt text default null
-) returns bigint language plpgsql set search_path = public, pg_temp as $$
-declare v_seq bigint; v_prev text; v_hash text; v_id bigint;
+-- Same as tagProposals.scopeFingerprint: sha256 of the ids sorted bytewise, joined with ',', 16 hex.
+create or replace function public.tch_fingerprint(p_ids uuid[]) returns text
+language sql immutable set search_path = public, pg_temp as $$
+  select case when coalesce(cardinality(p_ids), 0) = 0 then 'none'
+    else left(encode(sha256(convert_to(array_to_string(array(
+      select x::text collate "C" from unnest(p_ids) x order by 1), ','), 'UTF8')), 'hex'), 16) end
+$$;
+
+create or replace function public.tch_correction_fields() returns text[]
+language sql immutable as $$
+  select array['category', 'subcategory', 'category_source', 'subcategory_source', 'type', 'direction', 'merchant_name', 'merchant', 'amount']
+$$;
+create or replace function public.tch_writable_fields() returns text[]
+language sql immutable as $$
+  select array['category', 'subcategory', 'category_source', 'subcategory_source', 'type', 'direction', 'merchant_name', 'merchant']
+$$;
+
+-- Append one record to the customer's chain. Internal: callable only from the triggers below (they run
+-- as the table owner); no role, including service_role, may call it directly.
+create or replace function public.tch_append_record(
+  p_user uuid, p_tx uuid, p_kind text, p_role text, p_actor uuid, p_ctx jsonb, p_reverts bigint, p_prev jsonb, p_new jsonb
+) returns void language plpgsql set search_path = public, pg_temp as $$
+declare v_seq bigint; v_prev_hash text; v_hash text;
 begin
-  select seq, hash into v_seq, v_prev from public.transaction_change_history where user_id = p_user order by seq desc limit 1;
+  perform pg_advisory_xact_lock(hashtextextended('tch:' || p_user::text, 0));
+  select h.seq, h.hash into v_seq, v_prev_hash from public.transaction_change_history h
+   where h.user_id = p_user order by h.seq desc limit 1;
   v_seq := coalesce(v_seq, 0) + 1;
-  v_hash := encode(sha256(convert_to(public.tch_record_text(p_user, v_seq, p_tx, p_kind, p_action, p_receipt, p_reverts, p_pc, p_ps, p_psrc, p_nc, p_ns, p_nsrc, p_pt, p_nt, v_prev), 'UTF8')), 'hex');
-  insert into public.transaction_change_history (user_id, seq, transaction_id, change_kind, action, receipt_ref, reverts_id,
-    previous_category, previous_subcategory, previous_source, new_category, new_subcategory, new_source, previous_type, new_type, prev_hash, hash)
-  values (p_user, v_seq, p_tx, p_kind, p_action, p_receipt, p_reverts, p_pc, p_ps, p_psrc, p_nc, p_ns, p_nsrc, p_pt, p_nt, v_prev, v_hash)
-  returning id into v_id;
-  return v_id;
+  v_hash := public.tch_record_hash(p_user, v_seq, p_tx, p_kind, p_ctx ->> 'action', p_role, p_actor,
+    p_ctx ->> 'session_id', p_ctx ->> 'proposal_ref', p_ctx ->> 'confirm_ref', p_ctx ->> 'proposal_fingerprint',
+    p_reverts, p_prev, p_new, v_prev_hash);
+  insert into public.transaction_change_history (user_id, seq, transaction_id, change_kind, action, db_role, actor_user_id,
+    session_id, proposal_ref, confirm_ref, proposal_fingerprint, reverts_id, previous_values, new_values, prev_hash, hash)
+  values (p_user, v_seq, p_tx, p_kind, p_ctx ->> 'action', p_role, p_actor,
+    p_ctx ->> 'session_id', p_ctx ->> 'proposal_ref', p_ctx ->> 'confirm_ref', p_ctx ->> 'proposal_fingerprint',
+    p_reverts, p_prev, p_new, v_prev_hash, v_hash);
 end $$;
 
--- Fingerprint of a row-id set: identical to tagProposals.scopeFingerprint (sha256 of the sorted ids
--- joined with ',', first 16 hex chars).
-create or replace function public.tch_fingerprint(p_ids uuid[]) returns text language sql immutable as $$
-  select case when coalesce(array_length(p_ids, 1), 0) = 0 then 'none'
-    else left(encode(sha256(convert_to(array_to_string(array(select x::text from unnest(p_ids) x order by 1), ','), 'UTF8')), 'hex'), 16) end
-$$;
+-- ── 2. Triggers on transactions ──────────────────────────────────────────────
+create or replace function public.tch_owner_immutable()
+returns trigger language plpgsql set search_path = public, pg_temp as $$
+declare v_role text := coalesce(nullif(current_setting('role', true), ''), 'none');
+begin
+  if new.user_id is distinct from old.user_id then
+    raise exception 'ownership_change_forbidden' using errcode = 'P0001';
+  end if;
+  if v_role in ('anon', 'authenticated') and (auth.uid() is null or auth.uid() <> old.user_id) then
+    raise exception 'not_owned' using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+drop trigger if exists transaction_owner_immutable on public.transactions;
+create trigger transaction_owner_immutable before update on public.transactions
+  for each row execute function public.tch_owner_immutable();
 
--- ── 2. Atomic category change + record ───────────────────────────────────────
--- p_rows: jsonb array of { id, expected_category, expected_subcategory, expected_source,
---                          new_category, new_subcategory, new_source }
---   expected_* = the row exactly as the signed proposal (or the drawer) saw it.
--- p_expected_fingerprint: the signed proposal's fingerprint (tch_fingerprint of the ids); pass NULL
---   for a single customer edit (its expected_* snapshot is the stale check).
--- p_protected_sources: sources an automatic / Tag change must never overwrite (PROTECTED_SOURCES);
---   ignored for change_kind 'customer_edit' (the customer may change their own choice).
--- Raises (whole call rolls back; nothing changes): invalid_request, stale_proposal, not_owned,
+-- SECURITY DEFINER: the record is written even though no client role may insert history.
+-- The context set by apply/revert is trusted only for the server roles; a browser session's change is
+-- always 'direct_client', whatever it sets.
+create or replace function public.tch_record_change()
+returns trigger language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  o jsonb := to_jsonb(old); n jsonb := to_jsonb(new);
+  v_prev jsonb; v_new jsonb;
+  v_role text := coalesce(nullif(current_setting('role', true), ''), 'none');
+  v_ctx jsonb; v_kind text; v_reverts bigint; v_actor uuid;
+begin
+  select coalesce(jsonb_object_agg(k, o -> k), '{}'), coalesce(jsonb_object_agg(k, n -> k), '{}')
+    into v_prev, v_new
+    from unnest(public.tch_correction_fields()) k
+   where o ? k and (o -> k) is distinct from (n -> k);
+  if v_prev = '{}'::jsonb then return null; end if;
+
+  if v_role in ('anon', 'authenticated') then
+    v_kind := 'direct_client'; v_ctx := null; v_actor := auth.uid();
+  else
+    begin v_ctx := nullif(current_setting('xai.tch_ctx', true), '')::jsonb; exception when others then v_ctx := null; end;
+    v_kind := coalesce(v_ctx ->> 'kind', case when v_role = 'none' or v_role = 'postgres' then 'system' else 'server_unattributed' end);
+    if v_kind = 'tag_revert' then v_reverts := nullif(current_setting('xai.tch_reverts', true), '')::bigint; end if;
+  end if;
+
+  perform public.tch_append_record(new.user_id, new.id, v_kind, v_role, v_actor, v_ctx, v_reverts, v_prev, v_new);
+  return null;
+end $$;
+drop trigger if exists transaction_change_history_record on public.transactions;
+create trigger transaction_change_history_record after update on public.transactions
+  for each row execute function public.tch_record_change();
+
+-- New rows created BY A CORRECTION (a split) are recorded too. Imports and other inserts carry no
+-- correction context and are not corrections, so they are not recorded; browser inserts never are.
+create or replace function public.tch_record_insert()
+returns trigger language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+  n jsonb := to_jsonb(new); v_new jsonb; v_ctx jsonb;
+  v_role text := coalesce(nullif(current_setting('role', true), ''), 'none');
+begin
+  if v_role in ('anon', 'authenticated') then return null; end if;
+  begin v_ctx := nullif(current_setting('xai.tch_ctx', true), '')::jsonb; exception when others then v_ctx := null; end;
+  if v_ctx is null or coalesce(v_ctx ->> 'split_of', '') = '' then return null; end if;
+  select coalesce(jsonb_object_agg(k, n -> k), '{}') into v_new
+    from unnest(public.tch_correction_fields()) k where n ? k and (n -> k) <> 'null'::jsonb;
+  v_new := v_new || jsonb_build_object('split_of', v_ctx ->> 'split_of');
+  perform public.tch_append_record(new.user_id, new.id, v_ctx ->> 'kind', v_role, null, v_ctx, null, '{}'::jsonb, v_new);
+  return null;
+end $$;
+drop trigger if exists transaction_change_history_insert on public.transactions;
+create trigger transaction_change_history_insert after insert on public.transactions
+  for each row execute function public.tch_record_insert();
+
+-- ── 3. Server correction: change + record, all or nothing ────────────────────
+-- p_ctx: { kind: customer_edit | customer_type_change | tag_confirmed | tag_automatic,
+--          action, session_id, proposal_ref, confirm_ref, proposal_fingerprint }
+--   tag_confirmed REQUIRES session_id, proposal_ref, confirm_ref and proposal_fingerprint.
+-- p_rows: [{ id, expected: {field: value, ...}, set: {field: value, ...} }]
+--   set: writable correction fields only; expected must cover every set field and category_source
+--   (the row exactly as the proposal / drawer saw it).
+-- p_expected_fingerprint: tch_fingerprint of the row ids the server validated against the signed
+--   proposal (required for tag_confirmed and tag_automatic batches).
+-- p_protected_sources: customer-choice sources Tag must never overwrite (PROTECTED_SOURCES).
+-- Errors (everything rolls back): invalid_request, missing_confirmation, stale_proposal, not_owned,
 --   stale_row, protected_row.
-create or replace function public.tag_apply_category_change(
-  p_user_id uuid, p_action text, p_receipt_ref text, p_kind text, p_rows jsonb, p_expected_fingerprint text, p_protected_sources text[]
+create or replace function public.apply_transaction_correction(
+  p_user_id uuid, p_ctx jsonb, p_rows jsonb, p_expected_fingerprint text, p_protected_sources text[]
 ) returns jsonb language plpgsql set search_path = public, pg_temp as $$
 declare
-  v_ids uuid[]; v_n int; v_locked int; r jsonb; t record; v_hist bigint; v_hist_ids bigint[] := '{}';
+  v_kind text := p_ctx ->> 'kind'; v_ids uuid[]; v_n int; v_locked int;
+  r jsonb; cur jsonb; k text; v_sets text; v_first bigint; v_last bigint;
 begin
-  if p_user_id is null or p_kind not in ('customer_edit', 'tag_confirmed') or jsonb_typeof(p_rows) <> 'array' then
+  if p_user_id is null or v_kind is null or v_kind not in ('customer_edit', 'customer_type_change', 'tag_confirmed', 'tag_automatic')
+     or jsonb_typeof(p_rows) is distinct from 'array' then
     raise exception 'invalid_request' using errcode = 'P0001';
+  end if;
+  if v_kind = 'tag_confirmed' and (coalesce(p_ctx ->> 'session_id', '') = '' or coalesce(p_ctx ->> 'proposal_ref', '') = ''
+     or coalesce(p_ctx ->> 'confirm_ref', '') = '' or coalesce(p_ctx ->> 'proposal_fingerprint', '') = '') then
+    raise exception 'missing_confirmation' using errcode = 'P0001';
   end if;
   v_n := jsonb_array_length(p_rows);
   if v_n = 0 or v_n > 5000 then raise exception 'invalid_request' using errcode = 'P0001'; end if;
-  select array_agg((e->>'id')::uuid) into v_ids from jsonb_array_elements(p_rows) e;
+  select array_agg((e ->> 'id')::uuid) into v_ids from jsonb_array_elements(p_rows) e;
   if (select count(distinct x) from unnest(v_ids) x) <> v_n then raise exception 'invalid_request' using errcode = 'P0001'; end if;
-
-  -- Stale proposal: the row set must be exactly the one the customer confirmed.
-  if p_expected_fingerprint is not null and public.tch_fingerprint(v_ids) <> p_expected_fingerprint then
-    raise exception 'stale_proposal' using errcode = 'P0001';
+  if v_kind in ('tag_confirmed', 'tag_automatic') or p_expected_fingerprint is not null then
+    if p_expected_fingerprint is null or public.tch_fingerprint(v_ids) <> p_expected_fingerprint then
+      raise exception 'stale_proposal' using errcode = 'P0001';
+    end if;
   end if;
 
-  -- One customer at a time (chain order), then lock the rows. Ownership: every row is this customer's.
-  perform pg_advisory_xact_lock(hashtextextended('tch:' || p_user_id::text, 0));
-  select count(*) into v_locked from (select 1 from public.transactions where id = any(v_ids) and user_id = p_user_id for update) s;
+  -- Ownership: lock this customer's rows (in id order: no deadlocks between concurrent batches).
+  select count(*) into v_locked from (
+    select 1 from public.transactions where id = any(v_ids) and user_id = p_user_id order by id for update) s;
   if v_locked <> v_n then raise exception 'not_owned' using errcode = 'P0001'; end if;
 
+  perform set_config('xai.tch_ctx', jsonb_build_object(
+    'kind', v_kind, 'action', p_ctx ->> 'action', 'session_id', p_ctx ->> 'session_id', 'proposal_ref', p_ctx ->> 'proposal_ref',
+    'confirm_ref', p_ctx ->> 'confirm_ref', 'proposal_fingerprint', p_ctx ->> 'proposal_fingerprint')::text, true);
+
   for r in select * from jsonb_array_elements(p_rows) loop
-    select id, category, subcategory, category_source into t from public.transactions where id = (r->>'id')::uuid and user_id = p_user_id;
-    -- Stale row: exactly as the proposal saw it (category, subcategory, source).
-    if t.category is distinct from (r->>'expected_category') or t.subcategory is distinct from (r->>'expected_subcategory')
-       or t.category_source is distinct from (r->>'expected_source') then
-      raise exception 'stale_row' using errcode = 'P0001';
+    if jsonb_typeof(r -> 'set') is distinct from 'object' or jsonb_typeof(r -> 'expected') is distinct from 'object'
+       or r -> 'set' = '{}'::jsonb or not (r -> 'expected') ? 'category_source' then
+      raise exception 'invalid_request' using errcode = 'P0001';
     end if;
-    -- A Tag change never overwrites a protected (customer / unverified-origin) row.
-    if p_kind = 'tag_confirmed' and lower(coalesce(t.category_source, '')) = any(coalesce(p_protected_sources, '{}')) then
+    select to_jsonb(t) into cur from public.transactions t where t.id = (r ->> 'id')::uuid and t.user_id = p_user_id;
+    for k in select jsonb_object_keys(r -> 'set') loop
+      if not (k = any(public.tch_writable_fields())) or not cur ? k or not (r -> 'expected') ? k then
+        raise exception 'invalid_request' using errcode = 'P0001';
+      end if;
+    end loop;
+    for k in select jsonb_object_keys(r -> 'expected') loop
+      if not cur ? k then raise exception 'invalid_request' using errcode = 'P0001'; end if;
+      if (cur ->> k) is distinct from (r -> 'expected' ->> k) then raise exception 'stale_row' using errcode = 'P0001'; end if;
+    end loop;
+    if v_kind in ('tag_confirmed', 'tag_automatic')
+       and lower(coalesce(cur ->> 'category_source', '')) = any(coalesce(p_protected_sources, '{}')) then
       raise exception 'protected_row' using errcode = 'P0001';
     end if;
-    update public.transactions
-       set category = r->>'new_category',
-           subcategory = r->>'new_subcategory',
-           category_source = r->>'new_source',
-           updated_at = now()
-     where id = t.id and user_id = p_user_id;
-    v_hist := public.tch_append(p_user_id, t.id, p_kind, p_action, p_receipt_ref, null,
-      t.category, t.subcategory, t.category_source, r->>'new_category', r->>'new_subcategory', r->>'new_source');
-    v_hist_ids := v_hist_ids || v_hist;
+    select string_agg(format('%I = ($1 ->> %L)', key, key), ', ') into v_sets from jsonb_object_keys(r -> 'set') key;
+    execute format('update public.transactions set %s, updated_at = now() where id = $2 and user_id = $3', v_sets)
+      using r -> 'set', (r ->> 'id')::uuid, p_user_id;
   end loop;
-  return jsonb_build_object('applied', v_n, 'history_ids', to_jsonb(v_hist_ids));
+
+  perform set_config('xai.tch_ctx', '', true);
+  select min(seq), max(seq) into v_first, v_last from public.transaction_change_history
+   where user_id = p_user_id and db_txid = txid_current();
+  return jsonb_build_object('applied', v_n, 'first_seq', v_first, 'last_seq', v_last);
 end $$;
 
--- ── 2b. Atomic type (direction) change + record ─────────────────────────────
--- The customer's income/expense change from the drawer. p_expected_type = the type the drawer showed
--- (stale check). When switching to income the category is set to p_set_category / p_set_source (today
--- 'Income' / 'user_type_fix'), exactly as tag-action fix_type does now.
--- Raises: invalid_request, not_owned, stale_row.
-create or replace function public.tag_apply_type_change(
-  p_user_id uuid, p_tx uuid, p_expected_type text, p_new_type text, p_set_category text, p_set_source text, p_receipt_ref text
+-- ── 4. Signed undo of one confirmed Tag change ───────────────────────────────
+-- p_original_proposal_ref: the proposal the customer confirmed (its records are undone).
+-- p_ctx: the UNDO's own confirmation identity { session_id, proposal_ref, confirm_ref,
+--   proposal_fingerprint } — the customer confirmed a signed undo proposal; all required.
+-- p_expected_fingerprint: tch_fingerprint of the transaction ids the undo proposal covered.
+-- Errors (nothing undone): invalid_request, missing_confirmation, nothing_to_undo, stale_proposal,
+--   not_owned, stale_row.
+create or replace function public.revert_transaction_correction(
+  p_user_id uuid, p_original_proposal_ref text, p_ctx jsonb, p_expected_fingerprint text
 ) returns jsonb language plpgsql set search_path = public, pg_temp as $$
-declare t record; v_hist bigint;
+declare v_ids uuid[]; v_n int; v_locked int; h record; cur jsonb; k text; v_sets text; v_count int := 0;
 begin
-  if p_user_id is null or p_tx is null or p_new_type not in ('income', 'expense') then raise exception 'invalid_request' using errcode = 'P0001'; end if;
-  perform pg_advisory_xact_lock(hashtextextended('tch:' || p_user_id::text, 0));
-  select id, type, category, subcategory, category_source into t from public.transactions where id = p_tx and user_id = p_user_id for update;
-  if not found then raise exception 'not_owned' using errcode = 'P0001'; end if;
-  if lower(coalesce(t.type, 'expense')) is distinct from lower(coalesce(p_expected_type, 'expense')) then raise exception 'stale_row' using errcode = 'P0001'; end if;
-  update public.transactions
-     set type = p_new_type,
-         category = coalesce(p_set_category, category),
-         category_source = case when p_set_category is null then category_source else p_set_source end,
-         updated_at = now()
-   where id = t.id and user_id = p_user_id;
-  v_hist := public.tch_append(p_user_id, t.id, 'customer_type_change', 'type_fix', p_receipt_ref, null,
-    t.category, t.subcategory, t.category_source, coalesce(p_set_category, t.category), t.subcategory,
-    case when p_set_category is null then t.category_source else p_set_source end, lower(coalesce(t.type, 'expense')), p_new_type);
-  return jsonb_build_object('applied', 1, 'history_id', v_hist);
-end $$;
-
--- ── 3. Atomic undo of one confirmed change ───────────────────────────────────
--- Undoes every record of the confirmed change p_receipt_ref (change_kind 'tag_confirmed', not yet
--- reverted). p_expected_fingerprint = the undo proposal's fingerprint over those transaction ids.
--- Every row must still be exactly as that change left it (new_category / new_subcategory / new_source);
--- otherwise nothing is undone ('stale_row'), and the customer is offered a fresh undo proposal.
--- Raises: invalid_request, nothing_to_undo, stale_proposal, not_owned, stale_row.
-create or replace function public.tag_revert_change(
-  p_user_id uuid, p_receipt_ref text, p_revert_receipt_ref text, p_expected_fingerprint text
-) returns jsonb language plpgsql set search_path = public, pg_temp as $$
-declare v_ids uuid[]; v_n int; v_locked int; h record; t record; v_hist bigint; v_count int := 0;
-begin
-  if p_user_id is null or coalesce(p_receipt_ref, '') = '' then raise exception 'invalid_request' using errcode = 'P0001'; end if;
-  perform pg_advisory_xact_lock(hashtextextended('tch:' || p_user_id::text, 0));
-  select array_agg(transaction_id order by transaction_id) into v_ids
-    from public.transaction_change_history o
-   where o.user_id = p_user_id and o.receipt_ref = p_receipt_ref and o.change_kind = 'tag_confirmed'
-     and not exists (select 1 from public.transaction_change_history r where r.reverts_id = o.id);
-  v_n := coalesce(array_length(v_ids, 1), 0);
+  if p_user_id is null or coalesce(p_original_proposal_ref, '') = '' then raise exception 'invalid_request' using errcode = 'P0001'; end if;
+  if coalesce(p_ctx ->> 'session_id', '') = '' or coalesce(p_ctx ->> 'proposal_ref', '') = ''
+     or coalesce(p_ctx ->> 'confirm_ref', '') = '' or coalesce(p_ctx ->> 'proposal_fingerprint', '') = '' then
+    raise exception 'missing_confirmation' using errcode = 'P0001';
+  end if;
+  -- Lock order everywhere: transaction rows first, then the customer's chain lock (taken by the
+  -- trigger). A concurrent second undo waits on the row locks, then finds the rows already restored
+  -- ('stale_row'); the unique index tch_one_revert is the final guard.
+  select array_agg(o.transaction_id) into v_ids from public.transaction_change_history o
+   where o.user_id = p_user_id and o.proposal_ref = p_original_proposal_ref and o.change_kind = 'tag_confirmed'
+     and not exists (select 1 from public.transaction_change_history x where x.reverts_id = o.id);
+  v_n := coalesce(cardinality(v_ids), 0);
   if v_n = 0 then raise exception 'nothing_to_undo' using errcode = 'P0001'; end if;
+  if (select count(distinct x) from unnest(v_ids) x) <> v_n then raise exception 'invalid_request' using errcode = 'P0001'; end if;
   if p_expected_fingerprint is null or public.tch_fingerprint(v_ids) <> p_expected_fingerprint then
     raise exception 'stale_proposal' using errcode = 'P0001';
   end if;
-  select count(*) into v_locked from (select 1 from public.transactions where id = any(v_ids) and user_id = p_user_id for update) s;
+  select count(*) into v_locked from (
+    select 1 from public.transactions where id = any(v_ids) and user_id = p_user_id order by id for update) s;
   if v_locked <> v_n then raise exception 'not_owned' using errcode = 'P0001'; end if;
+
+  perform set_config('xai.tch_ctx', jsonb_build_object('kind', 'tag_revert', 'action', 'revert_tag_change',
+    'session_id', p_ctx ->> 'session_id', 'proposal_ref', p_ctx ->> 'proposal_ref', 'confirm_ref', p_ctx ->> 'confirm_ref',
+    'proposal_fingerprint', p_ctx ->> 'proposal_fingerprint')::text, true);
   for h in
     select o.* from public.transaction_change_history o
-     where o.user_id = p_user_id and o.receipt_ref = p_receipt_ref and o.change_kind = 'tag_confirmed'
-       and not exists (select 1 from public.transaction_change_history r where r.reverts_id = o.id)
+     where o.user_id = p_user_id and o.proposal_ref = p_original_proposal_ref and o.change_kind = 'tag_confirmed'
+       and not exists (select 1 from public.transaction_change_history x where x.reverts_id = o.id)
      order by o.seq
   loop
-    select id, category, subcategory, category_source into t from public.transactions where id = h.transaction_id and user_id = p_user_id;
-    if t.category is distinct from h.new_category or t.subcategory is distinct from h.new_subcategory or t.category_source is distinct from h.new_source then
-      raise exception 'stale_row' using errcode = 'P0001';
-    end if;
-    update public.transactions
-       set category = h.previous_category, subcategory = h.previous_subcategory, category_source = h.previous_source, updated_at = now()
-     where id = t.id and user_id = p_user_id;
-    v_hist := public.tch_append(p_user_id, t.id, 'tag_revert', 'revert_tag_change', p_revert_receipt_ref, h.id,
-      h.new_category, h.new_subcategory, h.new_source, h.previous_category, h.previous_subcategory, h.previous_source);
+    select to_jsonb(t) into cur from public.transactions t where t.id = h.transaction_id and t.user_id = p_user_id;
+    for k in select jsonb_object_keys(h.new_values) loop
+      if (cur -> k) is distinct from (h.new_values -> k) then raise exception 'stale_row' using errcode = 'P0001'; end if;
+    end loop;
+    perform set_config('xai.tch_reverts', h.id::text, true);
+    select string_agg(format('%I = ($1 ->> %L)', key, key), ', ') into v_sets from jsonb_object_keys(h.previous_values) key;
+    execute format('update public.transactions set %s, updated_at = now() where id = $2 and user_id = $3', v_sets)
+      using h.previous_values, h.transaction_id, p_user_id;
     v_count := v_count + 1;
   end loop;
+  -- A concurrent undo committed first (seen after the row locks): never report a partial or empty
+  -- undo as success.
+  if v_count <> v_n then raise exception 'nothing_to_undo' using errcode = 'P0001'; end if;
+  perform set_config('xai.tch_ctx', '', true);
+  perform set_config('xai.tch_reverts', '', true);
   return jsonb_build_object('reverted', v_count);
 end $$;
 
--- ── 4. Read-only chain verification ──────────────────────────────────────────
-create or replace function public.tag_verify_change_history(p_user_id uuid)
+-- ── 4b. Atomic split ─────────────────────────────────────────────────────────
+-- p_expected: the original as the drawer saw it; must include amount (compared as a number) and
+--   category_source; any other keys are compared exactly.
+-- p_splits: [{ amount (positive, at most 2 decimals), category, subcategory }], 2..50 parts. The first
+--   part stays on the original row; the others become new rows that copy the original's merchant,
+--   description, dates, type/direction, import and document. Parts must add up EXACTLY to the
+--   original amount (no rounding tolerance: money is never created or lost).
+-- p_ctx: { session_id, proposal_ref, confirm_ref } identifying the customer's confirmation (optional).
+-- Errors (nothing changes): invalid_request, not_owned, stale_row, amount_mismatch.
+create or replace function public.split_transaction(
+  p_user_id uuid, p_original_id uuid, p_expected jsonb, p_splits jsonb, p_ctx jsonb
+) returns jsonb language plpgsql set search_path = public, pg_temp as $$
+declare
+  orig jsonb; v_n int; v_total numeric; v_sign numeric; sp jsonb; v_i int := 0; k text;
+  v_obj jsonb; v_cols text; v_id uuid; v_created uuid[] := '{}';
+  v_copy text[] := array['user_id', 'merchant_name', 'merchant', 'description', 'posted_at', 'date', 'transaction_date', 'txn_date', 'type', 'direction', 'import_id', 'document_id'];
+begin
+  if p_user_id is null or p_original_id is null or jsonb_typeof(p_splits) is distinct from 'array'
+     or jsonb_typeof(p_expected) is distinct from 'object' or not p_expected ? 'amount' or not p_expected ? 'category_source' then
+    raise exception 'invalid_request' using errcode = 'P0001';
+  end if;
+  v_n := jsonb_array_length(p_splits);
+  if v_n < 2 or v_n > 50 then raise exception 'invalid_request' using errcode = 'P0001'; end if;
+  for sp in select * from jsonb_array_elements(p_splits) loop
+    if jsonb_typeof(sp -> 'amount') is distinct from 'number' or (sp ->> 'amount')::numeric <= 0
+       or (sp ->> 'amount')::numeric <> round((sp ->> 'amount')::numeric, 2) or coalesce(sp ->> 'category', '') = '' then
+      raise exception 'invalid_request' using errcode = 'P0001';
+    end if;
+  end loop;
+
+  select to_jsonb(t) into orig from public.transactions t where t.id = p_original_id and t.user_id = p_user_id for update;
+  if orig is null then raise exception 'not_owned' using errcode = 'P0001'; end if;
+  for k in select jsonb_object_keys(p_expected) loop
+    if not orig ? k then raise exception 'invalid_request' using errcode = 'P0001'; end if;
+    if k = 'amount' then
+      if (orig ->> 'amount')::numeric is distinct from (p_expected ->> 'amount')::numeric then raise exception 'stale_row' using errcode = 'P0001'; end if;
+    elsif (orig ->> k) is distinct from (p_expected ->> k) then raise exception 'stale_row' using errcode = 'P0001'; end if;
+  end loop;
+  select sum((e ->> 'amount')::numeric) into v_total from jsonb_array_elements(p_splits) e;
+  if v_total <> abs((orig ->> 'amount')::numeric) then raise exception 'amount_mismatch' using errcode = 'P0001'; end if;
+  v_sign := case when (orig ->> 'amount')::numeric < 0 then -1 else 1 end;
+
+  perform set_config('xai.tch_ctx', jsonb_build_object('kind', 'customer_edit', 'action', 'split_transaction',
+    'session_id', p_ctx ->> 'session_id', 'proposal_ref', p_ctx ->> 'proposal_ref', 'confirm_ref', p_ctx ->> 'confirm_ref',
+    'split_of', p_original_id::text)::text, true);
+  for sp in select * from jsonb_array_elements(p_splits) loop
+    v_i := v_i + 1;
+    if v_i = 1 then
+      update public.transactions
+         set amount = v_sign * (sp ->> 'amount')::numeric, category = sp ->> 'category', subcategory = nullif(sp ->> 'subcategory', ''),
+             category_source = 'user_split', updated_at = now()
+       where id = p_original_id and user_id = p_user_id;
+    else
+      v_id := gen_random_uuid();
+      select coalesce(jsonb_object_agg(key, value), '{}') into v_obj from jsonb_each(orig) where key = any(v_copy);
+      v_obj := v_obj || jsonb_build_object('id', v_id, 'amount', v_sign * (sp ->> 'amount')::numeric, 'category', sp ->> 'category',
+        'subcategory', nullif(sp ->> 'subcategory', ''), 'category_source', 'user_split', 'created_at', now(), 'updated_at', now());
+      select string_agg(format('%I', key), ', ') into v_cols from jsonb_object_keys(v_obj) key;
+      execute format('insert into public.transactions (%1$s) select %1$s from jsonb_populate_record(null::public.transactions, $1)', v_cols)
+        using v_obj;
+      v_created := v_created || v_id;
+    end if;
+  end loop;
+  perform set_config('xai.tch_ctx', '', true);
+  return jsonb_build_object('original', p_original_id, 'created', to_jsonb(v_created));
+end $$;
+
+-- ── 5. Read-only chain check ─────────────────────────────────────────────────
+create or replace function public.verify_transaction_change_history(p_user_id uuid)
 returns jsonb language plpgsql stable set search_path = public, pg_temp as $$
-declare h record; v_prev text := null; v_expect text; v_n bigint := 0;
+declare h record; v_prev text := null; v_n bigint := 0;
 begin
   for h in select * from public.transaction_change_history where user_id = p_user_id order by seq loop
-    v_expect := encode(sha256(convert_to(public.tch_record_text(h.user_id, h.seq, h.transaction_id, h.change_kind, h.action, h.receipt_ref, h.reverts_id,
-      h.previous_category, h.previous_subcategory, h.previous_source, h.new_category, h.new_subcategory, h.new_source, h.previous_type, h.new_type, v_prev), 'UTF8')), 'hex');
-    if h.prev_hash is distinct from v_prev or h.hash <> v_expect or h.seq <> v_n + 1 then
+    if h.seq <> v_n + 1 or h.prev_hash is distinct from v_prev or h.hash <> public.tch_record_hash(
+         h.user_id, h.seq, h.transaction_id, h.change_kind, h.action, h.db_role, h.actor_user_id, h.session_id, h.proposal_ref,
+         h.confirm_ref, h.proposal_fingerprint, h.reverts_id, h.previous_values, h.new_values, v_prev) then
       return jsonb_build_object('ok', false, 'first_broken_seq', h.seq, 'records_checked', v_n);
     end if;
     v_prev := h.hash; v_n := v_n + 1;
@@ -263,15 +445,34 @@ begin
   return jsonb_build_object('ok', true, 'records_checked', v_n);
 end $$;
 
--- Service role only (Netlify functions). Client roles can never call the write functions.
-revoke all on function public.tag_apply_category_change(uuid, text, text, text, jsonb, text, text[]) from public, anon, authenticated;
-revoke all on function public.tag_revert_change(uuid, text, text, text) from public, anon, authenticated;
-revoke all on function public.tag_apply_type_change(uuid, uuid, text, text, text, text, text) from public, anon, authenticated;
-revoke all on function public.tag_verify_change_history(uuid) from public, anon, authenticated;
-revoke all on function public.tch_append(uuid, uuid, text, text, text, bigint, text, text, text, text, text, text, text, text) from public, anon, authenticated;
-grant execute on function public.tag_apply_category_change(uuid, text, text, text, jsonb, text, text[]) to service_role;
-grant execute on function public.tag_revert_change(uuid, text, text, text) to service_role;
-grant execute on function public.tag_apply_type_change(uuid, uuid, text, text, text, text, text) to service_role;
-grant execute on function public.tag_verify_change_history(uuid) to service_role;
+-- ── 6. Account deletion only ─────────────────────────────────────────────────
+create or replace function public.purge_transaction_change_history(p_user_id uuid)
+returns bigint language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_n bigint;
+begin
+  if p_user_id is null then raise exception 'invalid_request' using errcode = 'P0001'; end if;
+  perform set_config('xai.tch_purge_user', p_user_id::text, true);
+  delete from public.transaction_change_history where user_id = p_user_id;
+  get diagnostics v_n = row_count;
+  perform set_config('xai.tch_purge_user', '', true);
+  return v_n;
+end $$;
+
+-- ── Grants: server (service role) only ───────────────────────────────────────
+revoke all on function public.apply_transaction_correction(uuid, jsonb, jsonb, text, text[]) from public, anon, authenticated;
+revoke all on function public.revert_transaction_correction(uuid, text, jsonb, text) from public, anon, authenticated;
+revoke all on function public.verify_transaction_change_history(uuid) from public, anon, authenticated;
+revoke all on function public.purge_transaction_change_history(uuid) from public, anon, authenticated;
+revoke all on function public.split_transaction(uuid, uuid, jsonb, jsonb, jsonb) from public, anon, authenticated;
+revoke all on function public.tch_append_record(uuid, uuid, text, text, uuid, jsonb, bigint, jsonb, jsonb) from public, anon, authenticated, service_role;
+revoke all on function public.tch_record_insert() from public, anon, authenticated;
+revoke all on function public.tch_record_change() from public, anon, authenticated;
+revoke all on function public.tch_owner_immutable() from public, anon, authenticated;
+revoke all on function public.tch_block_mutation() from public, anon, authenticated;
+grant execute on function public.apply_transaction_correction(uuid, jsonb, jsonb, text, text[]) to service_role;
+grant execute on function public.revert_transaction_correction(uuid, text, jsonb, text) to service_role;
+grant execute on function public.split_transaction(uuid, uuid, jsonb, jsonb, jsonb) to service_role;
+grant execute on function public.verify_transaction_change_history(uuid) to service_role;
+grant execute on function public.purge_transaction_change_history(uuid) to service_role;
 
 commit;
