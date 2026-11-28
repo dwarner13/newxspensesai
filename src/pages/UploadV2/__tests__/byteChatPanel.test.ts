@@ -27,8 +27,9 @@ describe('Byte chat panel', () => {
   it('shows the thinking indicator only while a real request is in flight', () => {
     expect(panel).toMatch(/\{isStreaming && lastIsUser && \(/);
   });
-  it('uses 16 px conversation text and Prime\'s line height and message gap', () => {
-    expect(panel).toMatch(/export const BYTE_TEXT_PX = 16;/);
+  it('uses the shared 17 px desktop / 16 px mobile text, line height and message gap', () => {
+    expect(panel).toMatch(/const textPx = chatTextSize\(isMobile\);/);
+    expect(panel).not.toMatch(/BYTE_TEXT_PX/);
     expect(panel).toMatch(/lineHeight: CHAT_VISUALS\.lineHeight/);
     expect(panel).toMatch(/gap: CHAT_VISUALS\.messageGap/);
   });

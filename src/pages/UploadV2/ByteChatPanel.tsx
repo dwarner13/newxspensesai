@@ -22,13 +22,11 @@ import { ConversationControls, UnsavedReplyNotice } from "@/components/chat/Conv
 import { ChatIdentity } from "@/components/chat/ChatHeader";
 import { ThinkingIndicator } from "@/components/chat/ThinkingIndicator";
 import { isUnsavedReply } from "@/lib/employeeChat";
-import { CHAT_VISUALS } from "@/lib/chatVisualStandards";
+import { CHAT_VISUALS, chatTextSize } from "@/lib/chatVisualStandards";
 import { PrimeChatInput } from "../PrimeChatV2/PrimeChatInput";
 
 export const BYTE_TEAL = "#2dd4bf";
 const T = { bg: "#080f1e", surface: "#0f1729", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd" };
-/** Owner preference (2026-11-28): 16 px conversation text. */
-export const BYTE_TEXT_PX = 16;
 
 /** Byte's mark: a statement page with a check, in teal. */
 export function ByteMark({ size }: { size: number }) {
@@ -74,6 +72,9 @@ export function ByteChatPanel({ onClose }: Props) {
   }, []);
   useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [messages.length, isStreaming]);
   const handleClose = () => { setOpen(false); setTimeout(onClose, 300); };
+  // Owner "BYTE DESIGN V2 APPROVAL" 2026-11-28: the shared standard for every AI employee,
+  // 17 px desktop / 16 px mobile (16 also avoids iOS zoom).
+  const textPx = chatTextSize(isMobile);
 
   const chatMsgs = messages.filter(m => m.role === "user" || (m.role === "assistant" && !m.meta?.isGreeting));
   const lastIsUser = chatMsgs.length > 0 && chatMsgs[chatMsgs.length - 1].role === "user";
@@ -119,7 +120,7 @@ export function ByteChatPanel({ onClose }: Props) {
           {chatMsgs.length === 0 && (
             <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
               <ByteLogo size={CHAT_VISUALS.messageAvatar} />
-              <div style={{ fontSize: BYTE_TEXT_PX, lineHeight: CHAT_VISUALS.lineHeight, color: T.muted, padding: "11px 15px", borderRadius: "14px 14px 14px 4px", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.06)" }}>
+              <div style={{ fontSize: textPx, lineHeight: CHAT_VISUALS.lineHeight, color: T.muted, padding: "11px 15px", borderRadius: "14px 14px 14px 4px", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.06)" }}>
                 Hi, I&apos;m Byte. Ask me about the statements you&apos;ve uploaded.
               </div>
             </div>
@@ -129,7 +130,7 @@ export function ByteChatPanel({ onClose }: Props) {
               {m.role === "assistant" && <ByteLogo size={CHAT_VISUALS.messageAvatar} />}
               <div style={{ maxWidth: "85%" }}>
                 <div style={{
-                  padding: "11px 15px", fontSize: BYTE_TEXT_PX, lineHeight: CHAT_VISUALS.lineHeight, color: T.text,
+                  padding: "11px 15px", fontSize: textPx, lineHeight: CHAT_VISUALS.lineHeight, color: T.text,
                   whiteSpace: "pre-wrap", overflowWrap: "break-word",
                   borderRadius: m.role === "user" ? "14px 14px 4px 14px" : "14px 14px 14px 4px",
                   background: m.role === "user" ? `${BYTE_TEAL}26` : "rgba(255,255,255,0.04)",
