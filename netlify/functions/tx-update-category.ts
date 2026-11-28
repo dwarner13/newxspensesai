@@ -2,6 +2,7 @@ import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { learnFromCorrection } from './_shared/tag-learning.js';
+import { toActivityRow } from './_shared/tagProposals.js';
 import { IMPORT_COMMITTED_ERROR, isImportCommitted } from './_shared/importLifecycle.js';
 
 type RequestBody = {
@@ -24,6 +25,8 @@ type LearnedResult = { applied: boolean; method?: string; vendor?: string | null
  */
 export const AI_ORIGIN_HEADER = 'x-xai-origin';
 export const CUSTOMER_EDIT_SOURCE = 'user_edit';
+/** Correction-history record of a customer edit (kept out of Tag's completed-action counts). */
+export const CUSTOMER_HISTORY_SOURCE = 'user_edit.row';
 type Row = Record<string, any>;
 
 const headers = {
@@ -112,6 +115,28 @@ export const handler: Handler = async (event) => {
         updatePayload.subcategory_source = CUSTOMER_EDIT_SOURCE;
       }
 
+      // Correction history (owner "TAG APPROVAL RECONCILIATION" 2026-11-27; Integrity Part 2 §9: no
+      // change ships without its record). The customer's edit is recorded FIRST ('user_edit.row', with
+      // the value before it); no record → no change; voided if the update does not apply.
+      const { data: histRow, error: histErr } = await sb.from('tag_activity_log').insert(toActivityRow(auth.userId, {
+        change_source: CUSTOMER_HISTORY_SOURCE, change_note: 'Customer edit in the app; reversible',
+        merchant_name: null, transaction_id: id,
+        previous_category: (existing as { category?: string | null }).category ?? null,
+        previous_subcategory: (existing as { subcategory?: string | null }).subcategory ?? null,
+        new_category: category,
+        new_subcategory: Object.prototype.hasOwnProperty.call(updatePayload, 'subcategory') ? (updatePayload.subcategory ?? null) : ((existing as { subcategory?: string | null }).subcategory ?? null),
+      })).select('id').maybeSingle();
+      const historyId = !histErr && histRow && (histRow as { id?: unknown }).id !== undefined ? String((histRow as { id: unknown }).id) : null;
+      if (!historyId) {
+        return { statusCode: 503, headers, body: JSON.stringify({ error: 'history_not_saved', retryable: true, message: "We couldn't save the record of this change, so nothing was changed. Please try again." }) };
+      }
+      const voidHistory = async () => {
+        const { error: voidErr } = await sb.from('tag_activity_log')
+          .update({ change_source: `${CUSTOMER_HISTORY_SOURCE}.void`, change_note: 'Not applied (row unchanged); kept for the record' })
+          .eq('id', historyId).eq('user_id', auth.userId);
+        if (voidErr) console.warn('[tx-update-category] could not void an unapplied change record');
+      };
+
       let updateError: any = null;
       let updatedRows: unknown = null;
       ({ error: updateError, data: updatedRows } = await sb
@@ -120,6 +145,7 @@ export const handler: Handler = async (event) => {
         .eq('id', id)
         .eq('user_id', auth.userId)
         .select('id'));
+      if (updateError || !Array.isArray(updatedRows) || updatedRows.length !== 1) await voidHistory();
 
       if (updateError) {
         const code = String(updateError.code || '').trim();
