@@ -109,7 +109,8 @@ describe('C1 / AR1b-TG-46 — the legacy income-to-expense pass is deleted', () 
 
   it('normal categorization still runs and the response contract is unchanged', async () => {
     const { json } = await invoke();
-    expect(Object.keys(json).sort()).toEqual(['ok', 'reclassified', 'skippedProtected', 'total', 'typeEnforced', 'updated'].sort());
+    // importId / failed / complete added 2026-11-28 (import-scoped run; honest completion) — additive.
+    expect(Object.keys(json).sort()).toEqual(['complete', 'failed', 'importId', 'ok', 'reclassified', 'skippedProtected', 'total', 'typeEnforced', 'updated'].sort());
     expect(json.ok).toBe(true);
     expect(json.total).toBe(1);
     const catUpdates = txUpdates().filter((c) => c.filters.some(([k, v]) => k === 'id' && v === 'tx-unc'));

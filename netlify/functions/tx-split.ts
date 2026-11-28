@@ -5,6 +5,7 @@
  */
 
 import type { Handler } from '@netlify/functions';
+import { createHash, randomUUID } from 'node:crypto';
 import { serverSupabase } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { toActivityRow } from './_shared/tagProposals.js';
@@ -90,7 +91,11 @@ export const handler: Handler = async (event) => {
   let insertFailed = false;
   for (let i = 1; i < splits.length; i++) {
     const sp = splits[i];
+    // Dedupe key (transactions.hash, UNIQUE): each split row gets its own value, so equal parts never
+    // collide with each other or the original (Architecture HQ R4).
+    const ownHash = 'hash' in original ? { hash: createHash('sha256').update(`${original.hash ?? ''}:split:${randomUUID()}`).digest('hex') } : {};
     const { data: ins, error: insertErr } = await sb.from('transactions').insert({
+      ...ownHash,
       user_id: auth.userId,
       merchant_name: original.merchant_name,
       merchant: original.merchant,

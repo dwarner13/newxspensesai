@@ -157,6 +157,8 @@ function applyRules(merchant: string): string | null {
   return null;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const handler: Handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers, body: '' };
   if (event.httpMethod !== 'POST') {
@@ -181,12 +183,35 @@ export const handler: Handler = async (event) => {
     ? Math.max(1, Math.min(1000, Math.floor(requestedLimit)))
     : 300;
 
+  // Owner "SHARED IMPORT APPROVAL FOLLOW-UP" (2026-11-28): commit-import triggers Tag for THAT import.
+  // Optional importId scopes every pass to that import of THIS customer (from the JWT), and only a
+  // committed import is categorized (never a failed or unapproved one). Without importId: unchanged.
+  const rawImportId = body.importId ?? body.import_id;
+  let importId: string | null = null;
+  if (rawImportId !== undefined && rawImportId !== null) {
+    if (typeof rawImportId !== 'string' || !UUID_RE.test(rawImportId)) {
+      return { statusCode: 400, headers, body: JSON.stringify({ ok: false, error: 'invalid_import_id' }) };
+    }
+    const { data: imp, error: impErr } = await supabase.from('imports').select('id, status')
+      .eq('id', rawImportId).eq('user_id', userId).maybeSingle();
+    if (impErr) return { statusCode: 503, headers, body: JSON.stringify({ ok: false, error: 'import_unavailable', retryable: true }) };
+    if (!imp) return { statusCode: 404, headers, body: JSON.stringify({ ok: false, error: 'import_not_found' }) };
+    if ((imp as { status?: unknown }).status !== 'committed') {
+      return { statusCode: 409, headers, body: JSON.stringify({ ok: false, error: 'import_not_committed', status: (imp as { status?: unknown }).status ?? null }) };
+    }
+    importId = rawImportId;
+  }
+
+  // Adds the import filter when scoped (one statement per query, so the AR-1b scanner still sees the
+  // capped read — it is a work queue, reported as complete:false when the cap is reached).
+  const scoped = <T,>(q: T): T => (importId ? (q as unknown as { eq: (c: string, v: string) => T }).eq('import_id', importId) : q);
+
   // 1. Fetch uncategorized committed transactions (newest first, large batch)
-  const { data: rows, error } = await supabase
+  const { data: rows, error } = await scoped(supabase
     .from('transactions')
     .select('id, merchant_name, merchant, amount, description, type, category, category_source')
     .eq('user_id', userId)
-    .or('category.is.null,category.eq.Uncategorized,category.eq.Other')
+    .or('category.is.null,category.eq.Uncategorized,category.eq.Other'))
     .order('posted_at', { ascending: false })
     .limit(limit);
 
@@ -198,8 +223,11 @@ export const handler: Handler = async (event) => {
   // C4 Batch 1 / owner GO 2026-11-25: customer-confirmed, possibly-approved (tag_rule / tag_chat) and
   // unknown-provenance classifications — including an approved "Other" — are never touched.
   const { writable: txs, skippedProtected } = partitionAutoWritable(rows || []);
+  // More rows may remain when the read filled the limit: never report "finished" then (call again —
+  // already-categorized and protected rows are never touched, so a repeat call is safe).
+  const truncated = (rows || []).length >= limit;
   if (txs.length === 0) {
-    return { statusCode: 200, headers, body: JSON.stringify({ ok: true, updated: 0, total: 0, skippedProtected }) };
+    return { statusCode: 200, headers, body: JSON.stringify({ ok: true, updated: 0, total: 0, skippedProtected, importId, complete: !truncated, failed: 0 }) };
   }
 
   // 2. Build vendor keys for memory lookup
@@ -335,6 +363,7 @@ export const handler: Handler = async (event) => {
 
   // 5. Batch update (parallel, per-row since categories differ)
   let updated = 0;
+  let failed = 0;
   if (updates.length > 0) {
     const results = await Promise.allSettled(
       updates.map((u) => {
@@ -362,20 +391,23 @@ export const handler: Handler = async (event) => {
     updated = results.filter(
       (r) => r.status === 'fulfilled' && !r.value.error && Array.isArray(r.value.data) && r.value.data.length === 1
     ).length;
+    failed = results.filter((r) => r.status === 'rejected' || !!r.value.error).length;
   }
 
   safeLog('info', `[tag-categorize-committed] Updated ${updated}/${txs.length}`, { userId });
 
   // Second pass: reclassify any remaining "Other" using merchant map
   let reclassified = 0;
+  let secondPassFailed = false;
   const typeEnforced = 0; // no pass changes type any more (AR1b-TG-46); kept in the response contract
   try {
-    const { data: otherTxs } = await supabase
+    const { data: otherTxs, error: otherErr } = await scoped(supabase
       .from('transactions')
       .select('id, merchant_name, description, category, category_source')
       .eq('user_id', userId)
-      .eq('category', 'Other')
+      .eq('category', 'Other'))
       .limit(500);
+    if (otherErr) secondPassFailed = true;
     // Only an "Other" that automation assigned; a customer's / possibly-approved / unknown "Other" stays.
     const replaceableOther = (otherTxs || []).filter(isAutoWritable);
     if (replaceableOther.length > 0) {
@@ -396,16 +428,18 @@ export const handler: Handler = async (event) => {
             .or(AUTO_UPDATE_CATEGORY_FILTER).or(AUTO_UPDATE_SOURCE_FILTER)
             .select('id');
           if (!upErr && Array.isArray(done) && done.length === 1) reclassified++;
+          if (upErr) secondPassFailed = true;
         } else {
-          await supabase.from('transactions').update({
+          const { error: nrErr } = await supabase.from('transactions').update({
             category: 'Needs Review', category_source: 'needs_review', updated_at: new Date().toISOString(),
           }).eq('id', tx.id).eq('user_id', userId)
             .or(AUTO_UPDATE_CATEGORY_FILTER).or(AUTO_UPDATE_SOURCE_FILTER);
+          if (nrErr) secondPassFailed = true;
         }
       }
       if (reclassified > 0) safeLog('info', `[tag-categorize-committed] Reclassified ${reclassified} Other -> real categories`, { userId });
     }
-  } catch { /* non-blocking */ }
+  } catch { secondPassFailed = true; /* non-blocking, but never reported as finished */ }
 
   // AR1b-TG-46 (unified financial engine, owner GO 2026-11-26; AI Architecture HQ verdict: delete):
   // the legacy "known-expense merchant" pass — which rewrote type AND negated amount on income rows
@@ -415,6 +449,8 @@ export const handler: Handler = async (event) => {
   return {
     statusCode: 200,
     headers,
-    body: JSON.stringify({ ok: true, updated, reclassified, typeEnforced, total: txs.length, skippedProtected }),
+    // complete: every row Tag read was processed without an error and nothing was left unread. Callers
+    // must not report categorization as finished unless complete === true.
+    body: JSON.stringify({ ok: true, updated, reclassified, typeEnforced, total: txs.length, skippedProtected, importId, failed, complete: !truncated && failed === 0 && !secondPassFailed }),
   };
 };
