@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { FINANCIAL_LABELS } from "@/lib/financialLabels";
+import { SuggestedIncomeLine } from "@/components/finance/SuggestedIncome";
 import { FinancialStateNotice, formatMoney } from "@/components/finance/FinancialState";
 import { needsReviewText } from "@/lib/insightWording";
 import { createPortal } from "react-dom";
@@ -325,6 +326,7 @@ export default function CategoriesPageV2() {
             <div>
               <div style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: 1, color: KA.dim, fontWeight: 700 }}>{FINANCIAL_LABELS.actualIncome}</div>
               <div style={{ fontSize: isMobile ? 20 : 22, fontWeight: 800, color: THEME.green }}>${fmt(data.totalIncome)}</div>
+              <SuggestedIncomeLine summary={data.summary} currency={data.summary.scope.currency} color={KA.dim} fontSize={11} />
             </div>
             <div>
               {/* M-CAT: the note sits on its own line so the half-width phone tile never wraps mid-label. */}

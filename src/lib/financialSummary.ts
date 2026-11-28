@@ -18,6 +18,9 @@ export interface PeriodRow {
   actualIncome: number; actualSpending: number; refunds: number; count: number;
   /** Owner O-C7-1 (Prime HQ f4734a9b): part of deposits; absent until the engine serves it. */
   unconfirmedMoneyIn?: number;
+  /** Owner AR-1c two-tier (Prime HQ cd54ebd5): income / refunds suggested by category, not confirmed. */
+  incomeSuggested?: number;
+  refundsSuggested?: number;
 }
 export interface CalendarMonth extends PeriodRow { coverage: 'complete' | 'partial' | 'unknown' | 'none'; comparable: false }
 export interface StatementTotals extends PeriodRow { importId: string; periodStart: string; periodEnd: string }
@@ -47,7 +50,9 @@ export interface FinancialSummary {
     allowed: { recordedTotals: boolean; completenessClaims: boolean; comparisons: boolean };
     totalsLabel: string;
   };
-  labels: { deposits: Money; withdrawals: Money; netCashFlow: Money; actualIncome: Money; actualSpending: Money; refunds: Money; unconfirmedMoneyIn?: Money };
+  labels: { deposits: Money; withdrawals: Money; netCashFlow: Money; actualIncome: Money; actualSpending: Money; refunds: Money; unconfirmedMoneyIn?: Money;
+    /** Owner AR-1c two-tier: actualIncome / refunds are CONFIRMED only; these are the rest, never added in. */
+    incomeSuggested?: Money; refundsSuggested?: Money };
   netExcludingTransfersAndSavings: Money;
   spendingByCategory: SpendingCategory[];
   categories: CategoryTotal[];

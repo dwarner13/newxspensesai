@@ -1,5 +1,6 @@
 import { useState, useCallback } from "react";
 import { FINANCIAL_LABELS } from "@/lib/financialLabels";
+import { suggestedIncomeText } from "@/components/finance/SuggestedIncome";
 import { FinancialStateNotice } from "@/components/finance/FinancialState";
 import { fetchRowsExport, saveBlob } from "@/lib/financialExport";
 import { useNavigate } from "react-router-dom";
@@ -94,6 +95,7 @@ function IssuerSection({ group, navigate, unconfirmedLabel }: { group: IssuerGro
                   <div style={{ color: T.text, fontWeight: 600, fontSize: 13 }}>{s.earliestDate && s.latestDate ? "Transactions from " + fmtDate(s.earliestDate) + " to " + fmtDateFull(s.latestDate) : "Imported " + fmtDateFull(s.createdAt)}</div>
                   <div style={{ color: T.muted, fontSize: 12, marginTop: 2 }}>{s.txCount} transactions{s.totalSpent !== null ? " · " + FINANCIAL_LABELS.actualSpending + " " + fmtCAD(s.totalSpent) : ""}</div>
                   {s.totalIncome !== null && s.totalIncome > 0 && <div style={{ color: T.green, fontSize: 12, marginTop: 1 }}>{FINANCIAL_LABELS.actualIncome} {fmtCAD(s.totalIncome)}</div>}
+                  {s.incomeSuggested !== null && s.incomeSuggested > 0 && <div style={{ color: T.muted, fontSize: 12, marginTop: 1 }}>{FINANCIAL_LABELS.incomeSuggested} {fmtCAD(s.incomeSuggested)}</div>}
                   {unconfirmedLabel && s.unconfirmedMoneyIn !== null && s.unconfirmedMoneyIn > 0 && <div style={{ color: T.muted, fontSize: 12, marginTop: 1 }}>{unconfirmedLabel} {fmtCAD(s.unconfirmedMoneyIn)}</div>}
                 </div>
                 <button onClick={() => navigate("/dashboard/transactions?importId=" + s.importId)} style={{ padding: "4px 12px", borderRadius: 6, fontSize: 11, fontWeight: 600, background: T.gold + "12", border: "1px solid " + T.gold + "28", color: T.gold, cursor: "pointer", flexShrink: 0 }}>{"View ->"}</button>
@@ -296,7 +298,7 @@ export default function ReportsPageV2() {
           <div style={{ display: "flex", gap: 12, marginBottom: 24, flexWrap: "wrap" }}>
             {data.summary ? (<>
             <StatCard label={FINANCIAL_LABELS.actualSpending} value={fmtCAD(data.grandTotalSpent)} color={T.red} />
-            <StatCard label={FINANCIAL_LABELS.actualIncome} value={fmtCAD(data.grandTotalIncome)} color={T.green} />
+            <StatCard label={FINANCIAL_LABELS.actualIncome} value={fmtCAD(data.grandTotalIncome)} color={T.green} note={suggestedIncomeText(data.summary) ?? undefined} />
             <StatCard label={FINANCIAL_LABELS.deposits} value={fmtCAD(data.deposits)} color={T.text} />
             {data.unconfirmedMoneyIn && data.unconfirmedMoneyIn.count > 0 && (
               <StatCard
