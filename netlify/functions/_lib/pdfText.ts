@@ -269,3 +269,24 @@ export async function extractPdfTextFirst(pdfBuffer: Buffer): Promise<PdfTextFir
   }
   return result;
 }
+
+/**
+ * Per-page text presence (owner 2026-11-28: "missing page evidence must never count as successful page
+ * verification"). A page whose embedded text has no non-whitespace character was NOT read by the text
+ * reader (e.g. a scanned page inside a digital PDF). Same safe load options (eval off).
+ */
+export async function countPdfPagesWithText(pdfBuffer: Buffer | Uint8Array): Promise<{ pagesTotal: number; pagesWithText: number }> {
+  return withPdfDocument(pdfBuffer, { disableWorker: true, stopAtErrors: false, verbosity: 0 }, async (doc) => {
+    let pagesWithText = 0;
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const content = await page.getTextContent();
+      const hasText = Array.isArray(content?.items) && content.items.some((it) => {
+        const str = (it as { str?: unknown } | null)?.str;
+        return typeof str === 'string' && str.trim().length > 0;
+      });
+      if (hasText) pagesWithText += 1;
+    }
+    return { pagesTotal: doc.numPages, pagesWithText };
+  });
+}

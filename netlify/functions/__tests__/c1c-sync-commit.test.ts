@@ -204,7 +204,9 @@ async function sealAsServer(importId: string) {
   const imp = db.imports.find((i) => i.id === importId);
   const doc = imp ? db.user_documents.find((d) => d.id === imp.document_id) : undefined;
   if (doc && !doc.extracted_data?.docSeal) {
-    doc.extracted_data = { ...(doc.extracted_data || {}), docSeal: readinessLib.signDocumentEvidence(String(doc.id), USER_A, '', doc.extracted_data?.pageCoverage ?? null) };
+    // The OCR worker records real page coverage on every path (owner: missing coverage is never verified).
+    const pageCoverage = doc.extracted_data?.pageCoverage ?? { pagesTotal: 1, pagesRead: 1, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read', reader: 'embedded_text' };
+    doc.extracted_data = { ...(doc.extracted_data || {}), pageCoverage, docSeal: readinessLib.signDocumentEvidence(String(doc.id), USER_A, '', pageCoverage) };
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
   return readinessLib.writeEvidenceSeal(fakeClient as any, importId, USER_A, 'test-normalize');
@@ -759,6 +761,30 @@ describe('shared import approval: one signed customer approval per statement (ow
     const r = await invoke(commit.handler, userA, { importId: IMP_A });
     expect(r.statusCode).toBe(422);
     expect(db.transactions).toHaveLength(0);
+  });
+
+  it('a sealed document with NO page coverage is never ready (owner: absence is never verified, even when signed)', async () => {
+    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+    doc.extracted_data = { docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', null) };
+    await sealAsServer(IMP_A);
+    const c = await current();
+    expect(c).toMatchObject({ state: 'held', reason: 'page_coverage_unavailable' });
+    expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(422);
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('coverage recorded per path: Vision (≤100 pages), embedded text (pages with text), image, otherwise unavailable', () => {
+    const f = readinessLib.pathPageCoverage;
+    const common = { visionMaxPages: 100, textLength: 50 };
+    expect(f({ ...common, isPdf: true, pageCount: 3, visionUsed: true, provider: null, pagesWithText: null })).toMatchObject({ pagesRead: 3, pagesTotal: 3, incomplete: false, reader: 'claude_vision' });
+    expect(f({ ...common, isPdf: true, pageCount: 120, visionUsed: true, provider: null, pagesWithText: null })).toMatchObject({ pagesRead: 100, incomplete: true, reason: 'page_cap' });
+    expect(f({ ...common, isPdf: true, pageCount: 4, visionUsed: false, provider: 'embedded_pdf_parse', pagesWithText: 4 })).toMatchObject({ pagesRead: 4, incomplete: false });
+    expect(f({ ...common, isPdf: true, pageCount: 4, visionUsed: false, provider: 'embedded_pdf_parse', pagesWithText: 3 })).toMatchObject({ pagesRead: 3, incomplete: true, reason: 'pages_failed' });
+    expect(f({ ...common, isPdf: true, pageCount: 4, visionUsed: false, provider: 'vision', pagesWithText: null })).toBeNull();
+    expect(f({ ...common, isPdf: true, pageCount: null, visionUsed: true, provider: null, pagesWithText: null })).toBeNull();
+    expect(f({ ...common, isPdf: false, pageCount: null, visionUsed: false, provider: 'vision', pagesWithText: null })).toMatchObject({ pagesRead: 1, pagesTotal: 1 });
+    expect(f({ ...common, textLength: 0, isPdf: false, pageCount: null, visionUsed: false, provider: 'vision', pagesWithText: null })).toBeNull();
   });
 
   it('a document never sealed by the OCR worker (older uploads) is unverified → held (reprocessing path)', async () => {

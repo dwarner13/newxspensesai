@@ -351,6 +351,9 @@ export function evaluateReadinessFromInputs(input: {
     state = 'held'; reason = 'read_incomplete'; held = { code: 'read_incomplete', details: input.stagedFetch ?? null };
   } else if (coverage) {
     state = 'held'; reason = 'pages_not_read'; held = { code: 'pages_not_read', details: coverage };
+  } else if (!cov) {
+    // Owner: missing page evidence never counts as verified page coverage, even when its absence is signed.
+    state = 'held'; reason = 'page_coverage_unavailable'; held = { code: 'page_coverage_unavailable', details: null };
   } else if (currency) {
     state = 'held'; reason = currency.reason; held = { code: currency.reason, details: { message: currency.message } };
   } else if (input.stagedRows.length === 0) {
@@ -592,6 +595,43 @@ export function documentSealValid(documentId: string | null | undefined, userId:
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
   return eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage)));
+}
+
+/**
+ * Owner (2026-11-28): "Missing page evidence must never count as successful page verification." The OCR
+ * worker records REAL coverage on every path, not only the scanned-image path:
+ *   - Claude Vision rows: every page was sent to the reader, up to its 100-page limit (beyond it the
+ *     coverage is incomplete, never complete);
+ *   - embedded PDF text: pages whose text layer has text, out of all pages (a scanned page inside a
+ *     digital PDF counts as NOT read → 'pages_failed');
+ *   - a single image read by OCR: 1 of 1 when text came back.
+ * Anything else stays null and the statement is never 'ready' (page_coverage_unavailable).
+ */
+export function pathPageCoverage(input: {
+  isPdf: boolean;
+  pageCount: number | null;
+  visionUsed: boolean;
+  visionMaxPages: number;
+  provider: string | null;
+  pagesWithText: number | null;
+  textLength: number;
+}): Record<string, unknown> | null {
+  const base = { truncated: false, earlyStopped: false, earlyStopReason: null };
+  if (input.isPdf) {
+    const total = input.pageCount;
+    if (!total || total < 1) return null;
+    if (input.visionUsed) {
+      const read = Math.min(total, input.visionMaxPages);
+      return { ...base, pagesTotal: total, pagesRead: read, truncated: read < total, incomplete: read < total, reason: read < total ? 'page_cap' : 'all_pages_read', reader: 'claude_vision' };
+    }
+    if (input.provider === 'embedded_pdf_parse' && input.pagesWithText !== null) {
+      const read = Math.min(total, Math.max(0, input.pagesWithText));
+      return { ...base, pagesTotal: total, pagesRead: read, incomplete: read < total, reason: read < total ? 'pages_failed' : 'all_pages_read', reader: 'embedded_text' };
+    }
+    return null;
+  }
+  if (input.textLength > 0) return { ...base, pagesTotal: 1, pagesRead: 1, incomplete: false, reason: 'all_pages_read', reader: 'image_ocr' };
+  return null;
 }
 
 /** Page coverage (present OR absent) is trusted only under a valid OCR-worker seal. */

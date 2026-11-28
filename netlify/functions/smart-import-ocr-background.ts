@@ -24,11 +24,11 @@ import { safeTextMetrics } from './_shared/textHash.js';
 import { callGoogleVisionOnImage, callGoogleVisionOnPdf } from './_shared/vision/googleVisionClient.js';
 // AI Fluency: Event logging
 import { logUserEvent, recalcFluency } from '../../src/lib/ai/userActivity.js';
-import { extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
+import { countPdfPagesWithText, extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
-import { signDocumentEvidence } from './_shared/importReadiness.js';
+import { pathPageCoverage, signDocumentEvidence } from './_shared/importReadiness.js';
 import {
   ocrPageImage,
   retryOcrPageFallback,
@@ -4058,6 +4058,23 @@ export const handler: Handler = async (event, context) => {
       provider: ocrProvider || null,
       status: 'ready',
     });
+    // Owner (2026-11-28): real page coverage on every path (the scanned path records its own above).
+    if (!normalizedForStorage.pageCoverage) {
+      try {
+        const isPdfDoc = effectiveMimeType === 'application/pdf';
+        const pageCount = isPdfDoc ? await readPdfPageCount(binaryBuffer).catch(() => null) : null;
+        const pagesWithText = isPdfDoc && ocrProvider === 'embedded_pdf_parse'
+          ? (await countPdfPagesWithText(binaryBuffer).catch(() => null))?.pagesWithText ?? null
+          : null;
+        normalizedForStorage.pageCoverage = pathPageCoverage({
+          isPdf: isPdfDoc, pageCount, visionUsed: Boolean(normalizedForStorage.claude_vision),
+          visionMaxPages: CLAUDE_VISION_MAX_PDF_PAGES, provider: ocrProvider || null, pagesWithText,
+          textLength: String(sanitizedText || '').trim().length,
+        });
+      } catch {
+        normalizedForStorage.pageCoverage = null; // unavailable → the statement is never 'ready'
+      }
+    }
     const baseUpdatePayload: Record<string, any> = {
       ocr_text: sanitizedText,
       ocr_status: 'ready',
