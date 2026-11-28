@@ -206,7 +206,14 @@ export const handler: Handler = async (event) => {
     // leftover file stays TRACKED (metadata.pending_storage_removal) instead of being orphaned when
     // storage_path is cleared below. storage_path is still cleared, so no tool can read a removed upload.
     let storageRemovalFailed = false;
+    // OCR sidecar files hold extracted text (temporary data). Owner: never report a removal as successful
+    // when storage or temporary-data removal fails. Supabase reports failures in `error`, not by
+    // throwing, so the old `.catch()` never saw one. A missing sidecar is not an error (remove → empty).
+    let sidecarRemovalFailed = false;
+    const leftoverPaths: string[] = [];
+    const hadStoredFile = Boolean(upload.storage_path);
     if (upload.storage_path) {
+      const sidecars = [`${upload.storage_path}.ocr.json`, `${upload.storage_path}.txt`];
       try {
         const { error: storageError } = await sb.storage
           .from(BUCKET)
@@ -215,22 +222,28 @@ export const handler: Handler = async (event) => {
         if (storageError) {
           console.error('[delete-upload] Error deleting storage file:', storageError?.message || storageError);
           storageRemovalFailed = true;
+          leftoverPaths.push(upload.storage_path);
         } else {
           storageDeleted = true;
         }
-
-        // Also try to delete any associated OCR sidecar files (.ocr.json and .txt)
-        const ocrJsonPath = `${upload.storage_path}.ocr.json`;
-        await sb.storage.from(BUCKET).remove([ocrJsonPath]).catch(() => {
-          // Ignore errors for .ocr.json files (may not exist)
-        });
-        const txtPath = `${upload.storage_path}.txt`;
-        await sb.storage.from(BUCKET).remove([txtPath]).catch(() => {
-          // Ignore errors for .txt files (may not exist)
-        });
       } catch (storageErr: any) {
         console.error('[delete-upload] Storage deletion error:', storageErr?.message || storageErr);
-        if (!storageDeleted) storageRemovalFailed = true;
+        if (!storageDeleted) {
+          storageRemovalFailed = true;
+          leftoverPaths.push(upload.storage_path);
+        }
+      }
+      try {
+        const { error: sidecarError } = await sb.storage.from(BUCKET).remove(sidecars);
+        if (sidecarError) {
+          console.error('[delete-upload] Error deleting OCR sidecar files:', sidecarError?.message || sidecarError);
+          sidecarRemovalFailed = true;
+          leftoverPaths.push(...sidecars);
+        }
+      } catch (sidecarErr: unknown) {
+        console.error('[delete-upload] OCR sidecar deletion error:', sidecarErr instanceof Error ? sidecarErr.message : String(sidecarErr));
+        sidecarRemovalFailed = true;
+        leftoverPaths.push(...sidecars);
       }
     }
 
@@ -244,11 +257,12 @@ export const handler: Handler = async (event) => {
       storage_path: null,
       updated_at: new Date().toISOString(),
     };
-    if (storageRemovalFailed) {
+    if (leftoverPaths.length > 0) {
       const priorMetadata = upload.metadata && typeof upload.metadata === 'object' ? upload.metadata : {};
+      // Tracked for the owner-approved retry job (retry-pending-storage-removal), never orphaned.
       discardUpdate.metadata = {
         ...priorMetadata,
-        pending_storage_removal: { bucket: BUCKET, path: upload.storage_path, failedAt: new Date().toISOString() },
+        pending_storage_removal: { bucket: BUCKET, paths: leftoverPaths, failedAt: new Date().toISOString(), attempts: 0 },
       };
     }
     const { error: updateError } = await sb
@@ -291,18 +305,23 @@ export const handler: Handler = async (event) => {
     // reported as it is. Extracted text and data on the document row (raw_text, normalized_json,
     // extracted_data) are NOT cleared here, so callers must not describe this as deleting the statement.
     const originalFile = storageDeleted ? 'removed' : storageRemovalFailed ? 'removal_failed' : 'not_stored';
+    const ocrFiles = !hadStoredFile ? 'not_stored' : sidecarRemovalFailed ? 'removal_failed' : 'removed';
+    // No promise of later removal in the wording (matches UI/UX 0f4444d0).
+    const message = storageRemovalFailed
+      ? "This upload was removed from your account, but its original file couldn't be removed."
+      : sidecarRemovalFailed
+        ? "This upload was removed from your account, but some of its extracted text files couldn't be removed."
+        : 'Upload removed.';
     return {
       statusCode: 200,
       headers,
       body: JSON.stringify({
         success: true,
-        message: storageRemovalFailed
-          // No promise of later removal: nothing processes pending_storage_removal yet (matches UI/UX 0f4444d0).
-          ? "This upload was removed from your account, but its original file couldn't be removed."
-          : 'Upload removed.',
+        message,
         deleted: deletionSummary,
         storage_deleted: storageDeleted,
         original_file: originalFile,
+        ocr_files: ocrFiles,
         extracted_data_retained: true,
       }),
     };

@@ -22,6 +22,7 @@ const IMP = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 let db: Record<string, Row[]> = {};
 let removed: string[] = [];
 let failOriginalRemoval = false;
+let failSidecarRemoval = false;
 
 function query(table: string) {
   const filters: Array<[string, unknown]> = [];
@@ -55,11 +56,13 @@ const fakeClient = {
   from: (t: string) => query(t),
   storage: {
     from: () => ({
+      // Like Supabase: failures come back in `error` (never thrown), for the whole call.
       remove: async (paths: string[]) => {
-        const p = paths[0];
-        if (failOriginalRemoval && !p.endsWith('.ocr.json') && !p.endsWith('.txt')) return { data: null, error: { message: 'simulated storage outage' } };
-        removed.push(p);
-        return { data: [{ name: p }], error: null };
+        const isSidecar = (p: string) => p.endsWith('.ocr.json') || p.endsWith('.txt');
+        if (failOriginalRemoval && paths.some((p) => !isSidecar(p))) return { data: null, error: { message: 'simulated storage outage' } };
+        if (failSidecarRemoval && paths.some(isSidecar)) return { data: null, error: { message: 'simulated storage outage' } };
+        removed.push(...paths);
+        return { data: paths.map((name) => ({ name })), error: null };
       },
     }),
   },
@@ -85,6 +88,7 @@ const call = async () => {
 beforeEach(() => {
   removed = [];
   failOriginalRemoval = false;
+  failSidecarRemoval = false;
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
 });
@@ -115,8 +119,32 @@ describe('delete-upload reports what actually happened', () => {
     expect(r.json.message).not.toMatch(/\byet\b|recorded .*for removal/i);
     const doc = db.user_documents[0];
     expect(doc.storage_path).toBeNull(); // no tool can read a removed upload
-    expect(doc.metadata.pending_storage_removal).toMatchObject({ bucket: 'docs', path: `${USER}/${DOC}/stmt.pdf` });
+    expect(doc.metadata.pending_storage_removal).toMatchObject({ bucket: 'docs', paths: [`${USER}/${DOC}/stmt.pdf`], attempts: 0 });
     expect(doc.metadata.source).toBe('upload'); // existing metadata kept
+    expect(r.json.ocr_files).toBe('removed');
+  });
+
+  // Owner: never report a removal as successful when temporary-data (OCR sidecar) removal fails.
+  it('OCR sidecar removal FAILS → reported (ocr_files removal_failed) and tracked, never a clean success', async () => {
+    seed();
+    failSidecarRemoval = true;
+    const r = await call();
+    expect(r.json.original_file).toBe('removed');
+    expect(r.json.ocr_files).toBe('removal_failed');
+    expect(r.json.message).toBe("This upload was removed from your account, but some of its extracted text files couldn't be removed.");
+    expect(r.json.message).not.toBe('Upload removed.');
+    expect(db.user_documents[0].metadata.pending_storage_removal.paths).toEqual([
+      `${USER}/${DOC}/stmt.pdf.ocr.json`, `${USER}/${DOC}/stmt.pdf.txt`,
+    ]);
+  });
+
+  it('both fail → every leftover path is tracked; the original-file message wins', async () => {
+    seed();
+    failOriginalRemoval = true;
+    failSidecarRemoval = true;
+    const r = await call();
+    expect(r.json.message).toBe("This upload was removed from your account, but its original file couldn't be removed.");
+    expect(db.user_documents[0].metadata.pending_storage_removal.paths).toHaveLength(3);
   });
 
   it('no stored file → not_stored', async () => {
