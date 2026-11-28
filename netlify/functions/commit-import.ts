@@ -953,7 +953,19 @@ async function runReconciliationGate(
   const basis: ReconciliationBasis | null = rawBasis && typeof rawBasis === 'object'
     ? { ...rawBasis, totalsOrientation: source === 'claude_vision' ? rawBasis.totalsOrientation : 'as_named' }
     : null;
-  const decision = decideReconciliation({ totalDeducted: bankDeducted, totalAdded: bankAdded }, basis, rowDeducted, rowAdded);
+  // Step 4 (owner GO 2026-11-28): when totals read from the statement's OWN text (a channel different
+  // from the rows: printedTotalsSources.ocr_text, e.g. the universal reader) exist, they decide. A match
+  // is 'independent'; a mismatch holds, even if the same-source totals agree (AR-1c §C5: independent
+  // disagreement holds). Their orientation comes from the labels, so no swap is ever applied.
+  const check = (sbd as Record<string, unknown>)?.printedTotalsCheck as { rowsSource?: string } | undefined;
+  const indSrc = ((sbd as Record<string, unknown>)?.printedTotalsSources as Record<string, Record<string, unknown> | undefined> | undefined)?.ocr_text;
+  const indD = indSrc && typeof indSrc.totalDeducted === 'number' && Number.isFinite(indSrc.totalDeducted) ? indSrc.totalDeducted : null;
+  const indA = indSrc && typeof indSrc.totalAdded === 'number' && Number.isFinite(indSrc.totalAdded) ? indSrc.totalAdded : null;
+  const useIndependent = Boolean(check?.rowsSource && check.rowsSource !== 'ocr_text' && indD !== null && indA !== null);
+  const chosenSource = useIndependent ? String(indSrc?.source || 'ocr_text') : source;
+  const decision = useIndependent
+    ? decideReconciliation({ totalDeducted: indD, totalAdded: indA }, basis ? { ...basis, totalsOrientation: 'as_named' } : null, rowDeducted, rowAdded)
+    : decideReconciliation({ totalDeducted: bankDeducted, totalAdded: bankAdded }, basis, rowDeducted, rowAdded);
   if (decision.state === 'limited') {
     console.warn('[CommitImport][Gate] HELD — no printed totals or anchored balances to check against (limited verification)', { importId });
     return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
@@ -967,7 +979,7 @@ async function runReconciliationGate(
     method: decision.method,
     accountClass: basis?.accountClass ?? null,
     orientation: basis?.totalsOrientation ?? null,
-    bank: { deducted: bankDeducted, added: bankAdded, source },
+    bank: { deducted: bankDeducted, added: bankAdded, source, decidedBy: chosenSource },
     row: { deducted: rowDeducted, added: rowAdded },
     tolerance: TOLERANCE,
   });
@@ -977,8 +989,7 @@ async function runReconciliationGate(
   // verification and import readiness apart). 'independent' only when the printed totals came from a
   // different channel than the rows (AR-1c §C5); totals read by the same reader as the rows are
   // 'same_source', never called independent.
-  const check = (sbd as Record<string, unknown>)?.printedTotalsCheck as { rowsSource?: string } | undefined;
-  const totalsChannel = source === 'claude_vision' ? 'claude_vision' : 'ocr_text';
+  const totalsChannel = chosenSource === 'claude_vision' ? 'claude_vision' : 'ocr_text';
   const verification = failed
     ? 'failed'
     : check?.rowsSource && check.rowsSource !== totalsChannel ? 'independent' : 'same_source';
