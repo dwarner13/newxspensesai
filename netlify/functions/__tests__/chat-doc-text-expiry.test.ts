@@ -72,8 +72,24 @@ describe('chat-document text: readable for 72 hours at most (read-time; no delet
     expect(ctx.documents).toEqual([]);
     expect(ctx.text).toMatch(/ATTACHMENT TEXT NO LONGER AVAILABLE: "old\.pdf"/);
     expect(ctx.text).toMatch(/Do not guess, recall or describe what it contained/);
+    expect(ctx.text).toMatch(/Never say the file was deleted/);
     expect(ctx.text).not.toContain('SECRET'); // neither page_texts nor the ocr_text fallback
     expect(ctx.text).not.toContain('1,850');
+  });
+
+  it('"attach it again" is suggested only while chat documents are switched on', async () => {
+    const prev = process.env.CHAT_DOCUMENT_MODE_ENABLED;
+    try {
+      delete process.env.CHAT_DOCUMENT_MODE_ENABLED;
+      const off = await buildChatDocumentContext(fakeSb([chatDoc(OLD, hoursAgo(73))]), A, [OLD]);
+      expect(off.text).not.toMatch(/attach it again/);
+      process.env.CHAT_DOCUMENT_MODE_ENABLED = 'true';
+      const on = await buildChatDocumentContext(fakeSb([chatDoc(OLD, hoursAgo(73))]), A, [OLD]);
+      expect(on.text).toMatch(/and that they can attach it again/);
+    } finally {
+      if (prev === undefined) delete process.env.CHAT_DOCUMENT_MODE_ENABLED;
+      else process.env.CHAT_DOCUMENT_MODE_ENABLED = prev;
+    }
   });
 
   it('a missing created_at is treated as expired (fail closed)', async () => {
@@ -107,10 +123,19 @@ describe('chat-document text: readable for 72 hours at most (read-time; no delet
     ]);
   });
 
-  it('chip: expired shows a muted "no longer available" state with no remove/retry', () => {
-    expect(chipPresentation({ documentId: 'd', name: 'a.pdf', status: 'expired', pageCount: 3 } as never)).toMatchObject({
+  it('chip: expired shows a muted "no longer available" state with no remove/retry and no hours', () => {
+    const view = { documentId: 'd', name: 'a.pdf', status: 'expired', pageCount: 3 } as never;
+    expect(chipPresentation(view)).toMatchObject({
       label: 'Text no longer available', tone: 'muted', showRemove: false, showRetry: false, detail: null,
     });
+    // UI/UX: the re-attach hint only when the server says chat documents are on (can_reattach)
+    expect(chipPresentation(view, { canReattach: true })?.detail).toBe('Attach the file again to ask about it.');
+    expect(JSON.stringify(chipPresentation(view, { canReattach: true }))).not.toMatch(/72|hour|delet/i);
+  });
+
+  it('chat-attachments-status reports can_reattach from the chat-document switch', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, '../chat-attachments-status.ts'), 'utf8');
+    expect(src).toMatch(/can_reattach: chatDocumentModeEnabled\(\)/);
   });
 });
 

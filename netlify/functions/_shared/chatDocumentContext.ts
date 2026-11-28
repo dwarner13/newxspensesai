@@ -22,6 +22,7 @@
  *    expired (fail closed).
  */
 import { maskPII } from './pii.js';
+import { chatDocumentModeEnabled } from './documentPurpose.js';
 import { isOriginalWithinRetention, ORIGINAL_RETENTION_HOURS } from '../../../src/shared/document-access';
 
 export const CHAT_DOCUMENT_CONTEXT_BUDGET = 12_000;
@@ -156,7 +157,7 @@ export async function buildChatDocumentContext(
   const expiredNotice = expiredNames.length
     ? [
         `ATTACHMENT TEXT NO LONGER AVAILABLE: ${expiredNames.map((n) => `"${n}"`).join(', ')}.`,
-        `Attached documents can be read for ${ORIGINAL_RETENTION_HOURS} hours after upload. Tell the user this file's text is no longer available and that they can attach it again. Do not guess, recall or describe what it contained.`,
+        `Attached documents can be read for ${ORIGINAL_RETENTION_HOURS} hours after upload. Tell the user this file's text is no longer available${chatDocumentModeEnabled() ? ' and that they can attach it again' : ''}. Never say the file was deleted. Do not guess, recall or describe what it contained.`,
       ].join('\n')
     : null;
   if (!usable.length) {
