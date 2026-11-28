@@ -64,14 +64,16 @@ describe('approve-statement', () => {
     expect((await approveStatement(args, 't')).kind).toBe('not_approvable');
     respond(503, { ok: false, error: 'approval_check_unavailable', retryable: true });
     expect(await approveStatement(args, 't')).toEqual({ kind: 'unavailable', retryable: true });
+    respond(409, { ok: false, error: 'confirmations_required', confirms: ['transactions_reviewed', 'currency_confirmed'] });
+    expect(await approveStatement(args, 't')).toEqual({ kind: 'confirmations_required', confirms: ['transactions_reviewed', 'currency_confirmed'] });
   });
   it('sends only what the card showed, with the sign-in token', async () => {
     const f = vi.fn(async () => new Response(JSON.stringify({ ok: true, approved: true }), { status: 200 }));
     vi.stubGlobal('fetch', f);
-    await approveStatement({ ...args, acknowledgement: 'looked_over_transactions' }, 'tok');
+    await approveStatement({ ...args, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed'] } }, 'tok');
     const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('/.netlify/functions/approve-statement');
-    expect(JSON.parse(String(init.body))).toEqual({ ...args, acknowledgement: 'looked_over_transactions' });
+    expect(JSON.parse(String(init.body))).toEqual({ ...args, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed'] } });
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tok');
   });
 });

@@ -46,10 +46,16 @@ export interface ImportReadiness {
   evaluationId: string;
   version: string;
   /**
-   * Server-decided (owner 2026-11-28: same-source approval is controlled testing only until the
-   * production policy is approved). false = the card offers no Approve, whatever the state.
+   * Server-decided (Attachments HQ b577981a; owner 2026-11-28: same-source approval is controlled
+   * testing only). The card offers Approve ONLY when this is true; missing counts as false.
    */
   approvable?: boolean;
+  /** A code, rendered only through the shared holdSentence function. */
+  notApprovableReason?: string | null;
+  /** P4: 'limited' statement or 'customer_attested' spreadsheet; null otherwise. */
+  limitedApproval?: 'limited' | 'customer_attested' | null;
+  /** P4: the confirmations approve-statement requires, exactly (e.g. transactions_reviewed). */
+  requiredConfirmations?: string[];
 }
 
 export type TagStatus = 'finished' | 'pending' | 'incomplete' | 'failed' | 'timeout' | 'not_started';
@@ -67,6 +73,12 @@ export interface ReadinessItem {
   /** Served per item: the hold's customer sentence and action, or null when not held. Never mapped here. */
   hold?: HoldSentence | null;
   originalWithinRetention?: boolean;
+  /** Card title and subtitle, from the server (b577981a). */
+  fileName?: string | null;
+  institution?: string | null;
+  accountLast4?: string | null;
+  period?: { start: string | null; end: string | null } | null;
+  uploadedAt?: string | null;
 }
 
 const FN = '/.netlify/functions';
@@ -120,11 +132,16 @@ export type ApproveResult =
   | { kind: 'already_committed' }
   | { kind: 'stale'; readiness?: ImportReadiness }
   | { kind: 'not_approvable'; readiness?: ImportReadiness }
+  /** P4: the server needs exactly these confirmations. */
+  | { kind: 'confirmations_required'; confirms: string[] }
   | { kind: 'unavailable'; retryable: boolean }
   | { kind: 'error'; code: string };
 
 export async function approveStatement(
-  args: { importId: string; evaluationId: string; rowsFingerprint: string; acknowledgement?: 'looked_over_transactions' },
+  args: {
+    importId: string; evaluationId: string; rowsFingerprint: string;
+    acknowledgement?: { kind: 'limited_verification'; confirms: string[] };
+  },
   token: string,
 ): Promise<ApproveResult> {
   try {
@@ -139,6 +156,10 @@ export async function approveStatement(
     if (res.ok && b.approved === true) return { kind: 'approved', readiness };
     if (res.status === 409 && b.error === 'approval_stale') return { kind: 'stale', readiness };
     if (res.status === 409 && b.error === 'not_approvable') return { kind: 'not_approvable', readiness };
+    if (res.status === 409 && b.error === 'confirmations_required') {
+      const list = Array.isArray(b.confirms) ? b.confirms : Array.isArray(b.requiredConfirmations) ? b.requiredConfirmations : [];
+      return { kind: 'confirmations_required', confirms: (list as unknown[]).map(String) };
+    }
     if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
     return { kind: 'error', code: String(b.error || res.status) };
   } catch { return { kind: 'unavailable', retryable: true }; }

@@ -5,9 +5,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { CARD_TEXT } from '../StatementApprovalCard';
+import { CARD_TEXT, CONFIRMATION_LABELS, subtitleOf } from '../StatementApprovalCard';
 import { containsBannedVerificationWord } from '@/shared/verificationWording';
-import { holdSentence, HOLD_CODES } from '@/shared/importHoldSentences';
+import { holdSentence, HOLD_CODES, HOLD_ACTION_LABELS } from '@/shared/importHoldSentences';
 import { rereadStatement } from '@/lib/importApproval';
 
 const card = fs.readFileSync(path.resolve(__dirname, '../StatementApprovalCard.tsx'), 'utf8');
@@ -24,19 +24,38 @@ describe('approval card wording', () => {
     expect(card).toMatch(/shownHold\.sentence/);
     expect(card).not.toMatch(/pages_not_read|currency_not_supported|evidence_unverified/);
   });
-  it('the fallback upload-again label equals the server label', () => {
+  it('the fallback upload-again label is the exported server label', () => {
     const served = HOLD_CODES.map(c => holdSentence(c, null, { originalWithinRetention: false })).find(h => h.action === 'upload_again');
-    expect(served?.actionLabel).toBe('Upload this statement again');
-    expect(card).toContain('>Upload this statement again</button>');
+    expect(served?.actionLabel).toBe(HOLD_ACTION_LABELS.upload_again);
+    expect(card).toContain('{HOLD_ACTION_LABELS.upload_again}</button>');
+    expect(card).not.toContain('>Upload this statement again</button>');
   });
   it('approves only on an explicit click, then commits; never retries the approval itself', () => {
     expect(card).toMatch(/onClick=\{\(\) => \{ void approve\(\); \}\}/);
     expect((card.match(/approveStatement\(/g) || []).length).toBe(1);
     expect(card).toMatch(/if \(a\.kind === "approved"\) \{ await commit\(\); return; \}/);
   });
-  it('a limited statement needs the acknowledgement before Approve is enabled', () => {
-    expect(card).toMatch(/\(!limited \|\| acknowledged\)/);
-    expect(card).toMatch(/acknowledgement: LIMITED_VERIFICATION\.acknowledgementValue/);
+  it('Approve only when the server says approvable === true (missing counts as false)', () => {
+    expect(card).toMatch(/const serverAllows = readiness\.approvable === true;/);
+    expect(card).toMatch(/const canApprove = !held && !imported && serverAllows/);
+  });
+  it('a not-approvable reason is shown only through the shared holdSentence function', () => {
+    expect(card).toMatch(/holdSentence\(readiness\.notApprovableReason, null, \{ originalWithinRetention \}\)/);
+    expect(holdSentence('same_source_test_only', null, { originalWithinRetention: false }).sentence).toMatch(/nothing is added/);
+  });
+  it('a limited statement sends exactly the server\'s required confirmations, each ticked by the customer', () => {
+    expect(card).toMatch(/acknowledgement: \{ kind: "limited_verification" as const, confirms: required \}/);
+    expect(card).toMatch(/required\.length > 0 && confirmable && allConfirmed/);
+    expect(CONFIRMATION_LABELS.transactions_reviewed).toBe("I've looked over these transactions");
+  });
+  it('an unknown confirmation code means no Approve (fails closed)', () => {
+    expect(card).toMatch(/const confirmable = required\.every\(c => CONFIRMATION_LABELS\[c\]\);/);
+  });
+  it('card titles come from the server', () => {
+    expect(subtitleOf({ institution: 'RBC', accountLast4: '4821', period: { start: '2026-09-27', end: '2026-10-26' } }))
+      .toBe('RBC ••4821 · Sep 27, 2026 – Oct 26, 2026');
+    expect(subtitleOf({})).toBeNull();
+    expect(card).toMatch(/title=\{item\.title \|\| props\.title\}/);
   });
   it('held statements never show Approve', () => {
     expect(card).toMatch(/const canApprove = !held && !imported/);

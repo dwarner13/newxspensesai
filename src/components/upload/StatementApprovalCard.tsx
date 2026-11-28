@@ -21,6 +21,16 @@ import {
 import {
   verificationHeadline, pagesReadLine, secondReadingLine, periodLine, APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
 } from "@/shared/verificationWording";
+import { holdSentence, HOLD_ACTION_LABELS } from "@/shared/importHoldSentences";
+
+/**
+ * Checkbox wording for the server's required confirmations (P4). A code not listed here can't be
+ * confirmed on this card, so the card offers no Approve for it (fails closed).
+ */
+export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
+  transactions_reviewed: LIMITED_VERIFICATION.acknowledgement,
+  currency_confirmed: "These amounts are in Canadian dollars (CAD)",
+};
 
 const TEAL = "#2dd4bf";
 const T = { surface: "#0f1729", surface2: "#0b1424", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd", amber: "#fbbf24", red: "#f87171", in: "#34d399", out: "#f8a4a4" };
@@ -62,6 +72,8 @@ export interface StatementApprovalCardProps {
   hold?: HoldSentence | null;
   /** The page's own upload, for the server's 'upload_again' action. */
   onUploadAgain?: () => void;
+  /** import-readiness's originalWithinRetention, for the not-approvable reason sentence. */
+  originalWithinRetention?: boolean;
   reviewHref?: string;
   currency?: string;
   defaultExpanded?: boolean;
@@ -72,7 +84,7 @@ export interface StatementApprovalCardProps {
 }
 
 export function StatementApprovalCard({
-  importId, title, subtitle, readiness: initial, hold: initialHold = null, onUploadAgain, reviewHref, currency = "CAD",
+  importId, title, subtitle, readiness: initial, hold: initialHold = null, onUploadAgain, originalWithinRetention = false, reviewHref, currency = "CAD",
   defaultExpanded = false, onImported, onTagSettled, onReadinessChange,
 }: StatementApprovalCardProps) {
   const { session } = useAuth();
@@ -83,7 +95,7 @@ export function StatementApprovalCard({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [phase, setPhase] = useState<Phase>("idle");
   const [notice, setNotice] = useState<string | null>(null);
-  const [acknowledged, setAcknowledged] = useState(false);
+  const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
   const [inserted, setInserted] = useState<number | null>(null);
   const [tagLine, setTagLine] = useState<string | null>(null);
   const tagRunRef = useRef(false);
@@ -177,13 +189,14 @@ export function StatementApprovalCard({
     setPhase("approving");
     const a = await approveStatement({
       importId, evaluationId: readiness.evaluationId, rowsFingerprint: readiness.rowsFingerprint,
-      ...(readiness.state === "limited" ? { acknowledgement: LIMITED_VERIFICATION.acknowledgementValue } : {}),
+      // P4: exactly the server's required confirmations, each ticked by the customer.
+      ...(limited ? { acknowledgement: { kind: "limited_verification" as const, confirms: required } } : {}),
     }, token);
     if (a.kind === "approved") { await commit(); return; }
     if (a.kind === "already_committed") { setPhase("imported"); onImported?.(importId, null); onTagSettled?.(importId, true); return; }
     setPhase("idle");
     if (a.kind === "stale") { setNotice(CARD_TEXT.stale); await refresh(); return; }
-    if (a.kind === "not_approvable") { await refresh(); return; }
+    if (a.kind === "not_approvable" || a.kind === "confirmations_required") { setConfirmed({}); await refresh(); return; }
     setNotice(CARD_TEXT.approveUnavailable);
   };
 
@@ -200,9 +213,16 @@ export function StatementApprovalCard({
   ].filter((l): l is string => !!l);
   const stateText = imported ? CARD_TEXT.imported : held ? CARD_TEXT.held : CARD_TEXT.ready;
   const stateColor = imported ? TEAL : held ? T.amber : TEAL;
-  // The server decides approvability (same-source is controlled testing only, owner 2026-11-28).
-  const serverAllows = readiness.approvable !== false;
-  const canApprove = !held && !imported && serverAllows && (!limited || acknowledged) && (phase === "idle");
+  // The server decides approvability (Attachments HQ b577981a; same-source is controlled testing
+  // only, owner 2026-11-28). Approve ONLY when approvable === true; missing counts as false.
+  const serverAllows = readiness.approvable === true;
+  const notApprovable = !held && !imported && !serverAllows && readiness.notApprovableReason
+    ? holdSentence(readiness.notApprovableReason, null, { originalWithinRetention })
+    : null;
+  const required = readiness.requiredConfirmations ?? [];
+  const confirmable = required.every(c => CONFIRMATION_LABELS[c]);
+  const allConfirmed = required.every(c => confirmed[c] === true);
+  const canApprove = !held && !imported && serverAllows && (!limited || (required.length > 0 && confirmable && allConfirmed)) && (phase === "idle");
 
   return (
     <div data-testid="statement-approval-card" style={{ border: `1px solid ${T.border}`, borderRadius: 14, background: T.surface, overflow: "hidden", maxWidth: 480 }}>
@@ -251,23 +271,25 @@ export function StatementApprovalCard({
             <button type="button" onClick={onHoldAction} disabled={phase !== "idle"} style={btn("ghost", phase !== "idle")}>{shownHold.actionLabel}</button>
           )}
           {uploadAgainOffered && onUploadAgain && shownHold?.action !== "upload_again" && (
-            <button type="button" onClick={onUploadAgain} style={btn("ghost")}>Upload this statement again</button>
+            <button type="button" onClick={onUploadAgain} style={btn("ghost")}>{HOLD_ACTION_LABELS.upload_again}</button>
           )}
         </div>
       ) : (
         <div style={{ padding: "0 14px 14px" }}>
-          {limited ? (
+          {!serverAllows ? (
+            <div role="status" style={{ fontSize: 13.5, color: T.amber, marginBottom: 8 }}>{notApprovable?.sentence ?? CARD_TEXT.notApprovableYet}</div>
+          ) : limited ? (
             <>
               <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{LIMITED_VERIFICATION.action}</div>
-              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14, color: T.text, minHeight: 44 }}>
-                <input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} style={{ width: 20, height: 20 }} />
-                {LIMITED_VERIFICATION.acknowledgement}
-              </label>
+              {required.filter(c => CONFIRMATION_LABELS[c]).map(c => (
+                <label key={c} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14, color: T.text, minHeight: 44 }}>
+                  <input type="checkbox" checked={confirmed[c] === true} onChange={e => setConfirmed(prev => ({ ...prev, [c]: e.target.checked }))} style={{ width: 20, height: 20 }} />
+                  {CONFIRMATION_LABELS[c]}
+                </label>
+              ))}
             </>
-          ) : serverAllows ? (
-            <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{APPROVE_ACTION}</div>
           ) : (
-            <div role="status" style={{ fontSize: 13.5, color: T.amber, marginBottom: 8 }}>{CARD_TEXT.notApprovableYet}</div>
+            <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{APPROVE_ACTION}</div>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             {phase === "commit_failed" ? (
@@ -313,19 +335,33 @@ function btn(kind: "primary" | "ghost", disabled = false): React.CSSProperties {
 export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "readiness" | "hold"> & { initialReadiness?: ImportReadiness | null }) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
-  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null } | null>(null);
+  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null; title: string | null; subtitle: string | null; retention: boolean } | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let cancelled = false;
     if (!token) return;
     void getReadiness(props.importId, token).then(r => {
       if (cancelled) return;
-      if (r.kind === "ok") setItem({ readiness: r.item.readiness, hold: r.item.hold ?? null });
+      if (r.kind === "ok") setItem({
+        readiness: r.item.readiness, hold: r.item.hold ?? null,
+        title: r.item.fileName ?? null, subtitle: subtitleOf(r.item), retention: r.item.originalWithinRetention === true,
+      });
       else setFailed(true);
     });
     return () => { cancelled = true; };
   }, [props.importId, token]);
-  if (item) return <StatementApprovalCard {...props} readiness={item.readiness} hold={item.hold} />;
+  if (item) {
+    return (
+      <StatementApprovalCard
+        {...props}
+        title={item.title || props.title}
+        subtitle={props.subtitle ?? item.subtitle ?? undefined}
+        readiness={item.readiness}
+        hold={item.hold}
+        originalWithinRetention={item.retention}
+      />
+    );
+  }
   return (
     <div style={{ border: `1px solid ${T.border}`, borderRadius: 14, background: T.surface, padding: "12px 14px", maxWidth: 480 }}>
       <div style={{ fontWeight: 700, fontSize: 15, color: T.text }}>{props.title}</div>
@@ -334,6 +370,20 @@ export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "read
       </div>
     </div>
   );
+}
+
+/** "RBC ••4821 · Sep 27 – Oct 26, 2026", from the server's fields only; null when none are served. */
+export function subtitleOf(i: { institution?: string | null; accountLast4?: string | null; period?: { start: string | null; end: string | null } | null }): string | null {
+  const who = [i.institution, i.accountLast4 ? `••${i.accountLast4}` : null].filter(Boolean).join(" ");
+  const fmt = (d: string | null) => {
+    if (!d || !/^\d{4}-\d{2}-\d{2}/.test(d)) return null;
+    const [y, m, day] = d.slice(0, 10).split("-").map(Number);
+    return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].at(m - 1)} ${day}, ${y}`;
+  };
+  const s = fmt(i.period?.start ?? null), e = fmt(i.period?.end ?? null);
+  const when = s && e ? `${s} – ${e}` : e ?? s;
+  const parts = [who || null, when].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 export default StatementApprovalCard;
