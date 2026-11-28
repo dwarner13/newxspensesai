@@ -905,7 +905,7 @@ export default function UploadPageV2() {
       // (Attachments HQ 20f813ca). Owner GO 2026-11-27: say so when the file couldn't be removed.
       const delBody = await delRes.json().catch(() => null) as { original_file?: string } | null;
       if (delBody?.original_file === 'removal_failed') {
-        toast("This upload was removed from your account. Its original file couldn't be removed yet.");
+        toast("This upload was removed from your account, but its original file couldn't be removed.");
       }
       setRecoveryStep('Starting fresh import\u2026');
       updateItem(queueItemId, { status: "queued", error: undefined });
@@ -964,8 +964,11 @@ export default function UploadPageV2() {
             <p style={{ fontSize: 13, color: T.muted, lineHeight: 1.6, margin: '0 0 8px' }}>
               We found an earlier upload of <strong style={{ color: T.text }}>{recoveryDialog.fileName}</strong> that never finished processing.
             </p>
-            <p style={{ fontSize: 12, color: T.dim, lineHeight: 1.5, margin: '0 0 20px' }}>
+            <p style={{ fontSize: 12, color: T.dim, lineHeight: 1.5, margin: '0 0 8px' }}>
               No transactions were imported from it. You can resume where it left off or start fresh.
+            </p>
+            <p style={{ fontSize: 12, color: T.dim, lineHeight: 1.5, margin: '0 0 20px' }}>
+              Starting fresh removes the earlier upload from your account. Its extracted text stays stored for now, until full deletion is available.
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {recoveryDialog.importStatus !== 'failed' && recoveryDialog.importStatus !== 'error' && (

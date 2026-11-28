@@ -49,6 +49,9 @@ describe('Upload page', () => {
     expect(up).not.toMatch(/Delete & Re-upload|Deleting old upload/);
     expect(up).toMatch(/Remove this upload and try again/);
   });
+  it('explains what stays stored after removal (owner 2026-11-27)', () => {
+    expect(up).toMatch(/Its extracted text stays stored for now, until full deletion is available\./);
+  });
 });
 
 describe('Statement history removal wording', () => {
@@ -73,7 +76,7 @@ describe('upload removal and Prime security messages', () => {
     expect(msgs).not.toMatch(/cleared extracted data|Sensitive details are protected|Nothing was saved|blocked access|temporary data was cleared/);
   });
   it('callers show the owner-approved line when the original file could not be removed', () => {
-    const line = "This upload was removed from your account. Its original file couldn't be removed yet.";
+    const line = "This upload was removed from your account, but its original file couldn't be removed.";
     const unescape = (s: string) => s.replace(/\\'/g, "'");
     expect(unescape(msgs)).toContain(line);
     for (const p of ['src/pages/UploadV2/UploadPageV2.tsx', 'src/components/chat/ByteUploadPanel.tsx']) {
@@ -81,7 +84,10 @@ describe('upload removal and Prime security messages', () => {
       expect(s).toMatch(/original_file === 'removal_failed'/);
       expect(s).toContain(line);
       expect(s).not.toMatch(/queued for deletion/i);
+      // No automatic retry exists, so nothing may imply one (AI Architecture HQ, 2026-11-27).
+      expect(s).not.toMatch(/be removed yet|recorded it for removal/);
     }
+    expect(unescape(msgs)).not.toMatch(/be removed yet|recorded it for removal/);
   });
   it('Byte panel discard does not claim extracted data is removed', () => {
     expect(read('src/components/chat/ByteUploadPanel.tsx')).not.toMatch(/and any extracted data/);

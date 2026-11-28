@@ -327,7 +327,7 @@ export function ByteUploadPanel({
       await emitSecurityMessage(userId, 'upload_discard_success', uploadId, { originalFileKept });
 
       if (originalFileKept) {
-        toast("This upload was removed from your account. Its original file couldn't be removed yet.");
+        toast("This upload was removed from your account, but its original file couldn't be removed.");
       } else {
         toast.success('Upload removed from your account');
       }

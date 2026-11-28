@@ -37,7 +37,7 @@ const MESSAGE_TEMPLATES: Record<SecurityMessageEvent, (uploadId?: string, opts?:
 
   upload_discard_success: (_uploadId, opts) =>
     opts?.originalFileKept
-      ? 'This upload was removed from your account. Its original file couldn\'t be removed yet.'
+      ? 'This upload was removed from your account, but its original file couldn\'t be removed.'
       : 'Done - I removed that upload from your account. Its extracted text is still stored for now.',
 
   upload_discard_failed: () =>
