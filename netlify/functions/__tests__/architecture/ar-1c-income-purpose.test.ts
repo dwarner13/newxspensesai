@@ -107,7 +107,8 @@ describe('owner two-tier rule (2026-11-28): automatic labels are suggestions', (
   it('confirmed category sources = Tag\'s verified-customer sources + tag_confirmed (kept in step)', async () => {
     const { CUSTOMER_CONFIRMED_CATEGORY_SOURCES } = await import('../../../../src/shared/financial-taxonomy');
     const { VERIFIED_CUSTOMER_SOURCES } = await import('../../../../src/shared/tag-status');
-    expect([...CUSTOMER_CONFIRMED_CATEGORY_SOURCES].sort()).toEqual([...VERIFIED_CUSTOMER_SOURCES, 'tag_confirmed'].sort());
+    // set comparison: holds both before and after Tag adds 'tag_confirmed' to VERIFIED_CUSTOMER_SOURCES
+    expect([...CUSTOMER_CONFIRMED_CATEGORY_SOURCES].sort()).toEqual([...new Set([...VERIFIED_CUSTOMER_SOURCES, 'tag_confirmed'])].sort());
   });
   it('the same deposits split into confirmed vs suggested by who set the category; totals unchanged', () => {
     const rows = [
