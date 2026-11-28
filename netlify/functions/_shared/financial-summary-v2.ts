@@ -88,6 +88,29 @@ function labelsOf(agg: PeriodAggregate) {
   };
 }
 
+/**
+ * Deposits / Withdrawals / Net for one import's STAGED rows, before commit (shared import approval
+ * plan §8.8: the approval card shows the statement's totals before the customer approves).
+ * Same engine and the same labels as perStatement, so the figure the card shows equals the figure
+ * served after commit for the same rows. Only direction-based totals are served: categories aren't
+ * confirmed before import, so Actual Income / Spending / Refunds are deliberately absent here.
+ * `rows` must be read server-side from the database (never posted by the browser).
+ */
+export function stagedStatementTotals(rows: ReadonlyArray<AggregateRow>) {
+  const agg = buildPeriodAggregate(rows, { fetch: { complete: true, truncated: false, rowsFetched: rows.length } });
+  const l = labelsOf(agg);
+  const ex = agg.completeness.excluded;
+  const excluded = ex.missingAmount + ex.missingDate + ex.unclassifiedType;
+  return {
+    deposits: l.deposits, withdrawals: l.withdrawals, netCashFlow: l.netCashFlow,
+    labels: { deposits: SUMMARY_WORDING.labels.deposits, withdrawals: SUMMARY_WORDING.labels.withdrawals, netCashFlow: SUMMARY_WORDING.labels.netCashFlow },
+    count: agg.counts.included,
+    // Every staged row must be counted; otherwise the card must not show these as the statement's totals.
+    complete: excluded === 0,
+    excluded,
+  };
+}
+
 function periodRow(label: string, start: string, end: string, agg: PeriodAggregate) {
   const l = labelsOf(agg);
   return {
