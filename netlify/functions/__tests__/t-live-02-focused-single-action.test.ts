@@ -27,7 +27,7 @@ function builder(table: string) {
     if (op === 'insert' && Array.isArray(payload)) {
       // Batch insert (history-first change records): one row per element; returns the inserted rows.
       if (table === 'tag_activity_log' && faults.activityLog) return { data: null, error: { message: 'log down' } };
-      const inserted = (payload as unknown as Row[]).map(one => ({ id: `${table}-${rows().length + 1}`, ...one })).map(r => { rows().push(r); return r; });
+      const inserted = (payload as unknown as Row[]).map(one => { const r = { id: `${table}-${rows().length + 1}`, ...one }; rows().push(r); return r; });
       return { data: inserted, error: null };
     }
     if (op === 'insert') {
@@ -163,7 +163,7 @@ describe('T-LIVE-02 — the owner\'s exact interaction', () => {
     expect(json).toMatchObject({ ok: true, intent: 'commit_single', executed: true, updatedCount: 1 });
     expect(json.conversation.receipt).toMatchObject({ action: 'recategorize_single_transaction', state: 'completed', tool: 'recategorize_single_transaction', success: true, count: 1, result: { affectedCount: 1 } });
     expect(json.conversation.reply).toBe('Done — this **SAMPLE EVENTS CO** transaction is now in **Food & Dining**. No other transactions or rules were changed.');
-    expect(tx(FOCUS)).toMatchObject({ category: 'Food & Dining', subcategory: null, category_source: 'tag_chat' });
+    expect(tx(FOCUS)).toMatchObject({ category: 'Food & Dining', subcategory: null, category_source: 'tag_confirmed' });
     expect(tx(SAME_MERCHANT).category).toBe('Shopping');
     expect(tx(OTHER).category).toBe('Shopping');
     expect(tx(BOBS).category).toBe('Shopping');
@@ -313,7 +313,7 @@ describe('T-LIVE-02 — Tag chat tool is proposal-only (server-enforced confirma
     const out = await chat(OWNER_TEXT, { clientMessageId: 'msg_chat_0002' });
     const { json } = await confirmFocused('msg_chat_0003', out.sessionId);
     expect(json.conversation.receipt).toMatchObject({ state: 'completed', count: 1 });
-    expect(tx(FOCUS)).toMatchObject({ category: 'Food & Dining', category_source: 'tag_chat' });
+    expect(tx(FOCUS)).toMatchObject({ category: 'Food & Dining', category_source: 'tag_confirmed' });
     expect(tx(SAME_MERCHANT).category).toBe('Shopping');
     expect(db.category_rules ?? []).toHaveLength(0);
   });

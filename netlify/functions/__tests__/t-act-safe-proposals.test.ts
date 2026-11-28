@@ -27,7 +27,7 @@ function builder(table: string) {
     if (op === 'insert' && Array.isArray(payload)) {
       // Batch insert (history-first change records): one row per element; returns the inserted rows.
       if (table === 'tag_activity_log' && faults.activityLog) return { data: null, error: { message: 'log down' } };
-      const inserted = (payload as unknown as Row[]).map(one => ({ id: `${table}-${rows().length + 1}`, ...one })).map(r => { rows().push(r); return r; });
+      const inserted = (payload as unknown as Row[]).map(one => { const r = { id: `${table}-${rows().length + 1}`, ...one }; rows().push(r); return r; });
       return { data: inserted, error: null };
     }
     if (op === 'insert') {
@@ -230,6 +230,18 @@ describe('T-ACT-SAFE — merchant renames keep the original imported text', () =
     expect(json.conversation.receipt).toMatchObject({ action: 'rename_merchant', state: 'completed', count: 2 });
     for (const n of [5, 6]) expect(t(n)).toMatchObject({ merchant_name: 'Grains Bakery', merchant: 'SQ *GRAINS', description: `POS SQ *GRAINS #${n}`, category: 'Other' });
     expect(t(9).merchant_name).toBe('SQ *GRAINS');
+    // Owner "ATOMIC CORRECTION HISTORY": one record per renamed row, written first, bound to the proposal.
+    const recs = (db.tag_activity_log ?? []).filter(x => x.change_source === 'rename_merchant.row');
+    expect(recs.map(x => x.transaction_id).sort()).toEqual([id(5), id(6)]);
+    expect(recs.every(x => x.merchant_name === 'SQ *GRAINS' && /receipt msg_act_0020;.*merchant renamed/.test(String(x.change_note)))).toBe(true);
+  });
+  it('no record → no rename: if the records cannot be saved, nothing is renamed and the customer is told so', async () => {
+    modelPlan.push(tool('rename_merchant', { from_name: 'SQ *GRAINS', to_name: 'Grains Bakery' }));
+    const out = await chat('rename SQ *GRAINS to Grains Bakery', { clientMessageId: 'msg_act_0022' });
+    faults.activityLog = true;
+    const { json } = await yes(out, 'msg_act_0023');
+    expect(json.conversation.receipt).toMatchObject({ action: 'rename_merchant', state: 'failed', reason: 'history_not_saved' });
+    for (const n of [5, 6]) expect(t(n).merchant_name).toBe('SQ *GRAINS');
   });
 });
 

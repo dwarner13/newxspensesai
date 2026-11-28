@@ -30,7 +30,7 @@ function builder(table: string) {
     if (op === 'insert' && Array.isArray(payload)) {
       // Batch insert (history-first change records): one row per element; returns the inserted rows.
       if (table === 'tag_activity_log' && faults.activityLog) return { data: null, error: { message: 'log down' } };
-      const inserted = (payload as unknown as Row[]).map(one => ({ id: `${table}-${rows().length + 1}`, ...one })).map(r => { rows().push(r); return r; });
+      const inserted = (payload as unknown as Row[]).map(one => { const r = { id: `${table}-${rows().length + 1}`, ...one }; rows().push(r); return r; });
       return { data: inserted, error: null };
     }
     if (op === 'insert') {
@@ -173,7 +173,7 @@ describe('T-H1b — confirmation completes only the server-recorded proposal', (
     expect(json.conversation.receipt).toMatchObject({ state: 'completed', result: { affectedCount: 2 }, proposalRef: 'msg_prop_00001', tool: 'save_merchant_rule', success: true, count: 2 });
     expect(json.conversation.reply).toBe('Done — saved the rule for future "UBER" imports (**Transportation**) and changed **2** existing transactions.');
     expect([tx('t1').category, tx('t2').category, tx('t3').category, tx('b1').category]).toEqual(['Transportation', 'Transportation', 'Groceries', 'Travel']);
-    expect(tx('t1').category_source).toBe('tag_rule');
+    expect(tx('t1').category_source).toBe('tag_confirmed'); // explicitly confirmed (owner AR-1c two tiers)
     expect(db.category_rules).toHaveLength(1);
     const confirmRow = msgs(json.conversation.sessionId).find(m => m.metadata?.client_message_id === 'msg_conf_00001');
     expect(confirmRow.metadata.actionIntent).toMatchObject({ state: 'confirmed', proposalRef: 'msg_prop_00001', matchesProposal: true });
@@ -370,15 +370,24 @@ describe('tag-action audit log (non-blocking)', () => {
     expect(res.statusCode).toBe(200);
     expect(json).toMatchObject({ ok: true, intent: 'fix_type', newType: 'income' });
     expect(tx('t1')).toMatchObject({ type: 'income', category: 'Income', category_source: 'user_type_fix' });
+    // Owner ruling (correction-history integrity): one record of the type change, written FIRST.
     expect(db.tag_activity_log).toHaveLength(1);
-    expect(db.tag_activity_log[0]).toMatchObject({ user_id: ALICE, change_source: 'type_fix', transaction_id: 't1' });
+    expect(db.tag_activity_log[0]).toMatchObject({ user_id: ALICE, change_source: 'type_fix.row', transaction_id: 't1' });
+    expect(String(db.tag_activity_log[0].change_note)).toMatch(/type=expense->income/);
   });
-  it("a failed log write never fails the customer's change", async () => {
+  it('no record → no change: if the record cannot be saved, the type is not changed and the customer is told so', async () => {
     faults.activityLog = true;
+    const before = tx('t2').type;
     const { res, json } = await act({ intent: 'fix_type', transactionId: 't2', newType: 'income' });
-    expect(res.statusCode).toBe(200);
-    expect(json.ok).toBe(true);
-    expect(tx('t2').type).toBe('income');
+    expect(res.statusCode).toBe(503);
+    expect(String(json.error)).toMatch(/nothing was changed/);
+    expect(tx('t2').type).toBe(before);
+  });
+  it('the update fails after the record → the record is voided', async () => {
+    faults.txUpdate = true;
+    const { res } = await act({ intent: 'fix_type', transactionId: 't2', newType: 'income' });
+    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    expect((db.tag_activity_log ?? []).map(x => x.change_source)).toEqual(['type_fix.row.void']);
   });
   it('no Supabase query in tag-action chains .catch() (builders are thenables without catch)', () => {
     const src = readFileSync(resolve(__dirname, '../tag-action.ts'), 'utf8');

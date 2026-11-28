@@ -172,6 +172,13 @@ describe('tag-explain provenance wording (round-2 item 4)', () => {
       expect(r.message, src).toMatch(/protected/);
     }
   });
+  it('a Tag change the customer explicitly confirmed says "you confirmed", never "you set this yourself"', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test client
+    const r = await explainTransactionCategory(client({ ...baseTx, category_source: 'tag_confirmed' }, history(1)) as any, 'u1', 't1');
+    expect(r.categorySource).toBe('manual');
+    expect(r.message).toMatch(/You confirmed this category when I suggested it/);
+    expect(r.message).not.toMatch(/You set this category yourself/);
+  });
 });
 
 describe('tag-explain "learned" claims count only corrections for the exact merchant (Arch follow-up 2026-11-26)', () => {

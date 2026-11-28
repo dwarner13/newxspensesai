@@ -29,7 +29,7 @@ function builder(table: string) {
     if (op === 'insert' && Array.isArray(payload)) {
       // Batch insert (history-first change records): one row per element; returns the inserted rows.
       if (table === 'tag_activity_log' && faults.activityLog) return { data: null, error: { message: 'log down' } };
-      const inserted = (payload as unknown as Row[]).map(one => ({ id: `${table}-${rows().length + 1}`, ...one })).map(r => { rows().push(r); return r; });
+      const inserted = (payload as unknown as Row[]).map(one => { const r = { id: `${table}-${rows().length + 1}`, ...one }; rows().push(r); return r; });
       return { data: inserted, error: null };
     }
     if (op === 'insert') {
@@ -185,7 +185,7 @@ describe('Safeguard 5 (a) — a rule changes existing transactions only when the
     // Reversibility: one record per changed transaction with its value before the change.
     expect(history().map(h => [h.transaction_id, h.previous_category, h.new_category]).sort())
       .toEqual([['ar5-ai', 'Food & Dining', 'Shopping'], ['ar5-gap', 'Uncategorized', 'Shopping']]);
-    expect(history().every(h => /Before this change \(receipt msg_ar5_0001\); reversible/.test(String(h.change_note)))).toBe(true);
+    expect(history().every(h => /Before this change \(receipt msg_ar5_0001; prev_source=(ai|none)\); reversible/.test(String(h.change_note)))).toBe(true);
     // The records are enough to put every row back exactly.
     for (const h of history()) t(String(h.transaction_id)).category = h.previous_category;
     expect([t('ar5-gap').category, t('ar5-ai').category]).toEqual(['Uncategorized', 'Food & Dining']);
@@ -276,6 +276,18 @@ describe('Part 2 §9 — no change ships without its record (history first, fail
     expect(history().map(h => h.transaction_id)).toEqual(['ar5-ai']);
     expect(voided()).toHaveLength(0);
   });
+  it('the interim bulk_apply (Upload "Apply all") is history-first and fail-closed too', async () => {
+    faults.activityLog = true;
+    const r1 = await act({ intent: 'bulk_apply', groups: [{ ids: ['ar5-gap'], category: 'Groceries' }] });
+    expect(r1.res.statusCode).toBe(503);
+    expect(t('ar5-gap').category).toBe('Uncategorized');
+    faults.activityLog = false;
+    const r2 = await act({ intent: 'bulk_apply', groups: [{ ids: ['ar5-gap', 'ar5-edit'], category: 'Groceries' }] });
+    expect(r2.json).toMatchObject({ ok: true, applied: 1, skippedProtected: 1 });
+    expect(t('ar5-gap').category).toBe('Groceries');
+    expect(t('ar5-edit').category_source).toBe('user_edit');
+    expect((db.tag_activity_log ?? []).filter(x => x.change_source === 'bulk_apply_legacy.row').map(x => [x.transaction_id, x.previous_category])).toEqual([['ar5-gap', 'Uncategorized']]);
+  });
   it('a single-transaction confirmation is fail-closed too', async () => {
     db.transactions.push(r('eeeeeeee-0000-4000-8000-0000000000a5', 'Uncategorized', null));
     const pre = await act({ intent: 'preview_single', transactionId: 'eeeeeeee-0000-4000-8000-0000000000a5', targetPhrase: 'groceries', ...convo('make this groceries', 'msg_ar5_0109') });
@@ -295,7 +307,7 @@ describe('Safeguard 5 (c) — every rule / automation path is classified and gua
   /** Every server file that updates the transactions table, and how it is allowed to. */
   const WRITERS: Record<string, { kind: 'proposal_commit' | 'automatic_guarded' | 'customer_direct' | 'not_category' | 'retired'; must: RegExp[] }> = {
     'netlify/functions/_shared/tagProposals.ts': { kind: 'proposal_commit', must: [/q = q\.or\(AUTO_UPDATE_SOURCE_FILTER\)/, /reason: 'stale'/] },
-    'netlify/functions/tag-action.ts': { kind: 'proposal_commit', must: [/isAutoWritable/, /\.or\(AUTO_UPDATE_SOURCE_FILTER\)/, /proposalMatches/] },
+    'netlify/functions/tag-action.ts': { kind: 'proposal_commit', must: [/isAutoWritable/, /historyFirstUpdate\(/, /proposalMatches/, /type_fix\.row/] },
     'netlify/functions/apply-category-rules.ts': { kind: 'automatic_guarded', must: [/AUTO_UPDATE_SOURCE_FILTER|IMPORT_UPDATE_CATEGORY_FILTER/] },
     'netlify/functions/tag-categorize-committed.ts': { kind: 'automatic_guarded', must: [/AUTO_UPDATE_SOURCE_FILTER/, /partitionAutoWritable|isAutoWritable/] },
     'netlify/functions/tag-reclassify-other.ts': { kind: 'automatic_guarded', must: [/AUTO_UPDATE_SOURCE_FILTER|isAutoWritable|partitionAutoWritable/] },
@@ -303,7 +315,6 @@ describe('Safeguard 5 (c) — every rule / automation path is classified and gua
     'netlify/functions/tx-update-category.ts': { kind: 'customer_direct', must: [/CUSTOMER_EDIT_SOURCE/, /ai_origin_refused/] },
     'netlify/functions/tx-split.ts': { kind: 'customer_direct', must: [/user_id/] },
     'netlify/functions/_shared/receiptMatching.ts': { kind: 'not_category', must: [] },
-    'netlify/functions/_shared/transactions_store.ts': { kind: 'not_category', must: [] },
     'netlify/functions/update-vendor-category.ts': { kind: 'retired', must: [/UPDATE_VENDOR_CATEGORY_RETIRED = true/, /statusCode: 410/] },
   };
   const writersNow = (() => {

@@ -15,8 +15,11 @@ import { formatTagConsultationEvidence } from '../prime-tag-consultation';
 const HISTORICAL = ['user_correction', 'user_chat', 'user_undo', 'manual', 'manual_edit', 'user_confirmed', 'tag_rule', 'tag_chat'];
 
 describe('shared definitions', () => {
-  it('verified = exactly the in-app customer actions', () => {
-    expect([...VERIFIED_CUSTOMER_SOURCES].sort()).toEqual(['user_edit', 'user_split', 'user_type_fix']);
+  it('verified = exactly the in-app customer actions (incl. a Tag change the customer explicitly confirmed)', () => {
+    expect([...VERIFIED_CUSTOMER_SOURCES].sort()).toEqual(['tag_confirmed', 'user_edit', 'user_split', 'user_type_fix']);
+    expect(classifyCategorySource('tag_confirmed')).toBe('verified_customer');
+    // tag_chat / tag_rule stay protected but unverified (owner AR-1c two tiers)
+    for (const s of ['tag_chat', 'tag_rule']) expect(classifyCategorySource(s)).toBe('protected_unverified');
   });
   it('protected = verified ∪ historical; the deprecated aliases cover exactly the same set (no behaviour change)', () => {
     expect([...PROTECTED_SOURCES].sort()).toEqual([...VERIFIED_CUSTOMER_SOURCES, ...HISTORICAL].sort());
