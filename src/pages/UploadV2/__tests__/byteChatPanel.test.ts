@@ -33,7 +33,13 @@ describe('Byte chat panel', () => {
     expect(panel).toMatch(/lineHeight: CHAT_VISUALS\.lineHeight/);
     expect(panel).toMatch(/gap: CHAT_VISUALS\.messageGap/);
   });
-  it('has no attachment control, suggested questions or processing claims yet (await approval and tools)', () => {
+  it('offers only the two questions Byte\'s live tools can answer, on a new conversation only', async () => {
+    const { BYTE_STARTER_QUESTIONS } = await import('../ByteChatPanel');
+    expect([...BYTE_STARTER_QUESTIONS]).toEqual(['What happened to my last upload?', 'Which statements are waiting for me?']);
+    expect(panel).toMatch(/\{chatMsgs\.length === 0 && !isStreaming && \(/);
+    expect(panel).toMatch(/onClick=\{\(\) => \{ void sendMessage\(q\); \}\}/);
+  });
+  it('has no attachment control or processing claims yet (await approval and evidence)', () => {
     expect(panel).toMatch(/showAttachment=\{false\}/);
     expect(panel).not.toMatch(/PII|Secured|SOC|encrypt|redact|guarantee/i);
   });

@@ -11,9 +11,10 @@
  * - header: the universal ChatIdentity + ConversationControls;
  * - thinking: Prime's ThinkingIndicator, only while a real request is in flight;
  * - composer: Prime's composer (PrimeChatInput) with Byte's wording and teal accent.
- * Not here yet, by decision: no attachment button (chat attachments await their own approval), no
- * suggested questions (they appear only once Byte's read-only import-status / statement-coverage
- * tools exist), no processing cards (they need the import-status tool's server evidence).
+ * Not here yet, by decision: no attachment button (chat attachments await their own approval) and
+ * no processing cards (they need the verification phrases, served per-statement totals and shared
+ * hold sentences, queued with the import approval plan). Suggested questions: only the two that
+ * Byte's live byte_import_status tool can answer.
  */
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
@@ -53,6 +54,16 @@ function ByteLogo({ size }: { size: number }) {
     </span>
   );
 }
+
+/**
+ * Suggested questions for a new conversation: only what Byte's live tools can answer from recorded
+ * server evidence (Prime HQ c4d59083: byte_import_status + statement_coverage on Byte's live chat).
+ * More appear only when their evidence exists (owner: "Keep suggested questions contextual").
+ */
+export const BYTE_STARTER_QUESTIONS = [
+  "What happened to my last upload?",
+  "Which statements are waiting for me?",
+] as const;
 
 interface Props { onClose: () => void; }
 
@@ -123,6 +134,22 @@ export function ByteChatPanel({ onClose }: Props) {
               <div style={{ fontSize: textPx, lineHeight: CHAT_VISUALS.lineHeight, color: T.muted, padding: "11px 15px", borderRadius: "14px 14px 14px 4px", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.06)" }}>
                 Hi, I&apos;m Byte. Ask me about the statements you&apos;ve uploaded.
               </div>
+            </div>
+          )}
+          {chatMsgs.length === 0 && !isStreaming && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, paddingLeft: CHAT_VISUALS.messageAvatar + 10 }}>
+              {BYTE_STARTER_QUESTIONS.map(q => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => { void sendMessage(q); }}
+                  style={{
+                    fontSize: Math.min(textPx, 15), padding: "8px 14px", minHeight: CHAT_VISUALS.touchTarget,
+                    borderRadius: 999, border: `1px solid ${BYTE_TEAL}59`, background: "transparent",
+                    color: BYTE_TEAL, cursor: "pointer", fontFamily: "inherit",
+                  }}
+                >{q}</button>
+              ))}
             </div>
           )}
           {chatMsgs.map(m => (
