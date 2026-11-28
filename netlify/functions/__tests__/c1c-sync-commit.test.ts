@@ -990,6 +990,73 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect(db.transactions).toHaveLength(0);
     });
 
+    it('E1 + E3 + E4 (one-to-one match from the statement text) → LIMITED, approvable only WITH transactions_reviewed; an edited row → held again', async () => {
+      const tmLib = await import('../_shared/transactionMatch');
+      const staged = db.transactions_staging.filter((r) => r.import_id === IMP_A).map((r) => r.data_json);
+      const text = ['2026-10-01 MERCHANT S-A1 12.50', '2026-10-01 MERCHANT S-A2 300.00 CR'].join('\n');
+      const tm = tmLib.matchTransactions({ rows: staged, statementText: text, rowsSource: 'claude_vision', accountClass: 'deposit' })!;
+      expect(tm.pass).toBe(true);
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(indep(100, 387.5))), transactionMatch: tm };
+      await sealAsServer(IMP_A);
+      const c = await current();
+      expect(c.evidence.limitedEvidence).toMatchObject({ e3: true, e1: 'pass', e4: 'pass', sufficient: true });
+      expect(c).toMatchObject({ state: 'limited', limitedApproval: 'limited', approvable: true, requiredConfirmations: ['transactions_reviewed'] });
+      expect(c.evidence.transactionMatch).toMatchObject({ rows: 2, matched: 2, current: 'pass' });
+      // Customer confirmation never REPLACES the evidence, and the evidence never replaces the confirmation.
+      const noAck = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+      expect(noAck.statusCode).toBe(409);
+      expect(noAck.json).toMatchObject({ error: 'confirmations_required', requiredConfirmations: ['transactions_reviewed'] });
+      const wrongAck = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed', 'currency_confirmed'] } });
+      expect(wrongAck.statusCode).toBe(409);
+      const ok = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed'] } });
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json.kind).toBe('limited');
+      expect(db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json.customerApproval).toMatchObject({ kind: 'limited', confirms: ['transactions_reviewed'] });
+      // A staged row edited after approval loses its E4 match → held → commit refuses.
+      const row = db.transactions_staging.find((r) => r.id === 's-a1')!;
+      row.data_json = { ...row.data_json, amount: -13.5 };
+      const after = await current();
+      expect(after.state).toBe('held');
+      expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).not.toBe(200);
+      expect(db.transactions).toHaveLength(0);
+    });
+
+    it('E1 + E3 + E4 approved with the acknowledgement → commit succeeds as a limited import', async () => {
+      const tmLib = await import('../_shared/transactionMatch');
+      const staged = db.transactions_staging.filter((r) => r.import_id === IMP_A).map((r) => r.data_json);
+      const text = ['2026-10-01 MERCHANT S-A1 12.50', '2026-10-01 MERCHANT S-A2 300.00 CR'].join('\n');
+      const tm = tmLib.matchTransactions({ rows: staged, statementText: text, rowsSource: 'claude_vision', accountClass: 'deposit' })!;
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(indep(100, 387.5))), transactionMatch: tm };
+      await sealAsServer(IMP_A);
+      const c = await current();
+      expect((await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed'] } })).statusCode).toBe(200);
+      const r = await invoke(commit.handler, userA, { importId: IMP_A });
+      expect(r.statusCode).toBe(200);
+      expect(db.transactions.length).toBe(2);
+    });
+
+    it('a mandatory hold (pages not read) is never overridden by evidence or confirmation', async () => {
+      const tmLib = await import('../_shared/transactionMatch');
+      const staged = db.transactions_staging.filter((r) => r.import_id === IMP_A).map((r) => r.data_json);
+      const tm = tmLib.matchTransactions({ rows: staged, statementText: ['2026-10-01 MERCHANT S-A1 12.50', '2026-10-01 MERCHANT S-A2 300.00 CR'].join('\n'), rowsSource: 'claude_vision', accountClass: 'deposit' })!;
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      const part = { pagesTotal: 3, pagesRead: 2, truncated: true, earlyStopped: false, earlyStopReason: null, incomplete: true, reason: 'page_cap' };
+      doc.extracted_data = { pageCoverage: part, docSeal: workerSeal(DOC_A, USER_A, '', part) };
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(indep(100, 387.5))), transactionMatch: tm };
+      await sealAsServer(IMP_A);
+      const c = await current();
+      expect(c).toMatchObject({ state: 'held', reason: 'pages_not_read', approvable: false });
+      const r = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, acknowledgement: { kind: 'limited_verification', confirms: ['transactions_reviewed'] } });
+      expect(r.json.error).toBe('not_approvable');
+    });
+
+    it('an unexpected verification value on a ready evaluation is not approvable (Arch nit)', () => {
+      const base = { state: 'ready', reason: 'reconciled', evidence: {}, rowsFingerprint: 'f', evaluationId: 'e', version: 'v', limitedApproval: null, requiredConfirmations: [] };
+      expect(readinessLib.approvalKindFor({ ...base, verification: 'failed' } as never)).toBeNull();
+      expect(readinessLib.approvalKindFor({ ...base, verification: null } as never)).toBeNull();
+      expect(readinessLib.approvalKindFor({ ...base, verification: 'limited' } as never)).toBeNull();
+    });
+
     it('mechanics: kinds are closed and distinct; a statement limited approval is never customer_attested', () => {
       const base = { state: 'limited', verification: 'limited', reason: 'no_statement_totals', evidence: {}, rowsFingerprint: 'f', evaluationId: 'e', version: 'v' };
       expect(readinessLib.approvalKindFor({ ...base, limitedApproval: 'limited', requiredConfirmations: ['transactions_reviewed'] } as never)).toBe('limited');

@@ -1,0 +1,199 @@
+/**
+ * E4: transaction-level verification (owner Step 6; joint review 9.9, binding; Arch clarification 2026-11-28).
+ *
+ * Every row the extractor produced (Claude Vision, or the OpenAI vision fallback) is looked for again in the
+ * statement's OWN text (OCR / embedded text: a channel other than the row extractor). A row counts as matched
+ * only when ONE source line carries, together:
+ *   - its date (month + day; the year is rarely printed per line),
+ *   - its amount (to the cent),
+ *   - its direction (an explicit marker on the line, the running balance moving the right way, or the layout's
+ *     single marker convention), and
+ *   - its description (significant words of the merchant / description on that line or its wrapped next line).
+ * Matching is ONE-TO-ONE (a bipartite matching): no source line verifies two rows. A second read by the same
+ * model is never evidence; rows read from the text itself (rowsSource 'ocr_text') cannot be checked against
+ * that text, so E4 is 'unavailable' for them.
+ *
+ * Only identifiers leave this module: per-row match keys (hashes of date | cents | direction | description) and
+ * counts. No statement text, description or amount is stored. The gate re-checks the CURRENT staged rows' keys
+ * against the matched keys, so an edited row loses its match.
+ */
+import { createHash } from 'crypto';
+
+export const TRANSACTION_MATCH_VERSION = 'transaction-match/v1';
+export const INDEPENDENT_ROW_SOURCES = new Set(['claude_vision', 'openai_vision']);
+
+export type MatchableRow = { date?: unknown; amount?: unknown; merchant?: unknown; description?: unknown; type?: unknown };
+export type TransactionMatchEvidence = {
+  version: string;
+  channel: 'statement_text';
+  rowsSource: string;
+  rows: number;
+  matched: number;
+  directionUnconfirmed: number;
+  unmatched: number;
+  /** Hashes of the fully matched rows (multiset), for the gate's re-check against the current staged rows. */
+  matchedKeys: string[];
+  pass: boolean;
+};
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const STOP = new Set(['THE', 'AND', 'FOR', 'INC', 'LTD', 'LLC', 'CORP', 'CO', 'CAN', 'CDN', 'CANADA', 'POS', 'PURCHASE', 'PAYMENT', 'DEBIT', 'CREDIT', 'TRANSACTION', 'WWW', 'COM', 'ONLINE']);
+
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const cents = (n: number) => Math.round(Math.abs(n) * 100);
+const words = (s: string) => (s.toUpperCase().match(/[A-Z][A-Z']{2,}/g) || []).filter((w) => !STOP.has(w));
+
+function rowDirection(type: unknown, amount: number): 'in' | 'out' | null {
+  const t = String(type ?? '').toLowerCase();
+  if (t === 'payment' || t === 'credit') return 'in';
+  if (t === 'purchase') return 'out';
+  if (!Number.isFinite(amount) || amount === 0) return null;
+  return amount < 0 ? 'out' : 'in';
+}
+
+function rowParts(r: MatchableRow) {
+  const amount = Number(r.amount);
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(r.date ?? ''));
+  const desc = `${String(r.merchant ?? '')} ${String(r.description ?? '')}`;
+  const sig = [...new Set(words(desc))].slice(0, 3);
+  return {
+    md: m ? `${Number(m[2])}-${Number(m[3])}` : null,
+    cents: Number.isFinite(amount) ? cents(amount) : null,
+    // Direction from the staged row's type first (card statements stage purchases AND payments negative; the
+    // type tells them apart: Payment / Credit = money INTO the account), then the sign.
+    dir: rowDirection(r.type, amount),
+    sig,
+    descKey: sig.join(' '),
+  };
+}
+
+/** The key the gate re-checks: date | cents | direction | description words. */
+export function rowMatchKey(r: MatchableRow): string {
+  const p = rowParts(r);
+  return sha(`${TRANSACTION_MATCH_VERSION}|${p.md}|${p.cents}|${p.dir}|${p.descKey}`);
+}
+
+type Marker = 'neg' | 'cr' | 'dr' | null;
+type SourceLine = { index: number; dates: Set<string>; amounts: Array<{ cents: number; marker: Marker }>; text: string; next: string };
+
+const AMOUNT_RE = /(\()?(-)?\$?\s?(\d{1,3}(?:,\d{3})*|\d+)\.(\d{2})(\))?(?:\s?(CR|DR)\b)?(-)?/gi;
+function lineDates(line: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of line.matchAll(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g)) out.add(`${Number(m[2])}-${Number(m[3])}`);
+  for (const m of line.matchAll(/\b(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?\b/g)) {
+    const a = Number(m[1]); const b = Number(m[2]);
+    if (a >= 1 && a <= 12 && b >= 1 && b <= 31) out.add(`${a}-${b}`);
+    if (b >= 1 && b <= 12 && a >= 1 && a <= 31) out.add(`${b}-${a}`);
+  }
+  const mon = MONTHS.join('|');
+  for (const m of line.matchAll(new RegExp(`\\b(${mon})[a-z]*\\.?\\s*(\\d{1,2})\\b`, 'gi'))) out.add(`${MONTHS.indexOf(m[1].toLowerCase().slice(0, 3)) + 1}-${Number(m[2])}`);
+  for (const m of line.matchAll(new RegExp(`\\b(\\d{1,2})\\s*(${mon})[a-z]*\\b`, 'gi'))) out.add(`${MONTHS.indexOf(m[2].toLowerCase().slice(0, 3)) + 1}-${Number(m[1])}`);
+  return out;
+}
+function lineAmounts(line: string): Array<{ cents: number; marker: Marker }> {
+  const out: Array<{ cents: number; marker: Marker }> = [];
+  for (const m of line.matchAll(AMOUNT_RE)) {
+    const c = Number(m[3].replace(/,/g, '')) * 100 + Number(m[4]);
+    const suffix = (m[6] || '').toUpperCase();
+    const marker: Marker = (m[1] && m[5]) || m[2] || m[7] ? 'neg' : suffix === 'CR' ? 'cr' : suffix === 'DR' ? 'dr' : null;
+    out.push({ cents: c, marker });
+  }
+  return out;
+}
+
+export function sourceLines(text: string): SourceLine[] {
+  const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.map((l, i) => ({ index: i, dates: lineDates(l), amounts: lineAmounts(l), text: l.toUpperCase(), next: (lines[i + 1] || '').toUpperCase() }))
+    .filter((s) => s.dates.size > 0 && s.amounts.length > 0);
+}
+
+/** Direction evidence for one amount on one line: 'in' | 'out' | null (not printed). */
+function markerDirection(marker: Marker, accountClass: 'deposit' | 'owed'): 'in' | 'out' | null {
+  if (marker === 'cr') return 'in';
+  if (marker === 'dr') return 'out';
+  if (marker === 'neg') return accountClass === 'owed' ? 'in' : 'out'; // a minus on a card statement is a payment / credit
+  return null;
+}
+
+export function matchTransactions(input: {
+  rows: readonly MatchableRow[];
+  statementText: string;
+  rowsSource: string;
+  accountClass: 'deposit' | 'owed';
+}): TransactionMatchEvidence | null {
+  if (!INDEPENDENT_ROW_SOURCES.has(input.rowsSource)) return null; // same channel: E4 unavailable
+  const lines = sourceLines(input.statementText);
+  if (!lines.length || !input.rows.length) return null;
+  const rows = input.rows.map(rowParts);
+
+  // The layout's marker convention: when every MARKED amount on candidate lines points one way, an unmarked
+  // amount on such a statement is the other direction (e.g. only credits carry "CR").
+  const markedDirs = new Set<string>();
+  for (const l of lines) for (const a of l.amounts) { const d = markerDirection(a.marker, input.accountClass); if (d) markedDirs.add(d); }
+  const unmarkedMeans: 'in' | 'out' | null = markedDirs.size === 1 ? ([...markedDirs][0] === 'in' ? 'out' : 'in') : null;
+
+  // Candidate edges: row i ↔ line j when date, amount and description agree; direction graded.
+  type Edge = { line: number; direction: 'confirmed' | 'unconfirmed' };
+  const edges: Edge[][] = rows.map((r) => {
+    if (!r.md || r.cents === null || !r.dir) return [];
+    const need = Math.max(1, Math.ceil(r.sig.length / 2));
+    const out: Edge[] = [];
+    for (let j = 0; j < lines.length; j++) {
+      const l = lines[j];
+      if (!l.dates.has(r.md)) continue;
+      const amt = l.amounts.find((a) => a.cents === r.cents);
+      if (!amt) continue;
+      const hay = `${l.text} ${l.next}`;
+      if (r.sig.length === 0 || r.sig.filter((w) => hay.includes(w)).length < need) continue;
+      const printed = markerDirection(amt.marker, input.accountClass) ?? (amt.marker === null ? unmarkedMeans : null);
+      if (printed && printed !== r.dir) continue; // the line says the other direction: not this row
+      out.push({ line: j, direction: printed ? 'confirmed' : 'unconfirmed' });
+    }
+    return out;
+  });
+
+  // One-to-one: maximum bipartite matching (Kuhn), confirmed-direction edges first.
+  const lineOwner = new Array<number>(lines.length).fill(-1);
+  const rowLine = new Array<number>(rows.length).fill(-1);
+  const tryRow = (i: number, seen: boolean[], confirmedOnly: boolean): boolean => {
+    for (const e of edges[i]) {
+      if (confirmedOnly && e.direction !== 'confirmed') continue;
+      if (seen[e.line]) continue;
+      seen[e.line] = true;
+      if (lineOwner[e.line] === -1 || tryRow(lineOwner[e.line], seen, confirmedOnly)) { lineOwner[e.line] = i; rowLine[i] = e.line; return true; }
+    }
+    return false;
+  };
+  for (let i = 0; i < rows.length; i++) tryRow(i, new Array(lines.length).fill(false), true);
+  for (let i = 0; i < rows.length; i++) if (rowLine[i] === -1) tryRow(i, new Array(lines.length).fill(false), false);
+
+  let matched = 0;
+  let directionUnconfirmed = 0;
+  const matchedKeys: string[] = [];
+  rows.forEach((_, i) => {
+    if (rowLine[i] === -1) return;
+    const e = edges[i].find((x) => x.line === rowLine[i])!;
+    if (e.direction === 'confirmed') { matched += 1; matchedKeys.push(rowMatchKey(input.rows[i])); } else directionUnconfirmed += 1;
+  });
+  const unmatched = rows.length - matched - directionUnconfirmed;
+  return {
+    version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource,
+    rows: rows.length, matched, directionUnconfirmed, unmatched, matchedKeys: matchedKeys.sort(), pass: matched === rows.length,
+  };
+}
+
+/** The gate's E4 re-check against the CURRENT staged rows (an edited, added or removed row loses the match). */
+export function transactionMatchHolds(evidence: unknown, currentRows: readonly MatchableRow[]): 'pass' | 'fail' | 'unavailable' {
+  const e = evidence as Partial<TransactionMatchEvidence> | null | undefined;
+  if (!e || e.version !== TRANSACTION_MATCH_VERSION || !INDEPENDENT_ROW_SOURCES.has(String(e.rowsSource)) || !Array.isArray(e.matchedKeys)) return 'unavailable';
+  if (!e.pass || currentRows.length === 0 || currentRows.length !== e.rows || e.matchedKeys.length !== currentRows.length) return 'fail';
+  const pool = new Map<string, number>();
+  for (const k of e.matchedKeys) pool.set(k, (pool.get(k) || 0) + 1);
+  for (const r of currentRows) {
+    const k = rowMatchKey(r);
+    const n = pool.get(k) || 0;
+    if (n === 0) return 'fail';
+    pool.set(k, n - 1);
+  }
+  return 'pass';
+}

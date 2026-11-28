@@ -1339,6 +1339,9 @@ export const handler: Handler = async (event, context) => {
       };
     }
 
+    // P4: a LIMITED statement (owner section 3 evidence + the customer's acknowledgement) that passed the approval
+    // check below. Only then does the legacy gate's 'no_statement_totals' hold not apply; every other hold does.
+    let limitedApproved = false;
     // Owner GO "SHARED IMPORT APPROVAL" (design §8.4 / §8.10): commit only what the customer approved.
     // The evaluation runs on the SAME staged-row read that is transformed and inserted below (one read),
     // with the document's page coverage and the import's evidence read fresh. A statement the gate would
@@ -1379,7 +1382,7 @@ export const handler: Handler = async (event, context) => {
         console.warn('[CommitImport][Evidence] HELD — evidence not server-verified', { importId, seal: (readiness.evidence.held?.details as { seal?: string } | null)?.seal });
         return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'evidence_unverified', importId, status: 'parsed_unreconciled', readiness }) };
       }
-      if (readiness.state === 'ready') {
+      if (readiness.state === 'ready' || (readiness.state === 'limited' && readiness.approvable)) {
         const check = approvalCheck(apprSbd.customerApproval, readiness, { importId, userId: userIdText });
         if (!check.ok) {
           console.warn('[CommitImport][Approval] refused', { importId, code: check.code });
@@ -1389,6 +1392,7 @@ export const handler: Handler = async (event, context) => {
             body: JSON.stringify({ ok: false, success: false, error: check.code, importId, readiness }),
           };
         }
+        limitedApproved = readiness.state === 'limited' && readiness.limitedApproval === 'limited' && readiness.reason === 'no_statement_totals';
       }
     }
 
@@ -1530,7 +1534,7 @@ export const handler: Handler = async (event, context) => {
     // PATCH2: Reconciliation gate. Runs BEFORE insert so failed parses
     // do not pollute the transactions table.
     const gateResult = await runReconciliationGate(sb, importId, userIdText, transactionsToInsert);
-    if (gateResult.gated) {
+    if (gateResult.gated && !(limitedApproved && gateResult.reason === 'no_statement_totals')) {
       const gateNow = new Date().toISOString();
       console.warn('[CommitImport][Gate] BLOCKED commit, marking import parsed_unreconciled', {
         importId,

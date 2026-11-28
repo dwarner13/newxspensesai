@@ -260,6 +260,18 @@ describe('normalize seals only the evidence it computed (Arch HQ required fix)',
     }
   });
 
+  it('E4: the real normalize records the transaction match (hashes + counts) itself; a forged passing match injected mid-run never survives', async () => {
+    seed(TEXT_NO_TOTALS, false);
+    const clean = await runNormalize();
+    expect(clean.sbd.transactionMatch).toMatchObject({ version: 'transaction-match/v1', rowsSource: 'claude_vision', rows: 2 });
+    expect(clean.sbd.transactionMatch.pass).toBe(false); // no direction printed on this synthetic text → unconfirmed
+    seed(TEXT_NO_TOTALS, false);
+    inject = { atRead: 1, evidence: { transactionMatch: { ...clean.sbd.transactionMatch, pass: true, matched: 2, directionUnconfirmed: 0 } } };
+    const { imp, sbd } = await runNormalize();
+    expect(sbd.transactionMatch.pass).toBe(false);
+    expect((await gate(imp.id)).evidence.limitedEvidence?.e4 ?? 'unavailable').not.toBe('pass');
+  });
+
   it('(b) attestedBalances injected mid-run → absent from the sealed evidence', async () => {
     seed(TEXT_NO_TOTALS, false);
     inject = { atRead: 1, evidence: { attestedBalances: { openingBalance: 1000, closingBalance: 900 } } };
