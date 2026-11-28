@@ -9,7 +9,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>;
 const db: Record<string, Row[]> = {};
-const faults = { txUpdate: false, assistantInsert: false, uniqueOnClaim: false, activityLog: false, historyRead: false };
+const faults = { txUpdate: false, assistantInsert: false, uniqueOnClaim: false, activityLog: false, historyRead: false, atomicRead: false };
 let txUpdateCalls = 0;
 const get = (row: Row, col: string) => (col.includes('->>') ? (row[col.split('->>')[0]] || {})[col.split('->>')[1]] : row[col]);
 
@@ -49,6 +49,9 @@ function builder(table: string) {
       return { data: null, error: null };
     }
     if (table === 'tag_activity_log' && faults.historyRead) return { data: null, error: { message: 'down' }, count: null };
+    // Pre-migration Supabase: the atomic history table does not exist (PostgREST PGRST205), unless a test creates it.
+    if (table === 'transaction_change_history' && !db.transaction_change_history) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.transaction_change_history' in the schema cache" }, count: null };
+    if (table === 'transaction_change_history' && faults.atomicRead) return { data: null, error: { code: '57014', message: 'canceling statement' }, count: null };
     let m = matches();
     if (order) m = [...m].sort((a, b) => (order!.asc ? 1 : -1) * String(a[order!.col]).localeCompare(String(b[order!.col])));
     const count = m.length;
@@ -170,7 +173,8 @@ const history = async (id: string) => call('tag-correction-history', 'GET', null
 
 beforeEach(() => {
   for (const k of Object.keys(db)) delete db[k];
-  Object.assign(faults, { txUpdate: false, assistantInsert: false, uniqueOnClaim: false, activityLog: false, historyRead: false });
+  Object.assign(faults, { txUpdate: false, assistantInsert: false, uniqueOnClaim: false, activityLog: false, historyRead: false, atomicRead: false });
+  delete db.transaction_change_history;
   txUpdateCalls = 0; authState.userId = ALICE;
   db.transactions = [r(TX, 'Uncategorized', null), r(TX2, 'Food & Dining', 'ai'), r('eeeeeeee-0000-4000-8000-00000000c0b0', 'Travel', null, BOB)];
   for (const m of ['log', 'warn', 'error', 'info'] as const) vi.spyOn(console, m).mockImplementation(() => {});
@@ -318,5 +322,54 @@ describe('Undo a confirmed Tag change (Integrity revert_correction; signed, boun
   it('an unknown or malformed receipt proposes nothing', async () => {
     expect((await undo('msg_nothing_here', 'msg_rev_0011')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'nothing_to_undo' });
     expect((await undo('bad receipt!', 'msg_rev_0012')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'invalid_receipt' });
+  });
+});
+
+// Owner "ATOMIC CORRECTION MIGRATION DIRECTION" (2026-11-28): read-only retrieval for Prime and Tag.
+describe('correction history retrieval — atomic history first, legacy only when the table does not exist', () => {
+  const atomicRow = (over: Record<string, unknown>) => ({
+    id: 1, seq: 1, user_id: ALICE, transaction_id: TX, change_kind: 'customer_correction', action: 'customer_edit', proposal_ref: null,
+    reverts_id: null, rule_id: null, reason: null, previous_values: { category: 'Other' }, new_values: { category: 'Dining' }, created_at: '2026-11-28T10:00:00Z', ...over,
+  });
+  it('pre-migration: falls back to the legacy log and says so (origin legacy_activity_log)', async () => {
+    db.transactions = [r(TX, 'Dining', 'user_edit')];
+    const { res, json } = await history(TX);
+    expect(res.statusCode).toBe(200);
+    expect(json.origin).toBe('legacy_activity_log');
+  });
+  it('post-migration: reads the atomic history — source, previous → new, rule identity and reason, undo link — in order', async () => {
+    db.transactions = [r(TX, 'Dining', 'user_edit')];
+    db.transaction_change_history = [
+      atomicRow({ id: 10, seq: 1, change_kind: 'automatic_categorization', action: 'apply_category_rules', rule_id: 'rule:7f3a', reason: 'merchant_rule', previous_values: { category: 'Uncategorized' }, new_values: { category: 'Other' } }),
+      atomicRow({ id: 11, seq: 2, change_kind: 'tag_approved_proposal', action: 'bulk_move_category', proposal_ref: 'msg_p1', previous_values: { category: 'Other' }, new_values: { category: 'Travel' } }),
+      atomicRow({ id: 12, seq: 3, change_kind: 'undo', action: 'revert_tag_change', reverts_id: 11, previous_values: { category: 'Travel' }, new_values: { category: 'Other' } }),
+      atomicRow({ id: 13, seq: 4, change_kind: 'direction_correction', action: 'type_fix', previous_values: { type: 'expense' }, new_values: { type: 'income' } }),
+      atomicRow({ id: 14, seq: 5, user_id: BOB, change_kind: 'customer_correction' }), // another customer's record: never returned
+    ];
+    const { res, json } = await history(TX);
+    expect(res.statusCode).toBe(200);
+    expect(json.origin).toBe('atomic_history');
+    expect(json.entries.map((e: { source: string }) => e.source)).toEqual(['automatic_categorization', 'tag_approved_proposal', 'undo', 'direction_correction']);
+    expect(json.entries[0]).toMatchObject({ by: 'automatic', ruleId: 'rule:7f3a', reason: 'merchant_rule', previousCategory: 'Uncategorized', newCategory: 'Other' });
+    expect(json.entries[1]).toMatchObject({ by: 'tag_confirmed_by_customer', receiptRef: 'msg_p1', reason: null, ruleId: null });
+    expect(json.entries[2]).toMatchObject({ source: 'undo', reverts: 2 });
+    expect(json.entries[3]).toMatchObject({ previousType: 'expense', newType: 'income', previousCategory: null, newCategory: null });
+  });
+  it('a failing atomic read is NOT silently replaced by the legacy log (incomplete → 503)', async () => {
+    db.transactions = [r(TX, 'Dining', 'user_edit')];
+    db.transaction_change_history = [];
+    faults.atomicRead = true;
+    const { res } = await history(TX);
+    expect(res.statusCode).toBe(503);
+  });
+  it('customer-wide recent corrections: unavailable before the migration (no guessing); newest first after; owner-scoped; read-only', async () => {
+    const { getRecentCorrections } = await import('../_shared/tagCorrectionHistory');
+    expect(await getRecentCorrections(fakeClient as never, ALICE, 10)).toEqual({ available: false });
+    db.transaction_change_history = [atomicRow({ id: 1, seq: 1 }), atomicRow({ id: 2, seq: 2, transaction_id: TX2 }), atomicRow({ id: 3, seq: 9, user_id: BOB })];
+    const before = JSON.stringify(db);
+    const out = await getRecentCorrections(fakeClient as never, ALICE, 10);
+    expect(out).toMatchObject({ available: true, complete: true });
+    expect((out as { entries: Array<{ seq: number; transactionId: string }> }).entries.map(e => [e.seq, e.transactionId])).toEqual([[2, TX2], [1, TX]]);
+    expect(JSON.stringify(db)).toBe(before);
   });
 });

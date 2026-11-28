@@ -4,7 +4,7 @@ import EmbeddedPostgres from 'embedded-postgres';
 import pg from 'pg';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 
 // Run from a scratch folder that has: npm i embedded-postgres@17.12.0-beta.19 pg@8
 // XAI_REPO=<repo root> node atomic_corrections.pg.mjs   (synthetic data only; disposable database)
@@ -89,7 +89,7 @@ const client = async uid => { const c = await conn('authenticator'); await c.que
 const row = async id => (await admin.query(`select * from public.transactions where id = $1`, [id])).rows[0];
 const hist = async (where = 'true', params = []) => (await admin.query(`select * from public.transaction_change_history where ${where} order by user_id, seq`, params)).rows;
 const histCount = async () => Number((await admin.query(`select count(*) from public.transaction_change_history`)).rows[0].count);
-const ctxConfirmed = (over = {}) => ({ kind: 'tag_confirmed', action: 'bulk_move_category', session_id: 'sess-1', proposal_ref: 'prop-' + randomUUID().slice(0, 8), confirm_ref: 'conf-' + randomUUID().slice(0, 8), proposal_fingerprint: 'fp-signed', ...over });
+const ctxConfirmed = (over = {}) => ({ kind: 'tag_approved_proposal', action: 'bulk_move_category', session_id: 'sess-1', proposal_ref: 'prop-' + randomUUID().slice(0, 8), confirm_ref: 'conf-' + randomUUID().slice(0, 8), proposal_fingerprint: 'fp-signed', ...over });
 const rowsFor = (rs, set) => rs.map(r => ({ id: r.id, expected: { category: r.category, subcategory: r.subcategory, category_source: r.category_source }, set }));
 async function apply(c, user, ctx, rows, fp = nodeFingerprint(rows.map(r => r.id))) {
   return (await c.query(`select public.apply_transaction_correction($1, $2, $3, $4, $5) r`, [user, ctx, JSON.stringify(rows), fp, PROTECTED])).rows[0].r;
@@ -136,7 +136,7 @@ await test('A', 'confirmed change: rows changed and one record per row, with pre
     eq(h[0].previous_values, { category: 'Uncategorized', category_source: 'none' }, 'previous');
     eq(h[0].new_values, { category: 'Groceries', category_source: 'tag_chat' }, 'new');
     eq([h[0].change_kind, h[0].db_role, h[0].session_id, h[0].proposal_ref, h[0].confirm_ref, h[0].proposal_fingerprint, h[0].action],
-       ['tag_confirmed', 'service_role', ctx.session_id, ctx.proposal_ref, ctx.confirm_ref, ctx.proposal_fingerprint, 'bulk_move_category'], 'identity');
+       ['tag_approved_proposal', 'service_role', ctx.session_id, ctx.proposal_ref, ctx.confirm_ref, ctx.proposal_fingerprint, 'bulk_move_category'], 'identity');
   }
   await s.end();
 });
@@ -314,7 +314,7 @@ await test('D', 'a customer reads only their own history; anon reads nothing', a
 });
 await test('D', 'nobody can write history directly: browser insert/update/delete denied; service role update/delete/truncate blocked', async () => {
   const cl = await client(ALICE); const s = await svc(); const n0 = await histCount();
-  for (const q of [`insert into public.transaction_change_history (user_id, seq, transaction_id, change_kind, db_role, previous_values, new_values, hash) values ('${ALICE}', 999, gen_random_uuid(), 'customer_edit', 'x', '{}', '{}', 'x')`,
+  for (const q of [`insert into public.transaction_change_history (user_id, seq, transaction_id, change_kind, db_role, previous_values, new_values, hash) values ('${ALICE}', 999, gen_random_uuid(), 'customer_correction', 'x', '{}', '{}', 'x')`,
                    `update public.transaction_change_history set new_values = '{}'`, `delete from public.transaction_change_history`]) {
     assert(/permission denied/.test(await errOf(cl.query(q)) || ''), 'client: ' + q.slice(0, 30));
     assert(/permission denied/.test(await errOf(s.query(q)) || ''), 'service: ' + q.slice(0, 30));
@@ -356,7 +356,7 @@ await test('D', 'unknown / non-writable fields are refused (e.g. user_id, amount
   const s = await svc(); const [r] = await fresh(ALICE, 1);
   for (const set of [{ user_id: BOB }, { amount: '1.00' }, { nonexistent: 'x' }]) {
     const rows = [{ id: r.id, expected: { category_source: r.category_source, ...Object.fromEntries(Object.keys(set).map(k => [k, null])) }, set }];
-    eq(await errOf(apply(s, ALICE, { kind: 'customer_edit' }, rows, null)), 'invalid_request', JSON.stringify(set));
+    eq(await errOf(apply(s, ALICE, { kind: 'customer_correction' }, rows, null)), 'invalid_request', JSON.stringify(set));
   }
   eq((await row(r.id)).user_id, ALICE, 'unchanged'); await s.end();
 });
@@ -377,18 +377,18 @@ await test('E', 'Tag-confirmed change without full confirmation identity → mis
 await test('E', "Tag kinds never overwrite a customer's choice (protected_row); the customer's own edit may", async () => {
   const s = await svc(); const rs = await fresh(ALICE, 2, { category: 'Gifts', source: 'user_edit' });
   eq(await errOf(apply(s, ALICE, ctxConfirmed(), rowsFor(rs, { category: 'Dining', category_source: 'tag_chat' }))), 'protected_row', 'confirmed');
-  eq(await errOf(apply(s, ALICE, { kind: 'tag_automatic', action: 'categorize' }, rowsFor(rs, { category: 'Dining', category_source: 'ai' }))), 'protected_row', 'automatic');
-  const out = await apply(s, ALICE, { kind: 'customer_edit', action: 'customer_edit', session_id: 'drawer' }, rowsFor([rs[0]], { category: 'Dining', category_source: 'user_edit' }), null);
-  eq(out.applied, 1, 'customer may'); eq((await hist('transaction_id = $1', [rs[0].id]))[0].change_kind, 'customer_edit', 'kind');
+  eq(await errOf(apply(s, ALICE, { kind: 'automatic_categorization', action: 'categorize' }, rowsFor(rs, { category: 'Dining', category_source: 'ai' }))), 'protected_row', 'automatic');
+  const out = await apply(s, ALICE, { kind: 'customer_correction', action: 'customer_correction', session_id: 'drawer' }, rowsFor([rs[0]], { category: 'Dining', category_source: 'user_edit' }), null);
+  eq(out.applied, 1, 'customer may'); eq((await hist('transaction_id = $1', [rs[0].id]))[0].change_kind, 'customer_correction', 'kind');
   await s.end();
 });
 await test('E', 'income/expense (direction) change: previous and new type recorded, atomic, stale-checked', async () => {
   const s = await svc(); const [r] = await fresh(ALICE, 1);
   const rows = [{ id: r.id, expected: { type: 'expense', category: r.category, category_source: r.category_source }, set: { type: 'income', category: 'Income', category_source: 'user_type_fix' } }];
-  await apply(s, ALICE, { kind: 'customer_type_change', action: 'type_fix' }, rows, null);
+  await apply(s, ALICE, { kind: 'direction_correction', action: 'type_fix' }, rows, null);
   const h = (await hist('transaction_id = $1', [r.id]))[0];
-  eq([h.change_kind, h.previous_values.type, h.new_values.type, h.new_values.category], ['customer_type_change', 'expense', 'income', 'Income'], 'record');
-  eq(await errOf(apply(s, ALICE, { kind: 'customer_type_change', action: 'type_fix' }, rows, null)), 'stale_row', 'replay is stale');
+  eq([h.change_kind, h.previous_values.type, h.new_values.type, h.new_values.category], ['direction_correction', 'expense', 'income', 'Income'], 'record');
+  eq(await errOf(apply(s, ALICE, { kind: 'direction_correction', action: 'type_fix' }, rows, null)), 'stale_row', 'replay is stale');
   await s.end();
 });
 await test('E', 'a browser direction change (direct write) is recorded too', async () => {
@@ -418,11 +418,12 @@ await test('F', 'undo restores exactly the previous values; each undo record poi
   eq((await revert(s, ALICE, ctx.proposal_ref, undoCtx, nodeFingerprint(rs.map(r => r.id)))).reverted, 3, 'reverted');
   for (const r of rs) {
     const now = await row(r.id); eq([now.category, now.subcategory, now.category_source], ['Other', null, 'ai'], 'restored');
-    const h = await hist('transaction_id = $1', [r.id]); eq(h.map(x => x.change_kind), ['tag_confirmed', 'tag_revert'], 'kinds');
+    const h = await hist('transaction_id = $1', [r.id]); eq(h.map(x => x.change_kind), ['tag_approved_proposal', 'undo'], 'kinds');
     eq(String(h[1].reverts_id), String(h[0].id), 'points'); eq(h[1].proposal_ref, undoCtx.proposal_ref, 'undo identity');
     eq(h[1].new_values, h[0].previous_values, 'exact restore');
   }
-  eq(await errOf(revert(s, ALICE, ctx.proposal_ref, undoCtx, nodeFingerprint(rs.map(r => r.id)))), 'nothing_to_undo', 'second undo refused');
+  eq(await errOf(revert(s, ALICE, ctx.proposal_ref, undoCtx, nodeFingerprint(rs.map(r => r.id)))), 'replayed_confirmation', 'same undo confirmation refused');
+  eq(await errOf(revert(s, ALICE, ctx.proposal_ref, ctxConfirmed(), nodeFingerprint(rs.map(r => r.id)))), 'nothing_to_undo', 'second undo refused');
   await s.end();
 });
 await test('F', 'undo requires the signed undo fingerprint and confirmation identity', async () => {
@@ -436,7 +437,7 @@ await test('F', "undo of another customer's change, or of a customer's own edit,
   const s = await svc(); const rs = await fresh(ALICE, 1); const ctx = ctxConfirmed();
   await apply(s, ALICE, ctx, rowsFor(rs, { category: 'Dining', category_source: 'tag_chat' }));
   eq(await errOf(revert(s, BOB, ctx.proposal_ref, ctxConfirmed(), nodeFingerprint(rs.map(r => r.id)))), 'nothing_to_undo', 'bob');
-  const [r2] = await fresh(ALICE, 1); const ce = { kind: 'customer_edit', proposal_ref: 'drawer-edit-1' };
+  const [r2] = await fresh(ALICE, 1); const ce = { kind: 'customer_correction', proposal_ref: 'drawer-edit-1' };
   await apply(s, ALICE, ce, rowsFor([r2], { category: 'Gifts', category_source: 'user_edit' }), null);
   eq(await errOf(revert(s, ALICE, 'drawer-edit-1', ctxConfirmed(), nodeFingerprint([r2.id]))), 'nothing_to_undo', 'customer edit');
   await s.end();
@@ -495,7 +496,7 @@ await test('S', 'ordinary inserts (imports, browser) are NOT recorded as correct
   await cl.query('begin'); await cl.query(`select set_config('xai.tch_ctx', '{"kind":"customer_edit","split_of":"x"}', true)`);
   await cl.query("insert into public.transactions (user_id, category, amount) values ($1, 'Uncategorized', -1)", [ALICE]); await cl.query('commit');
   eq(await histCount(), n0, 'no records');
-  for (const c of [s, cl]) assert(/permission denied/.test(await errOf(c.query(`select public.tch_append_record($1, gen_random_uuid(), 'customer_edit', 'x', null, '{}', null, '{}', '{}')`, [ALICE])) || ''), 'append');
+  for (const c of [s, cl]) assert(/permission denied/.test(await errOf(c.query(`select public.tch_append_record($1, gen_random_uuid(), 'customer_correction', 'x', null, '{}', null, '{}', '{}')`, [ALICE])) || ''), 'append');
   await s.end(); await cl.end();
 });
 
@@ -537,10 +538,140 @@ await test('X', 'function paths: apply / revert / split each write exactly one r
   eq(await histCount() - b1, 3, 'split: original + 2 new rows'); await s.end();
 });
 
+// ═════ N. Owner direction (2026-11-28): sources, rule identity + reason, replay, append-only undo ═════
+const autoRows = (rs, set, why) => rs.map((r, i) => ({ ...rowsFor([r], set)[0], ...(why ? { why: typeof why === 'function' ? why(i) : why } : {}) }));
+await test('N', 'automatic categorization records the rule identity and reason per row (different rules in one batch)', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 2);
+  await apply(s, ALICE, { kind: 'automatic_categorization', action: 'apply_category_rules' },
+    autoRows(rs, { category: 'Groceries', category_source: 'merchant_rule' }, i => i === 0 ? { reason: 'merchant_rule', rule_id: 'rule:7f3a' } : { reason: 'learned_memory', rule_id: 'memory:SYNTHETIC MERCHANT 1' }));
+  const h0 = (await hist('transaction_id = $1', [rs[0].id]))[0]; const h1 = (await hist('transaction_id = $1', [rs[1].id]))[0];
+  eq([h0.change_kind, h0.reason, h0.rule_id], ['automatic_categorization', 'merchant_rule', 'rule:7f3a'], 'row 1');
+  eq([h1.reason, h1.rule_id], ['learned_memory', 'memory:SYNTHETIC MERCHANT 1'], 'row 2'); await s.end();
+});
+await test('N', 'automatic categorization WITHOUT a reason (or with free text) is refused; nothing changes', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 2); const n0 = await histCount();
+  eq(await errOf(apply(s, ALICE, { kind: 'automatic_categorization' }, autoRows(rs, { category: 'Dining', category_source: 'ai' }))), 'missing_reason', 'none');
+  eq(await errOf(apply(s, ALICE, { kind: 'automatic_categorization' }, autoRows(rs, { category: 'Dining', category_source: 'ai' }, { reason: 'Customer likes coffee' }))), 'missing_reason', 'free text');
+  eq(await errOf(apply(s, ALICE, { kind: 'automatic_categorization' }, autoRows(rs, { category: 'Dining', category_source: 'ai' }, i => i === 0 ? { reason: 'ai_suggestion' } : {}))), 'missing_reason', 'one row missing');
+  for (const r of rs) eq((await row(r.id)).category, 'Uncategorized', 'unchanged'); eq(await histCount(), n0, 'no records'); await s.end();
+});
+await test('N', 'no invented reasons: paths without context record reason NULL; the table refuses an automatic record without a reason', async () => {
+  const s = await svc(); const [r] = await fresh(ALICE, 1);
+  await s.query("update public.transactions set category = 'Dining' where id = $1", [r.id]);
+  const h = (await hist('transaction_id = $1', [r.id]))[0]; eq([h.change_kind, h.reason, h.rule_id], ['server_unattributed', null, null], 'honest');
+  const e = await errOf(admin.query(`insert into public.transaction_change_history (user_id, seq, transaction_id, change_kind, db_role, previous_values, new_values, hash) values ($1, 999999, gen_random_uuid(), 'automatic_categorization', 'x', '{}', '{}', 'x')`, [ALICE]));
+  assert(/check constraint/.test(e || ''), e); await s.end();
+});
+await test('N', 'category merge: its own source, needs the signed confirmation, never moves a customer-approved row, undoable', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 2, { category: 'Coffee', source: 'ai' }); const [mine] = await fresh(ALICE, 1, { category: 'Coffee', source: 'user_edit' });
+  eq(await errOf(apply(s, ALICE, { kind: 'category_merge', action: 'merge_categories' }, rowsFor(rs, { category: 'Dining', category_source: 'tag_confirmed' }))), 'missing_confirmation', 'unsigned');
+  eq(await errOf(apply(s, ALICE, ctxConfirmed({ kind: 'category_merge' }), rowsFor([...rs, mine], { category: 'Dining', category_source: 'tag_confirmed' }))), 'protected_row', 'customer choice kept');
+  const ctx = ctxConfirmed({ kind: 'category_merge', action: 'merge_categories' });
+  await apply(s, ALICE, ctx, rowsFor(rs, { category: 'Dining', category_source: 'tag_confirmed' }));
+  eq((await hist('transaction_id = $1', [rs[0].id]))[0].change_kind, 'category_merge', 'kind');
+  eq((await revert(s, ALICE, ctx.proposal_ref, ctxConfirmed(), nodeFingerprint(rs.map(r => r.id)))).reverted, 2, 'undoable');
+  eq((await row(mine.id)).category, 'Coffee', 'mine untouched'); await s.end();
+});
+await test('N', 'REPLAY: the same confirmation cannot be applied twice — not even after an undo restored the rows', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 2); const ctx = ctxConfirmed();
+  const rows = rowsFor(rs, { category: 'Dining', category_source: 'tag_confirmed' });
+  await apply(s, ALICE, ctx, rows);
+  await revert(s, ALICE, ctx.proposal_ref, ctxConfirmed(), nodeFingerprint(rs.map(r => r.id)));
+  for (const r of rs) eq((await row(r.id)).category, 'Uncategorized', 'restored: the snapshot matches again');
+  eq(await errOf(apply(s, ALICE, ctx, rows)), 'replayed_confirmation', 'replay refused');
+  for (const r of rs) eq((await row(r.id)).category, 'Uncategorized', 'still restored'); await s.end();
+});
+await test('N', 'REPLAY: two concurrent uses of one confirmation on different rows → exactly one applies', async () => {
+  const [a, b] = [await svc(), await svc()]; const r1 = await fresh(ALICE, 1); const r2 = await fresh(ALICE, 1); const ctx = ctxConfirmed();
+  await a.query('begin'); await apply(a, ALICE, ctx, rowsFor(r1, { category: 'Dining', category_source: 'tag_confirmed' }));
+  const pb = errOf(apply(b, ALICE, ctx, rowsFor(r2, { category: 'Dining', category_source: 'tag_confirmed' })));
+  await new Promise(x => setTimeout(x, 400)); await a.query('commit');
+  eq(await pb, 'replayed_confirmation', 'second refused'); eq((await row(r2[0].id)).category, 'Uncategorized', 'not applied');
+  await a.end(); await b.end();
+});
+await test('N', 'REPLAY: an undo confirmation cannot be used twice', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 1); const c1 = ctxConfirmed(); const fp = nodeFingerprint([rs[0].id]); const undoCtx = ctxConfirmed();
+  await apply(s, ALICE, c1, rowsFor(rs, { category: 'Dining', category_source: 'tag_confirmed' }));
+  await revert(s, ALICE, c1.proposal_ref, undoCtx, fp);
+  const c2 = ctxConfirmed(); await apply(s, ALICE, c2, rowsFor([await row(rs[0].id)], { category: 'Travel', category_source: 'tag_confirmed' }));
+  eq(await errOf(revert(s, ALICE, c2.proposal_ref, undoCtx, fp)), 'replayed_confirmation', 'reused undo confirmation'); await s.end();
+});
+await test('N', 'undo APPENDS: the original records are byte-identical afterwards and still present', async () => {
+  const s = await svc(); const rs = await fresh(ALICE, 2); const ctx = ctxConfirmed();
+  await apply(s, ALICE, ctx, rowsFor(rs, { category: 'Dining', category_source: 'tag_confirmed' }));
+  const before = (await admin.query("select to_jsonb(h) j from public.transaction_change_history h where proposal_ref = $1 order by seq", [ctx.proposal_ref])).rows.map(x => JSON.stringify(x.j));
+  const n0 = await histCount();
+  await revert(s, ALICE, ctx.proposal_ref, ctxConfirmed(), nodeFingerprint(rs.map(r => r.id)));
+  const after = (await admin.query("select to_jsonb(h) j from public.transaction_change_history h where proposal_ref = $1 order by seq", [ctx.proposal_ref])).rows.map(x => JSON.stringify(x.j));
+  eq(after, before, 'originals unchanged'); eq(await histCount(), n0 + 2, 'two new undo events'); await s.end();
+});
+
+// ═════ T. Tamper evidence — what the hash chain does and does NOT prove ═════
+const KEY = 'synthetic-test-key-not-a-secret'; const sign = (u, seq, h) => createHmac('sha256', KEY).update(`${u}|${seq}|${h}`).digest('hex');
+const DAVE = '00000000-0000-4000-8000-0000000da7e0';
+async function checkpointHead(s, user) {
+  const head = (await admin.query('select seq, hash from public.transaction_change_history where user_id = $1 order by seq desc limit 1', [user])).rows[0];
+  await s.query('select public.record_history_checkpoint($1, $2, $3, $4, $5)', [user, head.seq, head.hash, sign(user, head.seq, head.hash), 'k1']);
+  return head;
+}
+// What the server would do: chain check + every checkpoint's signature (with its key) + hash still matches.
+async function serverVerify(s, user) {
+  const chain = (await s.query('select public.verify_transaction_change_history($1) v', [user])).rows[0].v;
+  const cps = (await s.query('select * from public.history_checkpoint_status($1)', [user])).rows;
+  const badSig = cps.filter(c => c.signature !== sign(user, c.seq, c.signed_hash)).length;
+  const moved = cps.filter(c => !c.hash_matches).length;
+  return { chainOk: chain.ok, checkpoints: cps.length, badSig, moved, ok: chain.ok && badSig === 0 && moved === 0 && cps.length > 0 };
+}
+await test('T', 'the chain covers the rule identity and reason: editing either on a record is detected', async () => {
+  const ERIN = '00000000-0000-4000-8000-0000000e5140'; const s = await svc(); const rs = await fresh(ERIN, 2);
+  await apply(s, ERIN, { kind: 'automatic_categorization', action: 'apply_category_rules' }, autoRows(rs, { category: 'Groceries', category_source: 'merchant_rule' }, { reason: 'merchant_rule', rule_id: 'rule:1' }));
+  eq((await admin.query('select public.verify_transaction_change_history($1) v', [ERIN])).rows[0].v.ok, true, 'ok before');
+  await admin.query('alter table public.transaction_change_history disable trigger tch_append_only');
+  await admin.query("update public.transaction_change_history set rule_id = 'rule:999' where user_id = $1 and seq = 1", [ERIN]);
+  const v1 = (await admin.query('select public.verify_transaction_change_history($1) v', [ERIN])).rows[0].v;
+  await admin.query("update public.transaction_change_history set rule_id = 'rule:1', reason = 'learned_memory' where user_id = $1 and seq = 1", [ERIN]);
+  const v2 = (await admin.query('select public.verify_transaction_change_history($1) v', [ERIN])).rows[0].v;
+  await admin.query('alter table public.transaction_change_history enable trigger tch_append_only');
+  eq([v1.ok, Number(v1.first_broken_seq), v2.ok, Number(v2.first_broken_seq)], [false, 1, false, 1], 'rule and reason edits detected'); await s.end();
+});
+await test('T', 'baseline: a fresh chain with a signed checkpoint verifies', async () => {
+  const s = await svc(); const rs = await fresh(DAVE, 3);
+  for (const r of rs) await apply(s, DAVE, ctxConfirmed(), rowsFor([r], { category: 'Dining', category_source: 'tag_confirmed' }));
+  await checkpointHead(s, DAVE); eq((await serverVerify(s, DAVE)).ok, true, 'ok'); await s.end();
+});
+await test('T', 'LIMIT (honest): an attacker with database-owner access who edits a record AND recomputes every later hash passes the chain check alone', async () => {
+  await admin.query('alter table public.transaction_change_history disable trigger tch_append_only');
+  await admin.query(`update public.transaction_change_history set new_values = '{"category":"Forged"}' where user_id = $1 and seq = 2`, [DAVE]);
+  await admin.query(`do $$ declare h record; v_prev text := null; begin
+    for h in select * from public.transaction_change_history where user_id = '${DAVE}' order by seq loop
+      update public.transaction_change_history set prev_hash = v_prev, hash = public.tch_record_hash(h.user_id, h.seq, h.transaction_id, h.change_kind, h.action, h.db_role, h.actor_user_id,
+        h.session_id, h.proposal_ref, h.confirm_ref, h.proposal_fingerprint, h.reverts_id, h.rule_id, h.reason, h.previous_values, h.new_values, v_prev) where id = h.id
+      returning hash into v_prev;
+    end loop; end $$`);
+  await admin.query('alter table public.transaction_change_history enable trigger tch_append_only');
+  const chain = (await admin.query('select public.verify_transaction_change_history($1) v', [DAVE])).rows[0].v;
+  eq(chain.ok, true, 'the chain alone is fooled'); return 'documented: the chain proves order and detects naive edits, not a privileged rewrite';
+});
+await test('T', '…but the signed checkpoint catches that rewrite (the signed head no longer matches)', async () => {
+  const s = await svc(); const v = await serverVerify(s, DAVE);
+  eq([v.chainOk, v.moved > 0, v.ok], [true, true, false], 'detected'); await s.end();
+});
+await test('T', '…and a forged checkpoint without the server key fails the signature check; a checkpoint of a non-matching hash is refused', async () => {
+  const s = await svc(); const head = (await admin.query('select seq, hash from public.transaction_change_history where user_id = $1 order by seq desc limit 1', [DAVE])).rows[0];
+  await admin.query(`insert into public.transaction_change_history_checkpoints (user_id, seq, hash, signature, key_id) values ($1, $2, $3, $4, 'k1')`, [DAVE, head.seq, head.hash, 'f'.repeat(64)]);
+  eq((await serverVerify(s, DAVE)).badSig > 0, true, 'forged signature detected');
+  eq(await errOf(s.query('select public.record_history_checkpoint($1, $2, $3, $4, $5)', [DAVE, head.seq, 'deadbeef', sign(DAVE, head.seq, 'deadbeef'), 'k1'])), 'stale_checkpoint', 'refused');
+  const cl = await client(DAVE);
+  assert(/permission denied/.test(await errOf(cl.query('select public.record_history_checkpoint($1, $2, $3, $4, $5)', [DAVE, head.seq, head.hash, sign(DAVE, head.seq, head.hash), 'k1'])) || ''), 'browser');
+  assert(/permission denied/.test(await errOf(cl.query('select 1 from public.transaction_change_history_checkpoints')) || ''), 'browser read');
+  assert(/append-only/.test(await errOf(admin.query('delete from public.transaction_change_history_checkpoints')) || ''), 'checkpoints append-only');
+  await s.end(); await cl.end();
+});
+
 // ═════ G. Integrity of the trail ═════
 await test('G', 'every transaction: the latest record equals the current row (orphan records = 0, missing records = 0)', async () => {
   const q = await admin.query(`
-    with latest as (select distinct on (user_id, transaction_id) * from public.transaction_change_history order by user_id, transaction_id, seq desc)
+    with latest as (select distinct on (user_id, transaction_id) * from public.transaction_change_history where user_id not in ('00000000-0000-4000-8000-0000000da7e0', '00000000-0000-4000-8000-0000000e5140') order by user_id, transaction_id, seq desc)
     select count(*) filter (where exists (select 1 from jsonb_each(l.new_values) e where to_jsonb(t) ? e.key and (to_jsonb(t) -> e.key) is distinct from e.value)) as orphans,
            count(*) as transactions_with_history
       from latest l join public.transactions t on t.id = l.transaction_id`);
@@ -607,6 +738,8 @@ await test('R', 'rollback removes triggers and functions, keeps the history; app
   const [r] = await fresh(ALICE, 1); const s = await svc();
   await s.query(`update public.transactions set category = 'Dining' where id = $1`, [r.id]);
   eq((await row(r.id)).category, 'Dining', 'writes work'); eq(await histCount(), n0, 'history kept, nothing new');
+  for (const t of ['transaction_change_history', 'transaction_change_history_checkpoints', 'transaction_correction_confirmations'])
+    eq(Number((await admin.query('select count(*) from pg_tables where schemaname = $1 and tablename = $2', ['public', t])).rows[0].count), 1, 'kept: ' + t);
   await admin.query(MIGRATION);
   await s.query(`update public.transactions set category = 'Travel' where id = $1`, [r.id]);
   eq((await admin.query(`select public.verify_transaction_change_history($1) v`, [ALICE])).rows[0].v.ok, true, 'chain continues');
