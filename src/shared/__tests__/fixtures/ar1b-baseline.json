@@ -24,8 +24,6 @@
   "netlify/functions/chat.ts|R2|reduce(amount)",
   "netlify/functions/chat.ts|R2|total",
   "netlify/functions/chat.ts|R4|transactions .limit(",
-  "netlify/functions/commit-import.ts|R1|CREDIT|REFUND",
-  "netlify/functions/commit-import.ts|R1|PAYMENT RECEIVED",
   "netlify/functions/commit-import.ts|R1|isDebitTx",
   "netlify/functions/commit-import.ts|R1|isIncome",
   "netlify/functions/commit-import.ts|R1|isIncomeTx",

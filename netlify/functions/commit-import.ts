@@ -35,6 +35,7 @@ import { approvalCheck, commitIsIncome, evaluateReadinessFromInputs, pageCoverag
 // Re-exported: existing callers and tests use commit-import's pageCoverageHold.
 export { pageCoverageHold, type PageCoverageHold } from './_shared/importReadiness.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
+import { runPostCommitHandoff } from './_shared/postCommitHandoff.js';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
 const STAGED_ROWS_WAIT_MS = 12000;
@@ -552,12 +553,9 @@ export async function buildStatementBreakdown(args: {
     const needsReview = Boolean(row?.needs_review ?? row?.metadata?.needs_review ?? false);
     const confidence = toNum(row?.confidence ?? row?.metadata?.confidence);
 
-    // Use merchant patterns to detect income (mirrors getTxDirection from frontend)
-    const INCOME_EXACT_BD = /^(PAYMENT|CREDIT|REFUND|DEPOSIT|CASHBACK|REWARD|REBATE|REIMBURSEMENT)$/;
-    const INCOME_CONTAINS_BD = /\b(PAYMENT RECEIVED|PAYMENT THANK YOU|CREDIT ADJUSTMENT|REFUND|DEPOSIT|E-TRANSFER IN|PAYROLL)\b/;
-    const merchantUpper = String(row?.merchant || row?.description || '').toUpperCase().trim();
-    const isIncomeTx = typeText === 'income' || typeText === 'credit' ||
-                       INCOME_EXACT_BD.test(merchantUpper) || INCOME_CONTAINS_BD.test(merchantUpper);
+    // AR-1b (Prime HQ P5): ONE income rule. The breakdown uses commit's own rule (importReadiness.commitIsIncome)
+    // instead of its former copy of the same patterns; a committed row's type was set by that rule at commit.
+    const isIncomeTx = typeText === 'credit' || commitIsIncome({ merchant: row?.merchant, description: row?.description, type: row?.type });
     const isDebitTx = !isIncomeTx;
     if (isIncomeTx) totalCredits += absAmount;
     if (isDebitTx) totalDebits += absAmount;
@@ -1032,6 +1030,11 @@ export const handler: Handler = async (event, context) => {
         importId,
         status: importRecord.status,
       });
+      // Retry-safe post-commit handoff: re-runs only the parts not yet finished (Byte notice, Tag).
+      const postCommit = await runPostCommitHandoff({
+        sb, importId, userId: userIdText, authorization: inboundAuthorization,
+        documentId: importRecord?.document_id ? String(importRecord.document_id) : null, committedCount: 0, durationMs: 0,
+      }).catch(() => null);
       return {
         statusCode: 200,
         headers,
@@ -1039,7 +1042,9 @@ export const handler: Handler = async (event, context) => {
           ok: true,
           idempotent: true,
           status: 'committed',
+          error: 'already_committed',
           importId,
+          postCommit,
           message: 'Import already committed; no action needed.',
         }),
       };
@@ -1979,6 +1984,13 @@ export const handler: Handler = async (event, context) => {
       committedCount,
     });
 
+    // Owner "SHARED IMPORT APPROVAL FOLLOW-UP": after THIS successful, customer-approved commit only: Byte's
+    // import-completed notice and Tag's categorization of this import (retry-safe; recorded on the import).
+    const postCommit = await runPostCommitHandoff({
+      sb, importId, userId: userIdText, authorization: inboundAuthorization,
+      documentId: documentId ? String(documentId) : null, committedCount, durationMs: 0,
+    }).catch(() => null);
+
     // Return success response with inserted transaction details, summary, issues, and deterministic breakdown
     return {
       statusCode: 200,
@@ -1987,6 +1999,7 @@ export const handler: Handler = async (event, context) => {
         success: true,
         ok: true, // Keep for backward compatibility
         importId,
+        postCommit,
         insertedCount: committedCount,
         committed: committedCount, // Keep for backward compatibility
         documentId: documentId || null,

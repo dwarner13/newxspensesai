@@ -172,6 +172,8 @@ const fakeFetch = vi.fn(async (url: string, init: RequestInit = {}) => {
   fnCalls.push({ url: String(url), fn, headers, body });
   if (fn === 'commit-import') return respond({ ok: true, committed: 2 });
   if (fn === 'normalize-transactions') return respond({ ok: true, completed: true, importId: IMP_A });
+  // Tag HQ cb3f5ccf contract: finished only when ok && complete.
+  if (fn === 'tag-categorize-committed') return respond({ ok: true, complete: true, updated: 0, total: 0, importId: body?.importId ?? null });
   return respond({ ok: true });
 });
 
@@ -828,6 +830,63 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(totals.deposits.amount).toBe(sum('income'));
     expect(totals.withdrawals.amount).toBe(sum('expense'));
     expect(totals.deposits.count + totals.withdrawals.count).toBe(committed.length);
+  });
+
+  // Owner "SHARED IMPORT APPROVAL FOLLOW-UP": after a successful customer commit, Byte's notice + Tag, once.
+  it('an approved commit triggers Tag for THIS import with the customer JWT and logs Byte\'s notice once; a retry does not repeat them', async () => {
+    await setReady();
+    const c = await current();
+    await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(200);
+    const tagCalls = fnCalls.filter((f) => f.fn === 'tag-categorize-committed');
+    expect(tagCalls).toHaveLength(1);
+    expect(tagCalls[0].body).toMatchObject({ importId: IMP_A });
+    expect(tagCalls[0].headers.authorization).toBe(`Bearer ${TOKEN_A}`);
+    expect(r.json.postCommit).toMatchObject({ byteEvent: 'logged', tag: { status: 'finished' } });
+    const sbd = db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json;
+    expect(sbd.postCommit).toMatchObject({ tag: { status: 'finished' } });
+    const events = () => (db.ai_activity_events || []).filter((e: Row) => JSON.stringify(e).includes(`import-${IMP_A}`));
+    const eventsAfterCommit = events().length;
+    expect(eventsAfterCommit).toBe(1);
+    // Retry of the commit: already committed → nothing re-done that already finished.
+    const again = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(again.json).toMatchObject({ idempotent: true, error: 'already_committed' });
+    expect(fnCalls.filter((f) => f.fn === 'tag-categorize-committed')).toHaveLength(1);
+    expect(events().length).toBe(eventsAfterCommit);
+  });
+
+  it('Tag answering complete:false is never recorded as finished (3 safe passes, then "incomplete")', async () => {
+    const { runPostCommitHandoff } = await import('../_shared/postCommitHandoff');
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.status = 'committed';
+    let calls = 0;
+    const fetchImpl = (async () => { calls += 1; return new Response(JSON.stringify({ ok: true, complete: false }), { status: 200 }); }) as unknown as typeof fetch;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const st = await runPostCommitHandoff({ sb: fakeClient as any, importId: IMP_A, userId: USER_A, authorization: `Bearer ${TOKEN_A}`, documentId: DOC_A, committedCount: 2, durationMs: 0, fetchImpl });
+    expect(calls).toBe(3);
+    expect(st.tag.status).toBe('incomplete');
+    expect(imp.statement_breakdown_json.postCommit.tag.status).toBe('incomplete');
+    // Not committed → nothing runs at all.
+    imp.status = 'parsed';
+    calls = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const none = await runPostCommitHandoff({ sb: fakeClient as any, importId: IMP_A, userId: USER_A, authorization: `Bearer ${TOKEN_A}`, documentId: DOC_A, committedCount: 0, durationMs: 0, fetchImpl });
+    expect(calls).toBe(0);
+    expect(none.tag.status).toBe('not_started');
+  });
+
+  it('a held or unapproved commit never triggers Tag or Byte\'s completion notice', async () => {
+    await setReady();
+    const unapproved = await invoke(commit.handler, userA, { importId: IMP_A }); // ready but not approved
+    expect(unapproved.statusCode).toBe(409);
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { statementTotals: { totalDeducted: 99, totalAdded: 300, source: 'claude_vision' } };
+    await sealAsServer(IMP_A);
+    const held = await commitAsCustomer(IMP_A);
+    expect(held.statusCode).toBe(422);
+    expect(fnCalls.filter((f) => f.fn === 'tag-categorize-committed')).toHaveLength(0);
+    expect((db.ai_activity_events || []).filter((e: Row) => JSON.stringify(e).includes(`import-${IMP_A}`))).toHaveLength(0);
   });
 
   it('the evaluation the card shows equals the commit gate\'s decision on the same inputs', async () => {
