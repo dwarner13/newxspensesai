@@ -157,3 +157,24 @@ describe('Upload page uses these rules', () => {
     expect(page).not.toMatch(/PII protection on/);
   });
 });
+
+describe('shared import approval: awaiting the customer (owner GO 2026-11-28)', () => {
+  it('a statement waiting on its approval card is finished processing but claims no import', () => {
+    const l = lines([{ status: 'awaiting' }]);
+    expect(l.byte).toBe('1 waiting for you');
+    expect(l.tag).toBe('Waiting for your approval');
+    expect(l.prime).toBe('Waiting for your approval');
+    for (const s of [l.byte, l.tag, l.prime]) expect(s).not.toMatch(SUCCESS);
+  });
+  it('after approval, Tag is followed by the card, then may continue later', () => {
+    expect(lines([{ status: 'complete', categorization: 'pending' }]).tag).toBe('Categorizing...');
+    expect(lines([{ status: 'complete', categorization: 'continuing' }]).tag).toBe('Still categorizing 1 statement');
+    expect(lines([{ status: 'complete', categorization: 'continuing' }, ran], verified({ needsReviewCount: 2 })).tag)
+      .toBe('Still categorizing 1 statement · 2 transactions need review');
+  });
+  it('mixed: one imported, one waiting', () => {
+    const l = lines([ran, { status: 'awaiting' }], verified());
+    expect(l.byte).toBe('1 done · 1 waiting for you');
+    expect(l.prime).toBe('Ready for briefing');
+  });
+});
