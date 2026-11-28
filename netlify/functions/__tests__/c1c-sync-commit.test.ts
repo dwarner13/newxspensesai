@@ -197,6 +197,12 @@ const readinessLib = await import('../_shared/importReadiness');
  */
 /** What normalize does when it finishes: the server writer signs the evidence (owner decision 3). */
 async function sealAsServer(importId: string) {
+  // The OCR worker seals the document (text + page coverage) when it writes it; fixtures without one get it here.
+  const imp = db.imports.find((i) => i.id === importId);
+  const doc = imp ? db.user_documents.find((d) => d.id === imp.document_id) : undefined;
+  if (doc && !doc.extracted_data?.docSeal) {
+    doc.extracted_data = { ...(doc.extracted_data || {}), docSeal: readinessLib.signDocumentEvidence(String(doc.id), USER_A, '', doc.extracted_data?.pageCoverage ?? null) };
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
   return readinessLib.writeEvidenceSeal(fakeClient as any, importId, USER_A, 'test-normalize');
 }
@@ -327,7 +333,7 @@ describe('commit-import — ownership', () => {
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     const cov = { pagesTotal: 3, pagesRead: 3, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read' };
     // Signed by the OCR worker when it records it (owner decision 3); unsigned coverage is never trusted.
-    doc.extracted_data = { pageCoverage: cov, pageCoverageSig: readinessLib.signPageCoverage(DOC_A, USER_A, cov) };
+    doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov) };
     const r = await commitAsCustomer(IMP_A);
     expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
     expect(db.transactions.length).toBeGreaterThan(0);
@@ -725,7 +731,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     await setReady();
     const doc = db.user_documents.find((d) => d.id === DOC_A)!;
     const cov = { pagesTotal: 3, pagesRead: 1, incomplete: true, reason: 'page_cap' };
-    doc.extracted_data = { pageCoverage: cov, pageCoverageSig: readinessLib.signPageCoverage(DOC_A, USER_A, cov) };
+    doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov) };
     await sealAsServer(IMP_A);
     doc.extracted_data = { ...doc.extracted_data, pageCoverage: { ...cov, pagesRead: 3, incomplete: false } }; // browser rewrite
     expect((await current()).reason).toBe('evidence_unverified');
@@ -733,12 +739,39 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('coverage_unsigned');
   });
 
+  it('DELETING incomplete page coverage after the OCR worker sealed it is a modification too → held (Prime HQ P5)', async () => {
+    await setReady();
+    const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+    const cov = { pagesTotal: 4, pagesRead: 2, incomplete: true, reason: 'page_cap' };
+    doc.extracted_data = { pageCoverage: cov, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov) };
+    await sealAsServer(IMP_A);
+    expect((await current()).reason).toBe('pages_not_read');
+    const { pageCoverage: _gone, ...rest } = doc.extracted_data; // browser deletes the coverage
+    void _gone;
+    doc.extracted_data = rest;
+    const c = await current();
+    expect(c.state).not.toBe('ready');
+    expect(c.reason).toBe('evidence_unverified');
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('a document never sealed by the OCR worker (older uploads) is unverified → held (reprocessing path)', async () => {
+    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+    doc.extracted_data = {};
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('coverage_unsigned');
+    expect((await current()).reason).toBe('evidence_unverified');
+  });
+
   it('document text: only the text the OCR worker signed is trusted; any edit after OCR is not', () => {
     const text = ['Statement period 2026-03-01 to 2026-03-31', 'Total withdrawals 12.50', 'Total deposits 300.00'].join('\n');
-    const sig = readinessLib.signDocumentText(DOC_A, USER_A, text);
-    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, { textSig: sig })).toBe(true);
-    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text.replace('12.50', '99.00'), { textSig: sig })).toBe(false);
-    expect(readinessLib.documentTextVerified(DOC_A, USER_B, text, { textSig: sig })).toBe(false); // another customer
+    const docSeal = readinessLib.signDocumentEvidence(DOC_A, USER_A, text, null);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, { docSeal })).toBe(true);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_A, text.replace('12.50', '99.00'), { docSeal })).toBe(false);
+    expect(readinessLib.documentTextVerified(DOC_A, USER_B, text, { docSeal })).toBe(false); // another customer
     expect(readinessLib.documentTextVerified(DOC_A, USER_A, text, {})).toBe(false); // unsigned
   });
 

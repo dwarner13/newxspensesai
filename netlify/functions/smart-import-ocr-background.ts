@@ -28,7 +28,7 @@ import { extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount 
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
-import { signDocumentText, signPageCoverage } from './_shared/importReadiness.js';
+import { signDocumentEvidence } from './_shared/importReadiness.js';
 import {
   ocrPageImage,
   retryOcrPageFallback,
@@ -3967,11 +3967,6 @@ export const handler: Handler = async (event, context) => {
       text_hash: textMetrics.hash || null,
       text_length: textMetrics.length ?? 0,
     };
-    // Owner decision 3 (AI Architecture HQ seal review): the writer signs the page coverage it records, so a
-    // rewrite of extracted_data.pageCoverage is never trusted as evidence.
-    if (normalizedForStorage.pageCoverage) {
-      normalizedForStorage.pageCoverageSig = signPageCoverage(String(docId), String(effectiveUserId), normalizedForStorage.pageCoverage);
-    }
     // Attachments B1: chat documents also keep page-by-page text (PII-masked with the shared
     // patterns), alongside the unchanged joined ocr_text. Only when the page boundaries match
     // the final text; otherwise pages are left out rather than guessed.
@@ -4072,8 +4067,12 @@ export const handler: Handler = async (event, context) => {
       text_hash: redactedTextHash,
       ocr_provider: ocrProvider || null,
       pii_types: guardrailResult.signals?.piiTypes || [],
-      // The writer signs the text it stores (Prime HQ P5, D3): normalize trusts stored text only with this.
-      extracted_data: { ...normalizedForStorage, textSig: signDocumentText(String(docId), String(effectiveUserId), String(sanitizedText ?? '')) },
+      // The writer seals the text AND the page coverage it stores, together (absent coverage signed as null),
+      // so neither can be edited, swapped or deleted afterwards (Prime HQ P5, owner decision 3).
+      extracted_data: {
+        ...normalizedForStorage,
+        docSeal: signDocumentEvidence(String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null),
+      },
       metadata: proofMetadata,
       status: normalized.needsUserConfirmation ? 'needs_review' : (guardrailResult.ok ? 'ready' : 'needs_review'),
       updated_at: new Date().toISOString()

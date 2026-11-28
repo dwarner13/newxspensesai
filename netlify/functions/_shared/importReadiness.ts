@@ -490,48 +490,51 @@ export const EVIDENCE_SBD_KEYS = [
 ] as const;
 const EVIDENCE_CONTEXT = 'xspensesai/import-evidence/v1';
 
-const PAGE_COVERAGE_CONTEXT = 'xspensesai/page-coverage/v1';
-function pageCoverageKey(): Buffer | null {
+/**
+ * ONE document seal written by the OCR worker (the writer of the text and of the page coverage), Prime HQ P5:
+ * normalize derives the printed totals, period and currency from the stored text (user_documents.ocr_text),
+ * and the commit gate reads extracted_data.pageCoverage; the browser may be able to UPDATE both, and the
+ * customer controls when normalize runs. The seal covers { document, customer, text hash, pageCoverage }
+ * TOGETHER, with "no coverage recorded" signed as null: deleting or swapping the coverage, or editing the
+ * text, breaks it. The text hash is stored with the seal, because normalize later clears ocr_text.
+ * Stored as extracted_data.docSeal = { textHash, sig }.
+ */
+const DOCUMENT_SEAL_CONTEXT = 'xspensesai/document-seal/v1';
+function documentSealKey(): Buffer | null {
   const secret = process.env.INTERNAL_JOB_SIGNING_SECRET;
   if (!secret || secret.length < 32) return null;
-  return createHmac('sha256', secret).update(PAGE_COVERAGE_CONTEXT).digest();
+  return createHmac('sha256', secret).update(DOCUMENT_SEAL_CONTEXT).digest();
 }
-/** The OCR worker signs the page coverage it records (writer 'ocr-worker'); null without the secret. */
-export function signPageCoverage(documentId: string, userId: string, pageCoverage: unknown): string | null {
-  const key = pageCoverageKey();
-  if (!key || pageCoverage === undefined || pageCoverage === null) return null;
-  return hmacHex(key, stable({ d: documentId, u: userId, c: pageCoverage }));
-}
-/** Page coverage counts only when the OCR worker signed it. No coverage recorded at all is fine. */
-export function pageCoverageVerified(documentId: string | null | undefined, userId: string, extractedData: unknown): boolean {
-  const ed = (extractedData || {}) as { pageCoverage?: unknown; pageCoverageSig?: unknown };
-  if (ed.pageCoverage === undefined || ed.pageCoverage === null) return true;
-  const key = pageCoverageKey();
-  if (!key || !documentId) return false;
-  return eqHex(ed.pageCoverageSig, hmacHex(key, stable({ d: String(documentId), u: userId, c: ed.pageCoverage })));
+export type DocumentSeal = { textHash: string; sig: string };
+const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown) =>
+  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null });
+
+/** Signed by the OCR worker when it stores the text and page coverage; null without the secret. */
+export function signDocumentEvidence(documentId: string, userId: string, text: string, pageCoverage: unknown): DocumentSeal | null {
+  const key = documentSealKey();
+  if (!key) return null;
+  const textHash = sha256(String(text ?? ''));
+  return { textHash, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage)) };
 }
 
-const DOCUMENT_TEXT_CONTEXT = 'xspensesai/document-text/v1';
-function documentTextKey(): Buffer | null {
-  const secret = process.env.INTERNAL_JOB_SIGNING_SECRET;
-  if (!secret || secret.length < 32) return null;
-  return createHmac('sha256', secret).update(DOCUMENT_TEXT_CONTEXT).digest();
+/** The OCR worker's seal is valid for the CURRENT page coverage (absent counts as null). */
+export function documentSealValid(documentId: string | null | undefined, userId: string, extractedData: unknown): boolean {
+  const key = documentSealKey();
+  const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> };
+  const seal = ed.docSeal;
+  if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
+  return eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage)));
 }
-/**
- * Prime HQ P5 (D3 'authoritative'): normalize derives the printed totals, period and currency from the
- * document's stored text (user_documents.ocr_text), which the browser may be able to UPDATE, and the
- * customer controls when normalize runs. So the WRITER of that text (the OCR worker) signs it.
- */
-export function signDocumentText(documentId: string, userId: string, text: string): string | null {
-  const key = documentTextKey();
-  if (!key) return null;
-  return hmacHex(key, stable({ d: documentId, u: userId, t: sha256(String(text ?? '')) }));
+
+/** Page coverage (present OR absent) is trusted only under a valid OCR-worker seal. */
+export function pageCoverageVerified(documentId: string | null | undefined, userId: string, extractedData: unknown): boolean {
+  return documentSealValid(documentId, userId, extractedData);
 }
+
+/** The text normalize reads is the exact text the OCR worker sealed. */
 export function documentTextVerified(documentId: string, userId: string, text: unknown, extractedData: unknown): boolean {
-  const key = documentTextKey();
-  const sig = (extractedData as { textSig?: unknown } | null | undefined)?.textSig;
-  if (!key || typeof text !== 'string' || !text) return false;
-  return eqHex(sig, hmacHex(key, stable({ d: documentId, u: userId, t: sha256(text) })));
+  if (typeof text !== 'string' || !text || !documentSealValid(documentId, userId, extractedData)) return false;
+  return (extractedData as { docSeal: DocumentSeal }).docSeal.textHash === sha256(text);
 }
 
 /** The evidence subset of a statement_breakdown_json (absent keys as null), for comparisons. */
