@@ -72,6 +72,12 @@ describe('byte_import_status', () => {
     expect(ids).toEqual(['mine']);
   });
 
+  it("Byte's live chat gets both read-only tools (code-owned; no database tool list change)", async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../chat.ts', import.meta.url), 'utf8');
+    expect(src).toMatch(/finalEmployeeSlug === 'byte-docs' \|\| finalEmployeeSlug === 'byte'\) \{\s*for \(const t of \['byte_import_status', 'statement_coverage'\]\)/);
+  });
+
   it('a read error says unavailable instead of an empty history', async () => {
     state.client = makeCappedClient({ imports: [imp('i1', U, 'committed')] }, { failOnRequest: 1, failTable: 'imports' });
     const r: any = await execute({} as any, { userId: U });
