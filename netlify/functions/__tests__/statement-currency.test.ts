@@ -99,6 +99,29 @@ describe('no false holds from promotional text', () => {
     }
   });
 
+  // AI Architecture HQ: the worse error is a USD statement silently imported as CAD. Header lines
+  // routinely share space with a URL, a phone number or service text; these must still be HELD.
+  it.each([
+    ['USD header + URL', 'U.S. Dollar Account Statement   www.example.com'],
+    ['USD header + phone', 'US Dollar Account   Questions? 1-800-555-0100'],
+    ['USD header + "visit us"', 'USD Chequing Account. Visit us at any branch'],
+    ['explicit amounts + service text', 'All amounts in US dollars. Visit us at www.example.com'],
+    ['Currency label + phone', 'Currency: USD   Questions? 1-800-555-0100'],
+  ])('%s → held as currency_not_supported', (_label, headerLine) => {
+    const t = ['Synthetic Bank', headerLine, 'Account number 1234 5678-901', ...body].join('\n');
+    expect(currencyHold(detectStatementCurrency(t))?.reason).toBe('currency_not_supported');
+  });
+
+  it('an explicit "amounts in US dollars" deep in the body is still evidence (never suppressed)', () => {
+    const t = [...header, ...body, 'Note: all amounts are shown in U.S. dollars'].join('\n');
+    expect(detectStatementCurrency(t)).toMatchObject({ code: 'USD', basis: 'printed' });
+  });
+
+  it('"Foreign currency: USD 11.50" on a CAD card is a purchase line, not a currency label', () => {
+    const t = [...header, 'MAR 03 SYNTHETIC STORE NY 15.80', 'Foreign currency: USD 11.50', 'Currency - USD 11.50'].join('\n');
+    expect(detectStatementCurrency(t)).toMatchObject({ code: 'CAD', basis: 'assumed_default' });
+  });
+
   it('typical RBC Visa / card text with USD purchase lines stays CAD', () => {
     const t = [
       'RBC Avion Visa Infinite', 'STATEMENT FROM MAR 01 TO MAR 31, 2026', 'New balance $1,234.56', 'Account number 4500 **** **** 1234',
