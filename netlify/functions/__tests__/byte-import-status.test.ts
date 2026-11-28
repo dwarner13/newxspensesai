@@ -1,0 +1,81 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- fake client */
+/**
+ * byte_import_status (owner BYTE CHAT DESIGN DECISIONS, 2026-11-28): read-only recorded status per
+ * import; no money figures, no document text, customer-scoped, "not recorded" instead of guesses.
+ */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { makeCappedClient } from '../../../src/shared/__tests__/fixtures/capped-supabase';
+
+const state: { client: any } = { client: null };
+vi.mock('../../../src/server/db', () => ({ getSupabaseServerClient: () => state.client }));
+const { execute, IMPORT_STATUS_LABEL } = await import('../../../src/agent/tools/impl/byte_import_status');
+
+const U = 'user-a'; const OTHER = 'user-b';
+const imp = (id: string, user: string, status: string, extra: any = {}) => ({
+  id, user_id: user, filename: `${id}.pdf`, created_at: `2026-11-2${id.length % 9}T10:00:00Z`, status, committed_count: status === 'committed' ? 119 : null,
+  issuer: null, error: null, document_id: `doc-${id}`, deleted_at: null, statement_breakdown_json: null, ...extra,
+});
+
+beforeEach(() => { state.client = null; });
+
+describe('byte_import_status', () => {
+  it('reports recorded status, institution, period, pages, currency and printed-totals agreement', async () => {
+    state.client = makeCappedClient({
+      imports: [imp('i1', U, 'committed', {
+        issuer: 'BMO',
+        statement_breakdown_json: {
+          statement_meta: { account_last4: '1234', period_start: '2026-09-17', period_end: '2026-10-16' },
+          printedTotalsCheck: { sources: ['claude_vision', 'ocr_text'], rowsSource: 'claude_vision', independentSources: ['ocr_text'], comparison: 'agree', tolerance: 0.05 },
+          statementCurrency: { code: 'CAD', basis: 'printed' },
+          statementTotals: { totalDeposits: 15247.84 },
+        },
+      })],
+      user_documents: [{ id: 'doc-i1', user_id: U, extracted_data: { pageCoverage: { pagesRead: 6, pagesTotal: 6, incomplete: false }, page_texts: ['SECRET TEXT'] } }],
+    });
+    const r: any = await execute({ limit: 10 } as any, { userId: U });
+    expect(r.ok).toBe(true);
+    const row = r.value.imports[0];
+    expect(row).toMatchObject({
+      status: 'committed', statusLabel: 'Imported', transactionsCommitted: 119, institution: 'BMO', accountLast4: '1234',
+      period: { start: '2026-09-17', end: '2026-10-16' }, held: null,
+      pages: { read: 6, total: 6, complete: true }, currency: { code: 'CAD', basis: 'printed' },
+      printedTotals: { comparison: 'agree', sources: ['claude_vision', 'ocr_text'], rowsSource: 'claude_vision' },
+    });
+    const json = JSON.stringify(r.value);
+    expect(json).not.toContain('15247.84');      // no money figures
+    expect(json).not.toContain('SECRET TEXT');   // no document text
+  });
+
+  it('held statements carry the recorded reason; incomplete pages are reported as incomplete', async () => {
+    state.client = makeCappedClient({
+      imports: [imp('i2', U, 'parsed_unreconciled', { error: 'pages_not_read' })],
+      user_documents: [{ id: 'doc-i2', user_id: U, extracted_data: { pageCoverage: { pagesRead: 10, pagesTotal: 14, incomplete: true } } }],
+    });
+    const row = (await execute({} as any, { userId: U }) as any).value.imports[0];
+    expect(row.held).toEqual({ code: 'pages_not_read', message: IMPORT_STATUS_LABEL.parsed_unreconciled });
+    expect(row.pages).toEqual({ read: 10, total: 14, complete: false });
+    expect(row.transactionsCommitted).toBeNull();
+  });
+
+  it('unrecorded fields are null ("not recorded"), never guessed', async () => {
+    state.client = makeCappedClient({ imports: [imp('i3', U, 'ready')], user_documents: [] });
+    const row = (await execute({} as any, { userId: U }) as any).value.imports[0];
+    expect(row).toMatchObject({ statusLabel: 'Ready for your approval', institution: null, accountLast4: null, pages: null, currency: null, printedTotals: null });
+  });
+
+  it("another customer's imports and removed imports are never returned", async () => {
+    state.client = makeCappedClient({
+      imports: [imp('mine', U, 'committed'), imp('theirs', OTHER, 'committed'), imp('gone', U, 'committed', { deleted_at: '2026-11-27T00:00:00Z' })],
+      user_documents: [],
+    });
+    const ids = (await execute({} as any, { userId: U }) as any).value.imports.map((x: any) => x.importId);
+    expect(ids).toEqual(['mine']);
+  });
+
+  it('a read error says unavailable instead of an empty history', async () => {
+    state.client = makeCappedClient({ imports: [imp('i1', U, 'committed')] }, { failOnRequest: 1, failTable: 'imports' });
+    const r: any = await execute({} as any, { userId: U });
+    expect(r.value.complete).toBe(false);
+    expect(r.value.note).toMatch(/unavailable/);
+  });
+});
