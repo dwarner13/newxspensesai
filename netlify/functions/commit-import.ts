@@ -30,6 +30,7 @@ import { queueUpcomingPaymentNotifications } from './_shared/chimeNotifications.
 import { getFirstMoney } from './_shared/money.js';
 import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
+import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
@@ -1604,6 +1605,46 @@ export const handler: Handler = async (event, context) => {
 
     // 5. Bulk insert transactions (with conflict handling)
     // Use insert instead of upsert to prevent duplicates on double-click
+    // Owner gap 2 (2026-11-27): the app records only Canadian-dollar amounts. A statement that STATES
+    // another currency (or two different ones) is held, never imported as if it were CAD. An assumption
+    // of CAD (no currency stated) is not held; the record says it was assumed.
+    const { data: currencyRow, error: currencyReadErr } = await sb
+      .from('imports')
+      .select('statement_breakdown_json')
+      .eq('id', importId)
+      .eq('user_id', userIdText)
+      .maybeSingle();
+    if (currencyReadErr) {
+      return {
+        statusCode: 503,
+        headers,
+        body: JSON.stringify({ ok: false, error: 'currency_check_unavailable', retryable: true, importId }),
+      };
+    }
+    const heldForCurrency = currencyHold(
+      (currencyRow?.statement_breakdown_json as { statementCurrency?: StatementCurrency } | null | undefined)?.statementCurrency,
+    );
+    if (heldForCurrency) {
+      console.warn('[CommitImport][Gate] HELD — statement currency', { importId, reason: heldForCurrency.reason });
+      await sb
+        .from('imports')
+        .update({ status: 'parsed_unreconciled', updated_at: new Date().toISOString() })
+        .eq('id', importId)
+        .eq('user_id', userIdText);
+      return {
+        statusCode: 422,
+        headers,
+        body: JSON.stringify({
+          ok: false,
+          success: false,
+          error: heldForCurrency.reason,
+          message: heldForCurrency.message,
+          importId,
+          status: 'parsed_unreconciled',
+        }),
+      };
+    }
+
     // PATCH2: Reconciliation gate. Runs BEFORE insert so failed parses
     // do not pollute the transactions table.
     const gateResult = await runReconciliationGate(sb, importId, userIdText, transactionsToInsert);

@@ -19,6 +19,7 @@ import { runGuardrailsForText } from './_shared/guardrails-unified.js';
 import { maskPII as maskPiiFallback } from './_shared/pii.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
+import { detectStatementCurrency } from './_shared/statementCurrency.js';
 
 // Architecture A': Prefer Claude Vision structured extraction when available
 const PREFER_VISION_EXTRACTION = process.env.OCR_PREFER_VISION_EXTRACTION === '1';
@@ -1138,6 +1139,41 @@ async function processNormalizationInBackground(
       });
     }
 
+    // Owner gap 2 (2026-11-27): explicit statement currency. It is recorded on the import (with how it
+    // was decided), staged rows carry it instead of a hard-coded 'CAD', and commit-import holds a
+    // statement stated in another currency (the app can only record Canadian-dollar amounts).
+    const statementCurrency = detectStatementCurrency(guardedOcrInputText);
+    const stagingCurrency: string = statementCurrency.code || 'CAD';
+    try {
+      const { data: importSbdRowCur } = await sb
+        .from('imports')
+        .select('statement_breakdown_json')
+        .eq('id', importRecord.id)
+        .maybeSingle();
+      const existingSbdCur =
+        importSbdRowCur?.statement_breakdown_json && typeof importSbdRowCur.statement_breakdown_json === 'object'
+          ? (importSbdRowCur.statement_breakdown_json as Record<string, unknown>)
+          : {};
+      await sb
+        .from('imports')
+        .update({
+          statement_breakdown_json: { ...existingSbdCur, statementCurrency },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', importRecord.id);
+      console.log('[normalize-transactions] Statement currency', {
+        importId: importRecord.id,
+        code: statementCurrency.code,
+        basis: statementCurrency.basis,
+      });
+    } catch (currencyErr: unknown) {
+      // The commit gate treats a missing record like an assumption of CAD, which is today's behaviour.
+      console.warn('[normalize-transactions] Statement currency record failed (non-fatal)', {
+        importId: importRecord.id,
+        error: currencyErr instanceof Error ? currencyErr.message : String(currencyErr),
+      });
+    }
+
     const { count: existingStagingCount } = await sb
       .from('transactions_staging')
       .select('id', { count: 'exact', head: true })
@@ -1297,7 +1333,7 @@ async function processNormalizationInBackground(
               date: tx.date || undefined,
               merchant: tx.merchant || undefined,
               amount: rawAmount,
-              currency: 'CAD',
+              currency: stagingCurrency,
               docId: documentId,
               description: tx.merchant || 'Transaction',
               category: tx.category || undefined,
@@ -1368,7 +1404,7 @@ async function processNormalizationInBackground(
           date: tx?.date || tx?.posting_date || undefined,
           merchant: tx?.merchant_normalized || tx?.merchant || undefined,
           amount: Number(tx?.amount || 0),
-          currency: 'CAD',
+          currency: stagingCurrency,
           docId: documentId,
           description: tx?.description_raw || tx?.description || undefined,
         }));
@@ -1395,7 +1431,7 @@ async function processNormalizationInBackground(
             date: tx?.date || tx?.posting_date || undefined,
             merchant: tx?.merchant_normalized || tx?.merchant || undefined,
             amount: Number(tx?.amount || 0),
-            currency: 'CAD',
+            currency: stagingCurrency,
             docId: documentId,
             description: tx?.description_raw || tx?.description || undefined,
           }));
@@ -1455,7 +1491,7 @@ async function processNormalizationInBackground(
             date: tx.date,
             merchant: tx.merchant,
             amount: tx.amount,
-            currency: 'CAD',
+            currency: stagingCurrency,
             statementType: 'credit_card',
             docId: documentId,
           }; });
@@ -1647,7 +1683,7 @@ async function processNormalizationInBackground(
           description: description,
           amount: normalizedAmount,
           type: typeLabel,
-          currency: tx.currency || 'CAD',
+          currency: tx.currency || stagingCurrency,
           category: null,
           fx_note: (tx as any).fxNote || null,
           confidence: (tx as any).confidence ?? null,

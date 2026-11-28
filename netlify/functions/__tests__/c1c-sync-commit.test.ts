@@ -326,6 +326,26 @@ describe('commit-import — ownership', () => {
     expect(r.json).toMatchObject({ error: 'coverage_check_unavailable', retryable: true });
     expect(db.transactions).toHaveLength(0);
   });
+
+  // Owner gap 2 (2026-11-27): a statement stated in another currency is never imported as CAD.
+  it('a statement stated in US dollars is held (parsed_unreconciled), even with matching totals', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { ...imp.statement_breakdown_json, statementCurrency: { code: 'USD', basis: 'printed', evidence: ['US Dollar Account'] } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json.error).toBe('currency_not_supported');
+    expect(r.json.message).toBe("This statement is in US dollars (USD), so it wasn't imported. Only statements in Canadian dollars can be imported right now.");
+    expect(db.transactions).toHaveLength(0);
+    expect(imp.status).toBe('parsed_unreconciled');
+  });
+
+  it('an ASSUMED-CAD statement (no currency stated) commits as before', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = { ...imp.statement_breakdown_json, statementCurrency: { code: 'CAD', basis: 'assumed_default', evidence: [] } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(db.transactions.length).toBeGreaterThan(0);
+  });
 });
 
 describe('commit-import — batch keeps the verified identity', () => {
