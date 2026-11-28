@@ -33,6 +33,8 @@ export const DUPLICATE_ERROR = 'Duplicate file';
 /** financial-summary for the batch's committed imports, read once after the batch finishes. */
 export type BatchSummary =
   | { state: 'none' }
+  /** The finished batch committed no statement with transactions: nothing to read. */
+  | { state: 'empty' }
   | { state: 'loading' }
   | { state: 'verified' | 'verified_zero'; transactionCount: number; recordedTotalsAllowed: boolean; needsReviewCount: number; needsReviewComplete: boolean }
   | { state: 'partial' | 'unavailable' };
@@ -128,6 +130,8 @@ export function primeStatusLine(c: UploadCounts, batch: BatchSummary = { state: 
   if (c.complete === 0) return 'Nothing new to brief yet';
   // Prime HQ 2026-11-27: ready = verified AND transactionCount > 0 AND recordedTotals allowed.
   switch (batch.state) {
+    case 'empty':
+      return 'Nothing new to brief yet';
     case 'none':
     case 'loading':
       return 'Checking your figures...';

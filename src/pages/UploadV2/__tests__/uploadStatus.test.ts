@@ -82,6 +82,10 @@ describe('Prime: readiness from actual financial data', () => {
     expect(lines([ran], verified({ recordedTotalsAllowed: false })).prime).toBe("Some figures couldn't be read yet — Prime will wait for a complete read");
     expect(lines([ran], verified({ transactionCount: 0 })).prime).toBe('Nothing new to brief yet');
   });
+  it('no committed statement with transactions: nothing to brief, never waiting', () => {
+    const c = countUploads([{ status: 'complete', categorization: 'failed' }]);
+    expect(primeStatusLine(c, { state: 'empty' })).toBe('Nothing new to brief yet');
+  });
   it('honest wording for every other server state', () => {
     expect(lines([ran], { state: 'loading' }).prime).toBe('Checking your figures...');
     expect(lines([ran], { state: 'verified_zero', transactionCount: 0, recordedTotalsAllowed: false, needsReviewCount: 0, needsReviewComplete: true }).prime).toBe('Nothing new to brief yet');
@@ -123,9 +127,27 @@ describe('Upload page uses these rules', () => {
     expect(page).toMatch(/if \(batchKeyRef\.current === batchImportKey\) return;/);
   });
   it('reads only after each import\'s delayed second category pass has settled (Tag HQ)', () => {
-    expect(page).toMatch(/Promise\.all\(ids\.map\(id => secondPassRef\.current\.get\(id\) \?\? Promise\.resolve\(\)\)\)\s*\.then\(\(\) => fetchFinancialSummary/);
+    expect(page).toMatch(/Promise\.race\(\[Promise\.all\(ids\.map\(id => secondPassRef\.current\.get\(id\) \?\? Promise\.resolve\(true\)\)\), ceiling\]\)/);
     expect(page).toMatch(/if \(importId\) secondPassRef\.current\.set\(importId, secondPass\);/);
-    expect(page).toMatch(/resolve\(\);\s*\}, 10000\)\);/);
+    expect(page).toMatch(/resolve\(ok2\);\s*\}, 10000\)\);/);
+  });
+  it('a failed second pass marks that statement failed; 200 with ok === true only', () => {
+    expect(page).toMatch(/ok2 = !!importId && res2\.ok && \(data2 as \{ ok\?: unknown \}\)\.ok === true;/);
+    expect(page).toMatch(/const failedIds = ids\.filter\(\(_, i\) => passes\.at\(i\) === false\);/);
+    expect(page).toMatch(/categorization: 'failed' as const/);
+  });
+  it('never waits forever: a 30 s ceiling means not confirmed', () => {
+    expect(page).toMatch(/const SECOND_PASS_WAIT_MS = 30000;/);
+    expect(page).toMatch(/if \(passes === 'timeout'\) \{ setBatchSummary\(\{ state: 'partial' \}\); return null; \}/);
+  });
+  it('reads every committed statement with transactions; none means nothing to brief', () => {
+    expect(page).toMatch(/\.filter\(q => q\.status === "complete" && q\.importId && \(q\.txCount \?\? 0\) > 0\)/);
+    expect(page).toMatch(/if \(!batchImportKey\) \{ batchKeyRef\.current = ''; setBatchSummary\(\{ state: 'empty' \}\); return; \}/);
+  });
+  it('the browser no longer writes file_hash to user_documents (Attachments HQ c51f4935)', () => {
+    expect(page).not.toMatch(/storeFileHash/);
+    expect(page).not.toMatch(/from\(["']user_documents["']\)\s*\.update/);
+    expect(page).toMatch(/checkDuplicateHash\(fileHash, userId\)/);
   });
   it('records the rules call as confirmed only for 200 with ok === true', () => {
     expect(page).toMatch(/rulesOk = !!importId && \(rulesData as \{ ok\?: unknown \}\)\.ok === true;/);
