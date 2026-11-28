@@ -827,6 +827,8 @@ async function runReconciliationGate(
   reason: string;
   /** independent | same_source | limited | failed (absent on other early holds). */
   verification?: 'independent' | 'same_source' | 'limited' | 'failed';
+  /** What the decision used (recorded with the verification state; never changes the decision). */
+  evidence?: { decidedBy: string; method: string | null; totalsComparison: string | null };
   details?: {
     bank_total_deducted: number;
     bank_total_added: number;
@@ -998,6 +1000,13 @@ async function runReconciliationGate(
     gated: failed,
     reason: failed ? 'reconciliation_failed' : 'reconciled',
     verification,
+    // Prime HQ P5 note on Step 4: when Claude's totals and the independent reading disagree but the rows
+    // match the independent one, Claude misread its totals, not its rows. That is recorded, not held.
+    evidence: {
+      decidedBy: chosenSource,
+      method: decision.method,
+      totalsComparison: ((sbd as Record<string, unknown>)?.printedTotalsCheck as { comparison?: string } | undefined)?.comparison ?? null,
+    },
     details: {
       bank_total_deducted: expected ? expected.out : (bankDeducted ?? 0),
       bank_total_added: expected ? expected.in : (bankAdded ?? 0),
@@ -1747,7 +1756,7 @@ export const handler: Handler = async (event, context) => {
         const { data: vRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userIdText).maybeSingle();
         const vSbd = vRow?.statement_breakdown_json && typeof vRow.statement_breakdown_json === 'object' ? vRow.statement_breakdown_json : {};
         await sb.from('imports')
-          .update({ statement_breakdown_json: { ...vSbd, reconciliationVerification: { state: gateResult.verification, reason: gateResult.reason, recordedAt: new Date().toISOString() } } })
+          .update({ statement_breakdown_json: { ...vSbd, reconciliationVerification: { state: gateResult.verification, reason: gateResult.reason, ...(gateResult.evidence ? { evidence: gateResult.evidence } : {}), recordedAt: new Date().toISOString() } } })
           .eq('id', importId)
           .eq('user_id', userIdText);
       } catch (vErr: unknown) {
