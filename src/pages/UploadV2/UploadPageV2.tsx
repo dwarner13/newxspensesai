@@ -13,6 +13,8 @@ import { AgentFloatingBubble } from "@/components/ui/AgentFloatingBubble";
 import StatementProcessingOverlay, { StatementImportResult } from "@/components/upload/StatementProcessingOverlay";
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
 import JSZip from "jszip";
+import { UploadPrivacyNotice } from "./UploadPrivacyNotice";
+import { blocksReupload, liveImport, type ImportForDuplicateCheck } from "./duplicateRelease";
 
 function buildStatementLabel(filename: string): string {
   const f = (filename || '').toLowerCase().replace(/[_\-]/g, ' ');
@@ -69,21 +71,31 @@ async function checkDuplicateHash(hash: string, userId: string): Promise<Duplica
     .eq("file_hash", hash)
     .neq("status", "rejected") // skip prior failures so they don't block retries
     .neq("status", "discarded") // deleted uploads release dedupe fingerprint
-    .limit(1);
+    .limit(10);
   if (!data || data.length === 0) return { isDuplicate: false };
 
-  const matched = data[0];
-  // Check for associated imports (fetch status for recovery classification)
-  const { data: imports } = await supabase
-    .from("imports")
-    .select("id, status")
-    .eq("document_id", matched.id)
-    .eq("user_id", userId)
-    .limit(1);
-  const hasImport = (imports && imports.length > 0) || false;
-  const importId = imports?.[0]?.id || null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const importStatus: string | null = (imports?.[0] as any)?.status || null;
+  // U-A: a document whose imports were ALL removed from History (soft-deleted) no longer blocks a
+  // re-upload of the same file; one with a live import, or none yet, still does (see duplicateRelease).
+  let matched: { id: string; status?: string | null } | null = null;
+  let imports: ImportForDuplicateCheck[] = [];
+  for (const doc of data) {
+    const { data: docImports } = await supabase
+      .from("imports")
+      .select("id, status, deleted_at")
+      .eq("document_id", doc.id)
+      .eq("user_id", userId);
+    if (blocksReupload(docImports as ImportForDuplicateCheck[] | null)) {
+      matched = doc;
+      imports = (docImports as ImportForDuplicateCheck[] | null) ?? [];
+      break;
+    }
+  }
+  if (!matched) return { isDuplicate: false };
+
+  const live = liveImport(imports);
+  const hasImport = live !== null;
+  const importId = live?.id || null;
+  const importStatus: string | null = live?.status || null;
 
   // Check for committed transactions
   const { count } = await supabase
@@ -512,7 +524,7 @@ export default function UploadPageV2() {
         }
         const msg = dupeResult.status === 'purged'
           ? `Source document was purged but transactions remain: ${current.file.name}`
-          : `This file has already been uploaded: ${current.file.name}. Delete the existing statement from History first if you want to re-import.`;
+          : `This file has already been uploaded: ${current.file.name}.`;
         toast.error(msg);
         updateItem(current.id, { status: "failed", error: "Duplicate file" });
         processingRef.current = false;
@@ -641,7 +653,7 @@ export default function UploadPageV2() {
           }
           const msg = dupeResult.status === 'purged'
             ? `Source document was purged but transactions remain: ${next.file.name}`
-            : `This file has already been uploaded: ${next.file.name}. Delete the existing statement from History first if you want to re-import.`;
+            : `This file has already been uploaded: ${next.file.name}.`;
           toast.error(msg);
           updateItem(next.id, { status: "failed", error: "Duplicate file" });
           processingRef.current = false;
@@ -867,7 +879,7 @@ export default function UploadPageV2() {
       setHistoryRefreshKey(k => k + 1);
     } catch (err: unknown) {
       updateItem(queueItemId, { status: "failed", error: err instanceof Error ? err.message : "Resume failed" });
-      toast.error('Resume failed — try Delete & Re-upload');
+      toast.error('Resume failed — try Remove this upload and try again');
     } finally {
       setRecoveryDialog(null);
       setRecoveryBusy(false);
@@ -878,7 +890,7 @@ export default function UploadPageV2() {
   const handleDeleteAndReupload = useCallback(async () => {
     if (!recoveryDialog || !userId || recoveryBusy) return;
     setRecoveryBusy(true);
-    setRecoveryStep('Deleting old upload\u2026');
+    setRecoveryStep('Removing this upload\u2026');
     const { orphanedDocId, queueItemId } = recoveryDialog;
     try {
       const authToken = session?.access_token;
@@ -888,7 +900,13 @@ export default function UploadPageV2() {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ uploadId: orphanedDocId }),
       });
-      if (!delRes.ok) throw new Error(`Delete failed: ${await delRes.text()}`);
+      if (!delRes.ok) throw new Error(`Couldn't remove this upload: ${await delRes.text()}`);
+      // delete-upload reports original_file: 'removed' | 'removal_failed' | 'not_stored'
+      // (Attachments HQ 20f813ca). Owner GO 2026-11-27: say so when the file couldn't be removed.
+      const delBody = await delRes.json().catch(() => null) as { original_file?: string } | null;
+      if (delBody?.original_file === 'removal_failed') {
+        toast("This upload was removed from your account, but its original file couldn't be removed.");
+      }
       setRecoveryStep('Starting fresh import\u2026');
       updateItem(queueItemId, { status: "queued", error: undefined });
       processingRef.current = false;
@@ -900,7 +918,7 @@ export default function UploadPageV2() {
         setRecoveryStep(null);
       }, 100);
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Delete failed');
+      toast.error(err instanceof Error ? err.message : "Couldn't remove this upload");
       setRecoveryBusy(false);
       setRecoveryStep(null);
     }
@@ -946,8 +964,11 @@ export default function UploadPageV2() {
             <p style={{ fontSize: 13, color: T.muted, lineHeight: 1.6, margin: '0 0 8px' }}>
               We found an earlier upload of <strong style={{ color: T.text }}>{recoveryDialog.fileName}</strong> that never finished processing.
             </p>
-            <p style={{ fontSize: 12, color: T.dim, lineHeight: 1.5, margin: '0 0 20px' }}>
+            <p style={{ fontSize: 12, color: T.dim, lineHeight: 1.5, margin: '0 0 8px' }}>
               No transactions were imported from it. You can resume where it left off or start fresh.
+            </p>
+            <p style={{ fontSize: 12, color: T.dim, lineHeight: 1.5, margin: '0 0 20px' }}>
+              Starting fresh removes the earlier upload from your account. Its extracted text stays stored for now, until full deletion is available.
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {recoveryDialog.importStatus !== 'failed' && recoveryDialog.importStatus !== 'error' && (
@@ -973,7 +994,7 @@ export default function UploadPageV2() {
                   cursor: recoveryBusy ? 'not-allowed' : 'pointer', opacity: recoveryBusy && !recoveryStep ? 0.5 : 1,
                 }}
               >
-                {recoveryStep || 'Delete & Re-upload'}
+                {recoveryStep || 'Remove this upload and try again'}
               </button>
               <button
                 onClick={() => { if (!recoveryBusy) setRecoveryDialog(null); }}
@@ -1053,6 +1074,7 @@ export default function UploadPageV2() {
               Tip: <kbd style={{ padding: "1px 6px", borderRadius: 4, background: T.surface, border: `1px solid ${T.border}`, fontFamily: "inherit", fontSize: 10 }}>Ctrl+V</kbd> to paste a screenshot or copied file
             </div>
           </div>
+          <UploadPrivacyNotice />
           <input ref={fileRef} type="file" accept={ACCEPT} multiple style={{ display: "none" }}
             onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
           <input ref={cameraRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }}
@@ -1388,7 +1410,6 @@ export default function UploadPageV2() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 18, fontWeight: 800, color: tok.text, letterSpacing: -0.3 }}>Byte</span>
                       <span style={{ fontSize: 12, color: tok.textMuted, fontWeight: 500 }}>Upload Assistant</span>
-                      <span style={{ fontSize: 8.5, fontWeight: 800, padding: '2px 7px', borderRadius: 6, background: `${tok.green}18`, border: `1px solid ${tok.green}35`, color: tok.green, letterSpacing: '0.08em' }}>SECURED</span>
                     </div>
                     <div style={{ fontSize: 11, color: active ? tok.green : tok.textMuted, marginTop: 3, fontWeight: 600 }}>{statusLine}</div>
                   </div>

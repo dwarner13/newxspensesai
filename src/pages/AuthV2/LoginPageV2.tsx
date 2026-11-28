@@ -325,7 +325,7 @@ export default function LoginPageV2() {
             flexWrap: "wrap",
           }}
         >
-          {["Bank-level Security", "PII Protection", "Encrypted Data"].map((b) => (
+          {["Upfront about AI processing", "Personal details masked in chat"].map((b) => (
             <div key={b} style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <div
                 style={{
@@ -724,7 +724,7 @@ export default function LoginPageV2() {
             }}
           />
           <span style={{ fontSize: 10, color: C.textDim }}>
-            Secured {"\u2022"} Guardrails + PII protection active
+            Chat guardrails active
           </span>
         </div>
       </div>
@@ -832,7 +832,7 @@ function TrustCard({ C }: { C: typeof import("./authConfig").AUTH_THEME }) {
   const items = [
     { icon: "\uD83D\uDCB3", label: "No credit card required" },
     { icon: "\u26A1", label: "Cancel anytime" },
-    { icon: "\uD83D\uDD12", label: "Bank-level encryption" },
+    { icon: "\uD83D\uDD12", label: "Upfront about AI processing" },
   ];
   return (
     <div

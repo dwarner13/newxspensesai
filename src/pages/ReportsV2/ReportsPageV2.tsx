@@ -47,17 +47,18 @@ function AgentBadge({ label, color }: { label: string; color: string }) {
 }
 
 // ─── Stat Card ───────────────────────────────────────────────────────────
-function StatCard({ label, value, color }: { label: string; value: string; color: string }) {
+function StatCard({ label, value, color, note }: { label: string; value: string; color: string; note?: string }) {
   return (
     <div style={{ flex: 1, minWidth: 140, padding: "16px 18px", borderRadius: 14, background: T.surface, border: "1px solid " + T.border }}>
       <div style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: 1.2, color: T.dim, fontWeight: 700, marginBottom: 4 }}>{label}</div>
       <div style={{ fontSize: 20, fontWeight: 800, color }}>{value}</div>
+      {note && <div style={{ fontSize: 12, color: T.muted, marginTop: 4, lineHeight: 1.4 }}>{note}</div>}
     </div>
   );
 }
 
 // ─── Issuer Section ──────────────────────────────────────────────────────
-function IssuerSection({ group, navigate }: { group: IssuerGroup; navigate: (path: string) => void }) {
+function IssuerSection({ group, navigate, unconfirmedLabel }: { group: IssuerGroup; navigate: (path: string) => void; unconfirmedLabel: string | null }) {
   const [open, setOpen] = useState(true);
   const dot = ISSUER_COLORS[group.issuer] || T.dim;
 
@@ -93,6 +94,7 @@ function IssuerSection({ group, navigate }: { group: IssuerGroup; navigate: (pat
                   <div style={{ color: T.text, fontWeight: 600, fontSize: 13 }}>{s.earliestDate && s.latestDate ? "Transactions from " + fmtDate(s.earliestDate) + " to " + fmtDateFull(s.latestDate) : "Imported " + fmtDateFull(s.createdAt)}</div>
                   <div style={{ color: T.muted, fontSize: 12, marginTop: 2 }}>{s.txCount} transactions{s.totalSpent !== null ? " · " + FINANCIAL_LABELS.actualSpending + " " + fmtCAD(s.totalSpent) : ""}</div>
                   {s.totalIncome !== null && s.totalIncome > 0 && <div style={{ color: T.green, fontSize: 12, marginTop: 1 }}>{FINANCIAL_LABELS.actualIncome} {fmtCAD(s.totalIncome)}</div>}
+                  {unconfirmedLabel && s.unconfirmedMoneyIn !== null && s.unconfirmedMoneyIn > 0 && <div style={{ color: T.muted, fontSize: 12, marginTop: 1 }}>{unconfirmedLabel} {fmtCAD(s.unconfirmedMoneyIn)}</div>}
                 </div>
                 <button onClick={() => navigate("/dashboard/transactions?importId=" + s.importId)} style={{ padding: "4px 12px", borderRadius: 6, fontSize: 11, fontWeight: 600, background: T.gold + "12", border: "1px solid " + T.gold + "28", color: T.gold, cursor: "pointer", flexShrink: 0 }}>{"View ->"}</button>
               </div>
@@ -295,6 +297,15 @@ export default function ReportsPageV2() {
             {data.summary ? (<>
             <StatCard label={FINANCIAL_LABELS.actualSpending} value={fmtCAD(data.grandTotalSpent)} color={T.red} />
             <StatCard label={FINANCIAL_LABELS.actualIncome} value={fmtCAD(data.grandTotalIncome)} color={T.green} />
+            <StatCard label={FINANCIAL_LABELS.deposits} value={fmtCAD(data.deposits)} color={T.text} />
+            {data.unconfirmedMoneyIn && data.unconfirmedMoneyIn.count > 0 && (
+              <StatCard
+                label={data.unconfirmedMoneyIn.label}
+                value={fmtCAD(data.unconfirmedMoneyIn.amount)}
+                color={T.gold}
+                note={`${data.unconfirmedMoneyIn.count} transaction${data.unconfirmedMoneyIn.count !== 1 ? "s" : ""} · part of ${FINANCIAL_LABELS.deposits}, not counted as ${FINANCIAL_LABELS.actualIncome}`}
+              />
+            )}
             <StatCard label={FINANCIAL_LABELS.netCashFlow} value={(net < 0 ? "-" : "+") + fmtCAD(Math.abs(net))} color={net < 0 ? T.red : T.green} />
             <StatCard label="Transactions" value={data.grandTxCount.toLocaleString()} color={T.gold} />
             </>) : (
@@ -309,7 +320,7 @@ export default function ReportsPageV2() {
         </Reveal>
         {data.issuerGroups.map((g, i) => (
           <Reveal key={g.issuer} delay={200 + i * 60}>
-            <IssuerSection group={g} navigate={navigate} />
+            <IssuerSection group={g} navigate={navigate} unconfirmedLabel={data.unconfirmedMoneyIn?.label ?? null} />
           </Reveal>
         ))}
         {/* Add another statement (generic; no assumed banks) */}

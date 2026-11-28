@@ -168,7 +168,7 @@ function getStuckReason(imp: ImportRow, meta: DocMeta | undefined): string {
   }
   if (imp.error && imp.error.trim()) {
     const truncated = imp.error.length > 80 ? imp.error.slice(0, 77) + "…" : imp.error;
-    return `${truncated} — delete and re-upload`;
+    return `${truncated} — remove it and upload again`;
   }
 
   // OCR error codes from user_documents.metadata
@@ -179,25 +179,25 @@ function getStuckReason(imp: ImportRow, meta: DocMeta | undefined): string {
     case "malformed_pdf":
       return "PDF file is damaged — re-download from your bank and re-upload";
     case "pdf_worker_missing":
-      return "Server issue during processing — delete and try again";
+      return "Server issue during processing — remove it and try again";
     case "guardrails_blocked":
       return "Content flagged by safety filters — re-download from your bank";
     case "no_provider_text":
     case "provider_error":
-      return "Text extraction service failed — delete and try again";
+      return "Text extraction service failed — remove it and try again";
     case "timeout":
     case "ocr_timed_out_retry":
-      return "Processing timed out — delete and try again (split large PDFs if needed)";
+      return "Processing timed out — remove it and try again (split large PDFs if needed)";
     case "ocr_rejected":
     case "ocr_failed":
       return "File couldn't be processed — check it's a valid bank statement";
   }
 
   // Status-based fallbacks when no explicit error info
-  if (imp.status === "failed") return "Upload failed — delete and try again";
-  if (imp.status === "parsing" || imp.status === "normalizing") return "Processing stalled — delete and re-upload";
-  if (imp.status === "parsed" || imp.status === "approved") return "Commit never completed — delete and re-upload";
-  return "Upload didn't finish — delete and re-upload";
+  if (imp.status === "failed") return "Upload failed — remove it and try again";
+  if (imp.status === "parsing" || imp.status === "normalizing") return "Processing stalled — remove it and upload again";
+  if (imp.status === "parsed" || imp.status === "approved") return "Commit never completed — remove it and upload again";
+  return "Upload didn't finish — remove it and upload again";
 }
 
 // Inline trash icon (SVG beats emoji — no 🗑 rendering issues, consistent sizing)
@@ -448,7 +448,7 @@ export function StatementHistory() {
       setPendingDelete(null);
     } catch (e: any) {
       console.error("[StatementHistory] delete failed", e);
-      alert(`Delete failed: ${e?.message || "unknown error"}. Check function logs.`);
+      alert(`Couldn't remove from your history: ${e?.message || "unknown error"}.`);
     } finally {
       setDeleting(false);
     }
@@ -540,7 +540,7 @@ export function StatementHistory() {
   const performPermanentDelete = async (importId: string) => {
     const sb = getSupabase();
     if (!sb || !userId) return;
-    if (!confirm("Permanently delete this statement? This cannot be undone.")) return;
+    if (!confirm("Remove this statement and its transactions for good? This can't be undone. Your original statement file is still kept for now.")) return;
     try {
       const { error } = await sb
         .from("imports")
@@ -551,7 +551,7 @@ export function StatementHistory() {
       await fetchTrash();
     } catch (e: any) {
       console.error("[StatementHistory] permanent delete failed", e);
-      alert(`Permanent delete failed: ${e?.message || "unknown error"}.`);
+      alert(`Couldn't remove for good: ${e?.message || "unknown error"}.`);
     }
   };
 
@@ -755,7 +755,7 @@ export function StatementHistory() {
           </button>
           {/* Always-visible Delete button — disabled when 0 selected, so users know the path */}
           <button
-            onClick={() => selectedCount > 0 && requestDelete(selectedImports, "bulk", `Delete ${selectedCount} statement${selectedCount !== 1 ? "s" : ""}?`)}
+            onClick={() => selectedCount > 0 && requestDelete(selectedImports, "bulk", `Remove ${selectedCount} statement${selectedCount !== 1 ? "s" : ""} from your history?`)}
             disabled={selectedCount === 0}
             style={{
               display: "inline-flex", alignItems: "center", gap: 6,
@@ -770,7 +770,7 @@ export function StatementHistory() {
             }}
           >
             <TrashIcon size={14} color={selectedCount === 0 ? T.dim : "#fff"} />
-            Delete{selectedCount > 0 ? ` ${selectedCount}` : ""}
+            Remove{selectedCount > 0 ? ` ${selectedCount}` : ""}
           </button>
         </div>
       )}
@@ -795,11 +795,11 @@ export function StatementHistory() {
                 {stuckImports.length} upload{stuckImports.length !== 1 ? "s" : ""} didn't finish
               </div>
               <div style={{ fontSize: 11.5, color: T.muted, lineHeight: 1.5 }}>
-                Byte couldn't finish processing {stuckImports.length === 1 ? "this statement" : "these statements"}. Check the reason on each flagged row below, then delete and re-upload.
+                Byte couldn't finish processing {stuckImports.length === 1 ? "this statement" : "these statements"}. Check the reason on each flagged row below, then remove it and upload again.
               </div>
             </div>
             <button
-              onClick={() => requestDelete(stuckImports, "bulk", `Delete ${stuckImports.length} stuck upload${stuckImports.length !== 1 ? "s" : ""}?`)}
+              onClick={() => requestDelete(stuckImports, "bulk", `Remove ${stuckImports.length} stuck upload${stuckImports.length !== 1 ? "s" : ""} from your history?`)}
               style={{
                 display: "inline-flex", alignItems: "center", gap: 6,
                 fontSize: 11, fontWeight: 700, color: "#fff",
@@ -808,10 +808,10 @@ export function StatementHistory() {
                 cursor: "pointer", flexShrink: 0,
                 alignSelf: "center",
               }}
-              title={`Delete all ${stuckImports.length} stuck upload${stuckImports.length !== 1 ? "s" : ""}`}
+              title={`Remove all ${stuckImports.length} stuck upload${stuckImports.length !== 1 ? "s" : ""} from your history`}
             >
               <TrashIcon size={12} color="#fff" />
-              Delete all
+              Remove all
             </button>
           </div>
         )}
@@ -863,10 +863,10 @@ export function StatementHistory() {
                     <button
                       onClick={e => {
                         e.stopPropagation();
-                        const label = `Delete "${folder.label}" folder?`;
+                        const label = `Remove "${folder.label}" folder from your history?`;
                         requestDelete(folder.imports, "folder", label);
                       }}
-                      title="Delete entire folder"
+                      title="Remove entire folder from your history"
                       style={{
                         display: "inline-flex", alignItems: "center", justifyContent: "center",
                         width: 32, height: 32, borderRadius: 8,
@@ -1067,9 +1067,9 @@ export function StatementHistory() {
                             onClick={e => {
                               e.stopPropagation();
                               const short = name.length > 40 ? name.slice(0, 37) + "…" : name;
-                              requestDelete([imp], "row", held ? `Delete held statement "${short}"?` : stuck ? `Delete stuck upload "${short}"?` : `Delete "${short}"?`);
+                              requestDelete([imp], "row", held ? `Remove held statement "${short}" from your history?` : stuck ? `Remove stuck upload "${short}" from your history?` : `Remove "${short}" from your history?`);
                             }}
-                            title={held ? "Delete held statement" : stuck ? "Delete stuck upload" : "Delete statement"}
+                            title={held ? "Remove held statement from history" : stuck ? "Remove stuck upload from history" : "Remove from history"}
                             style={{
                               display: "inline-flex", alignItems: "center", justifyContent: "center",
                               width: 30, height: 30, borderRadius: 8,
@@ -1152,7 +1152,7 @@ export function StatementHistory() {
                     </button>
                     <button
                       onClick={() => performPermanentDelete(t.id)}
-                      title="Delete permanently"
+                      title="Remove for good"
                       style={{
                         fontSize: 12, fontWeight: 600, color: T.red,
                         background: "transparent", border: `1px solid ${T.red}40`,
@@ -1206,7 +1206,7 @@ export function StatementHistory() {
             </div>
 
             <div style={{ fontSize: 13, color: T.muted, lineHeight: 1.55, marginBottom: 18 }}>
-              <div style={{ marginBottom: 10 }}>This will permanently delete:</div>
+              <div style={{ marginBottom: 10 }}>This removes from your history:</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "10px 14px", borderRadius: 8, background: `${T.red}0c`, border: `1px solid ${T.red}22`, marginBottom: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ color: T.dim, fontSize: 12 }}>Statements</span>
@@ -1219,7 +1219,7 @@ export function StatementHistory() {
               </div>
               <div style={{ fontSize: 12, color: T.dim, lineHeight: 1.5 }}>
                 Your categorization rules and vendor memory are <strong style={{ color: T.green }}>not affected</strong>.
-                You'll have <strong style={{ color: T.amber }}>10 seconds to undo</strong> after deleting.
+                You'll have <strong style={{ color: T.amber }}>10 seconds to undo</strong>, and you can restore it later from Trash. Your original statement file is kept for now.
               </div>
             </div>
 
@@ -1252,7 +1252,7 @@ export function StatementHistory() {
                 }}
               >
                 {!deleting && <TrashIcon size={14} color="#fff" />}
-                {deleting ? "Deleting…" : "Delete"}
+                {deleting ? "Removing…" : "Remove"}
               </button>
             </div>
           </div>

@@ -561,17 +561,15 @@ const BusinessExpenseIntelligencePage = () => {
               <div className="bg-gradient-to-br from-green-50 to-blue-50 rounded-xl p-6">
                 <div className="flex items-center mb-4">
                   <span className="text-2xl mr-3">🛡️</span>
-                  <h3 className="text-lg font-semibold">Enterprise Security & Compliance</h3>
+                  <h3 className="text-lg font-semibold">Privacy &amp; AI Processing</h3>
                 </div>
                 <ul className="space-y-2 text-sm text-gray-700 mb-4">
-                  <li>- SOC 2 Type II certified</li>
-                  <li>- GDPR and CCPA compliant</li>
-                  <li>- Bank-level encryption (256-bit AES)</li>
-                  <li>- Role-based access controls</li>
+                  <li>- Personal details in chat messages are masked before they reach the AI</li>
+                  <li>- Statements are read by Anthropic (Claude), Google Cloud Vision and, in some cases, OpenAI</li>
+                  <li>- The full statement file is sent, and may be processed outside Canada</li>
                 </ul>
                 <div className="bg-white rounded-lg p-3">
-                  <div className="text-xs font-medium text-green-600">Security Level:</div>
-                  <div className="text-xs text-gray-600">Enterprise-grade with 99.9% uptime SLA</div>
+                  <div className="text-xs text-gray-600">The Upload page explains how your statement is handled.</div>
                 </div>
               </div>
             </div>

@@ -316,15 +316,21 @@ export function ByteUploadPanel({
         throw new Error(error.error || 'Failed to discard upload');
       }
 
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
+      // delete-upload reports original_file: 'removed' | 'removal_failed' | 'not_stored'
+      // (Attachments HQ 20f813ca). Owner GO 2026-11-27: say so when the file couldn't be removed.
+      const originalFileKept = result?.original_file === 'removal_failed';
 
       // Remove from current upload IDs
       setCurrentUploadIds(prev => prev.filter(id => id !== uploadId));
 
-      // Emit success message
-      await emitSecurityMessage(userId, 'upload_discard_success', uploadId);
+      await emitSecurityMessage(userId, 'upload_discard_success', uploadId, { originalFileKept });
 
-      toast.success('Upload discarded successfully');
+      if (originalFileKept) {
+        toast("This upload was removed from your account, but its original file couldn't be removed.");
+      } else {
+        toast.success('Upload removed from your account');
+      }
     } catch (err: any) {
       console.error('[ByteUploadPanel] Discard error:', err);
       
@@ -848,7 +854,7 @@ export function ByteUploadPanel({
           <div className="bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 border border-slate-700/60 rounded-xl p-6 max-w-md mx-4 shadow-xl">
             <h3 className="text-lg font-semibold text-white mb-2">Discard this upload?</h3>
             <p className="text-sm text-slate-300 mb-6">
-              Discarding removes this upload and any extracted data. Continue?
+              Discarding removes this upload and its transactions from your account. Its extracted text is still stored for now. Continue?
             </p>
             <div className="flex items-center justify-end gap-3">
               <button

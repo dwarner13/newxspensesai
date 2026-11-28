@@ -152,8 +152,6 @@ const DebtPayoffPlannerPage = lazy(() => import('./pages/dashboard/DebtPayoffPla
 const AIFinancialTherapistPage = lazy(() => import('./pages/dashboard/AIFinancialTherapistPage'));
 // const TherapistDemoPage = lazy(() => import('./pages/dashboard/TherapistDemoPage'));
 const PersonalPodcastPage = lazy(() => import('./pages/dashboard/PersonalPodcastPage'));
-const OCRTesterPage = lazy(() => import('./pages/OCRTesterPage'));
-const LocalOCRTester = lazy(() => import('./pages/LocalOCRTester'));
 
 // Prime Module - conditionally loaded (replacing existing PrimeLabPage)
 const MobileCheck = lazy(() => import('./pages/debug/MobileCheck'));
@@ -196,10 +194,8 @@ const SpotifyIntegrationPage = lazy(() => import('./pages/dashboard/SpotifyInteg
 
 // Additional components
 const WellnessStudioPage = lazy(() => import('./pages/dashboard/WellnessStudioPage'));
-const ByteChatTest = lazy(() => import('./pages/ByteChatTest'));
 // Legacy PrimeChat routes removed - now using floating bubble panel in dashboard
 // const PrimeChat = lazy(() => import('./pages/chat/PrimeChat'));
-const ChatTest = lazy(() => import('./pages/ChatTest'));
 const SimpleTest = lazy(() => import('./pages/SimpleTest'));
 const PodcastGeneratorFeaturePage = lazy(() => import('./pages/features/podcast-generator'));
 
@@ -212,7 +208,6 @@ const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage'));
 // Employee Chat Pages - Legacy route-based chats now redirect to unified chat
 // Legacy chat pages redirect to dashboard with unified chat open
 const ChatPageRedirect = lazy(() => import('./components/chat/ChatPageRedirect'));
-const ByteChat = lazy(() => import('./pages/ByteChatTest')); // Uses existing page (test page)
 const CrystalChat = lazy(() => import('./pages/dashboard/SpendingPredictionsPage')); // Uses existing
 // Legacy chat page imports removed - now using ChatPageRedirect component
 // const TherapistChat = lazy(() => import('./pages/chat/TherapistChat'));
@@ -359,15 +354,8 @@ function App() {
                         {/* Transactions route - redirect to dashboard (catches stale navigate('/transactions') calls) */}
                         <Route path="/transactions" element={<Navigate to="/dashboard/transactions" replace />} />
                         
-                        {/* OCR Tester routes */}
-                        <Route path="/test/ocr" element={<Navigate to="/ocr-tester" replace />} />
-                        <Route path="/ocr-test" element={<Navigate to="/ocr-tester" replace />} />
-                        <Route path="/ocr-tester" element={<OCRTesterPage />} />
-                        <Route path="/local-ocr-test" element={<LocalOCRTester />} />
-                        <Route path="/byte-test" element={<ByteChatTest />} />
                         {/* Legacy Prime Chat route removed - use floating bubble on dashboard instead */}
                         {/* <Route path="/chat/prime" element={<PrimeChatSimple />} /> */}
-                        <Route path="/chat-test" element={<ChatTest />} />
                         <Route path="/simple-test" element={<SimpleTest />} />
                         
                         {/* Dev routes */}
@@ -377,7 +365,7 @@ function App() {
                         <Route path="/prime" element={<ChatPageRedirect employeeSlug="prime-boss" />} />
                         <Route path="/chat/prime" element={<ChatPageRedirect employeeSlug="prime-boss" />} />
                         <Route path="/chat/tag" element={<ChatPageRedirect employeeSlug="tag-ai" />} />
-                        <Route path="/smart-import" element={<ByteChat />} />
+                        <Route path="/smart-import" element={<Navigate to="/dashboard/upload" replace />} />
                         <Route path="/smart-import-ocr" element={<Navigate to="/dashboard/smart-import-ai" replace />} />
                         <Route path="/predict" element={<CrystalChat />} />
                         <Route path="/goals" element={<ChatPageRedirect employeeSlug="goalie-ai" />} />

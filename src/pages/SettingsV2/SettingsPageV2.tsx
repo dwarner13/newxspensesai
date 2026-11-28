@@ -262,10 +262,10 @@ export default function SettingsPageV2() {
             <Reveal delay={200}><div style={{ background: THEME.surface, border: `1px solid ${THEME.border}`, borderRadius: 18, padding: isMobile ? "20px 16px" : "28px" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 20 }}>
                 <div style={{ width: 8, height: 8, borderRadius: "50%", background: "#34d399", boxShadow: "0 0 6px #34d39966" }} />
-                <span style={{ fontSize: 14, fontWeight: 600, color: "#34d399" }}>Guardrails + PII Protection Active</span>
+                <span style={{ fontSize: 14, fontWeight: 600, color: "#34d399" }}>Chat guardrails active</span>
               </div>
               <div style={{ fontSize: 14, color: THEME.textMuted, lineHeight: 1.7, marginBottom: 16 }}>
-                All AI agents run through XspensesAI guardrails - PII masking (32+ detectors), content moderation, and jailbreak detection. Your financial data never leaves the secure pipeline.
+                Chat messages to your AI team pass through XspensesAI guardrails: personal details in your messages are masked, with content moderation and jailbreak detection. Uploaded statement files are sent in full to the AI services that read them; the Upload page explains how your statement is handled.
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {[

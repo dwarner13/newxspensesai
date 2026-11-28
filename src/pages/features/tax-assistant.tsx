@@ -299,11 +299,7 @@ const TaxAssistantFeaturePage = () => {
             >
               <div className="flex items-center gap-2">
                 <FileText className="w-4 h-4" />
-                <span>Bank-level security</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <CheckCircle className="w-4 h-4" />
-                <span>Your data stays private</span>
+                <span>Upfront about AI processing</span>
               </div>
               <div className="flex items-center gap-2">
                 <Calculator className="w-4 h-4" />

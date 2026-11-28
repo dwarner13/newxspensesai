@@ -397,7 +397,7 @@ const AIEmployees = () => {
       feature: 'Settings',
       color: 'from-emerald-500 to-teal-600',
       department: 'Security & Integrity',
-      superpower: 'Bank-Level Security'
+      superpower: 'Integrity Checks'
     },
     {
       id: 'wave',
