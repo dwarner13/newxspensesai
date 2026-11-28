@@ -114,7 +114,8 @@ describe('wiring (static)', () => {
   const src = fs.readFileSync(path.resolve(__dirname, '../normalize-transactions.ts'), 'utf8');
   it('both printed-total writes in normalize go through mergePrintedTotals', () => {
     expect(src).toMatch(/import \{ mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod \} from '\.\/_shared\/printedTotals\.js';/);
-    expect(src).toMatch(/const mergedSbdEarly = mergePrintedTotals\(existingSbdEarly, bmoTotalsEarly\);/);
+    // Step 6 adds the printed period beside the merged totals; the totals still go through mergePrintedTotals.
+    expect(src).toMatch(/const mergedSbdEarly: Record<string, unknown> = \{\s*\.\.\.mergePrintedTotals\(existingSbdEarly, bmoTotalsEarly\),/);
     // Batch 1: only PRINTED Vision totals are merged (classifyTotalsProvenance); the rest stay apart.
     expect(src).toMatch(/anyPrinted \? mergePrintedTotals\(existingSbd, visionTotals\) : existingSbd/);
     // The staged rows' amounts are passed, so a row-explained figure is never "printed" (P5 finding).

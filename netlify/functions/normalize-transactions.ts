@@ -12,6 +12,7 @@ import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from '.
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
 import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
+import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -1105,6 +1106,18 @@ async function processNormalizationInBackground(
     try {
       // Step 4: the generic label-based reader (universalTotalsReader) when the BMO parser finds nothing.
       const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText) ?? readPrintedTotalsUniversal(guardedOcrInputText);
+      // Step 6 (E4), first check: the printed statement period, read from the statement's own text only.
+      // null = unavailable (recorded as such at the gate; it neither holds nor verifies).
+      const printedPeriodEarly = readPrintedPeriodFromText(guardedOcrInputText);
+      if (!bmoTotalsEarly && printedPeriodEarly) {
+        const { data: periodSbdRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();
+        const periodSbd = periodSbdRow?.statement_breakdown_json && typeof periodSbdRow.statement_breakdown_json === 'object'
+          ? (periodSbdRow.statement_breakdown_json as Record<string, unknown>)
+          : {};
+        await sb.from('imports')
+          .update({ statement_breakdown_json: { ...periodSbd, printedPeriodFromText: printedPeriodEarly }, updated_at: new Date().toISOString() })
+          .eq('id', importRecord.id);
+      }
       if (bmoTotalsEarly) {
         const { data: importSbdRowEarly } = await sb
           .from('imports')
@@ -1117,7 +1130,10 @@ async function processNormalizationInBackground(
             : {};
         // Architecture A' + AR-1c §C5 (owner GO 2026-11-26): every printed-total source is kept
         // (printedTotalsSources / flatTextTotals); flat-text totals never overwrite Vision totals.
-        const mergedSbdEarly = mergePrintedTotals(existingSbdEarly, bmoTotalsEarly);
+        const mergedSbdEarly: Record<string, unknown> = {
+          ...mergePrintedTotals(existingSbdEarly, bmoTotalsEarly),
+          ...(printedPeriodEarly ? { printedPeriodFromText: printedPeriodEarly } : {}),
+        };
         const totalsKey = (mergedSbdEarly.statementTotals as { source?: unknown } | undefined)?.source === bmoTotalsEarly.source
           ? 'statementTotals'
           : 'flatTextTotals';

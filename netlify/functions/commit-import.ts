@@ -32,6 +32,7 @@ import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_sha
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
 import { decideReconciliation, type ReconciliationBasis } from './_shared/accountReconciliation.js';
+import { checkRowsWithinPeriod, type PrintedPeriod } from './_shared/statementPeriodCheck.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
@@ -828,7 +829,7 @@ async function runReconciliationGate(
   /** independent | same_source | limited | failed (absent on other early holds). */
   verification?: 'independent' | 'same_source' | 'limited' | 'failed';
   /** What the decision used (recorded with the verification state; never changes the decision). */
-  evidence?: { decidedBy: string; method: string | null; totalsComparison: string | null };
+  evidence?: { decidedBy: string; method: string | null; totalsComparison: string | null; periodCheck?: string };
   details?: {
     bank_total_deducted: number;
     bank_total_added: number;
@@ -986,7 +987,14 @@ async function runReconciliationGate(
     tolerance: TOLERANCE,
   });
 
-  const failed = decision.state === 'failed';
+  // Step 6 (E4), first check: every row inside the statement's printed period (read from its own text
+  // by normalize). Totals cannot see a wrong date (adversarial A4). Unavailable → recorded, no effect.
+  const periodCheck = checkRowsWithinPeriod(
+    (sbd as Record<string, unknown>)?.printedPeriodFromText as PrintedPeriod | undefined,
+    transactionsToInsert.map((tx) => (tx as { date?: unknown })?.date),
+  );
+  const outsidePeriod = decision.state === 'reconciled' && periodCheck.status === 'rows_outside_period';
+  const failed = decision.state === 'failed' || outsidePeriod;
   // Recorded separately from the gate decision (owner: keep extraction accuracy, independent
   // verification and import readiness apart). 'independent' only when the printed totals came from a
   // different channel than the rows (AR-1c §C5); totals read by the same reader as the rows are
@@ -998,7 +1006,7 @@ async function runReconciliationGate(
 
   return {
     gated: failed,
-    reason: failed ? 'reconciliation_failed' : 'reconciled',
+    reason: outsidePeriod ? 'rows_outside_period' : failed ? 'reconciliation_failed' : 'reconciled',
     verification,
     // Prime HQ P5 note on Step 4: when Claude's totals and the independent reading disagree but the rows
     // match the independent one, Claude misread its totals, not its rows. That is recorded, not held.
@@ -1006,6 +1014,9 @@ async function runReconciliationGate(
       decidedBy: chosenSource,
       method: decision.method,
       totalsComparison: ((sbd as Record<string, unknown>)?.printedTotalsCheck as { comparison?: string } | undefined)?.comparison ?? null,
+      periodCheck: periodCheck.status === 'rows_outside_period'
+        ? `rows_outside_period (${periodCheck.outside} outside, ${periodCheck.undated} undated)`
+        : periodCheck.status,
     },
     details: {
       bank_total_deducted: expected ? expected.out : (bankDeducted ?? 0),
@@ -1741,7 +1752,9 @@ export const handler: Handler = async (event, context) => {
           verification: gateResult.verification ?? null,
           message: gateResult.reason === 'no_statement_totals'
             ? "We couldn't check this statement against printed totals because none were found on it, so it wasn't imported."
-            : 'Row totals do not match printed statement totals. Import marked parsed_unreconciled.',
+            : gateResult.reason === 'rows_outside_period'
+              ? "Some transactions read from this statement are dated outside its statement period, so it's on hold and hasn't been added to your account."
+              : 'Row totals do not match printed statement totals. Import marked parsed_unreconciled.',
           importId,
           status: 'parsed_unreconciled',
           reconciliation: gateResult.details,
