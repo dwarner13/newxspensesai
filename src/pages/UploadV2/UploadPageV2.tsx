@@ -119,18 +119,8 @@ async function checkDuplicateHash(hash: string, userId: string): Promise<Duplica
   };
 }
 
-async function storeFileHash(userId: string, fileName: string, hash: string): Promise<void> {
-  const supabase = getSupabase();
-  if (!supabase) return;
-  await supabase
-    .from("user_documents")
-    .update({ file_hash: hash })
-    .eq("user_id", userId)
-    .eq("original_name", fileName)
-    .is("file_hash", null)
-    .order("created_at", { ascending: false })
-    .limit(1);
-}
+// file_hash is stored by the server (smart-import-finalize, owner-scoped SHA-256 of the stored bytes;
+// Attachments HQ c51f4935). The browser no longer updates user_documents (least privilege).
 
 async function getCommittedTxCount(importId: string, userId: string): Promise<number> {
   const supabase = getSupabase();
@@ -299,6 +289,9 @@ const PIPELINE_STEPS = [
  * import committed with zero transactions; otherwise the rules ran on committed transactions.
  * Zero transactions on an import that is not committed is a failure, not "nothing".
  */
+/** Longest wait for the delayed second category pass before saying categorization can't be confirmed. */
+const SECOND_PASS_WAIT_MS = 30000;
+
 function categorizationOutcome(rulesOk: boolean, txCount: number, importStatus: string | null): CategorizationOutcome {
   if (txCount === 0) return importStatus === 'committed' ? 'nothing' : 'failed';
   return rulesOk ? 'ran' : 'failed';
@@ -346,7 +339,7 @@ export default function UploadPageV2() {
   const processingRef = useRef(false);
   // Each import's delayed second apply-category-rules pass, so the batch's review read waits for it
   // (Tag HQ 2026-11-27: the second pass can still change the statement after an earlier read).
-  const secondPassRef = useRef(new Map<string, Promise<void>>());
+  const secondPassRef = useRef(new Map<string, Promise<boolean>>());
   const pausedRef = useRef(false);
   const [isPaused, setIsPaused] = useState(false);
   const queueRef = useRef<QueueItem[]>([]);
@@ -563,8 +556,6 @@ export default function UploadPageV2() {
         importIdForSweep = result?.importId || '';
       }
 
-      // Store hash for future duplicate detection
-      void storeFileHash(userId, current.file.name, fileHash);
 
       updateItem(current.id, { status: "categorizing" });
       await new Promise(r => setTimeout(r, 1500));
@@ -708,8 +699,6 @@ export default function UploadPageV2() {
         }
         console.log('[UploadV2] resolved importId:', importId, 'pipelineError:', !!pipelineError);
 
-        // Store hash for future duplicate detection
-        void storeFileHash(userId, next.file.name, fileHash);
 
         clearInterval(progressInterval);
         updateItem(next.id, { status: "categorizing", progress: 90, stepText: PIPELINE_STEPS[4] });
@@ -776,8 +765,9 @@ export default function UploadPageV2() {
           // smart-import-sync AI sweep runs fire-and-forget inside the pipeline
           // and may overwrite our categories AFTER the first apply-category-rules
           // call. Wait 10s then re-run so hardcoded rules always win.
-          const secondPass = new Promise<void>(resolve => setTimeout(async () => {
-            if (!session?.access_token) { resolve(); return; }
+          const secondPass = new Promise<boolean>(resolve => setTimeout(async () => {
+            if (!session?.access_token) { resolve(false); return; }
+            let ok2 = false;
             try {
               const rulesBody2: Record<string, unknown> = { limit: 500 };
               if (importId) rulesBody2.import_id = importId;
@@ -793,10 +783,11 @@ export default function UploadPageV2() {
               });
               const data2 = await res2.json().catch(() => ({}));
               console.log('[UploadV2] apply-category-rules second pass result', data2);
+              ok2 = !!importId && res2.ok && (data2 as { ok?: unknown }).ok === true;
             } catch (err2) {
               console.error('[UploadV2] apply-category-rules second pass threw', err2);
             }
-            resolve();
+            resolve(ok2);
           }, 10000));
           if (importId) secondPassRef.current.set(importId, secondPass);
         } else {
@@ -861,7 +852,7 @@ export default function UploadPageV2() {
     }
 
     setRecoveryBusy(true);
-    const { orphanedDocId, queueItemId, fileHash } = recoveryDialog;
+    const { orphanedDocId, queueItemId } = recoveryDialog;
     try {
       updateItem(queueItemId, { status: "processing", error: undefined, progress: 10, stepText: "Resuming import\u2026" });
       const syncRes = await fetch('/.netlify/functions/smart-import-sync', {
@@ -901,7 +892,6 @@ export default function UploadPageV2() {
       }
       const latestImportStatus = importId ? await getImportStatus(importId, userId) : null;
       const isHeld = latestImportStatus === 'parsed_unreconciled';
-      void storeFileHash(userId, recoveryDialog.fileName, fileHash);
       updateItem(queueItemId, {
         status: isHeld ? "held" : "complete", txCount, progress: 100, importId: importId || undefined,
         categorization: categorizationOutcome(rulesOk, txCount, latestImportStatus),
@@ -961,24 +951,34 @@ export default function UploadPageV2() {
   const [batchSummary, setBatchSummary] = useState<BatchSummary>({ state: 'none' });
   const batchKeyRef = useRef<string>('');
   const batchFinished = queue.length > 0 && queue.every(q => q.status === "complete" || q.status === "held" || q.status === "failed");
+  // Every committed statement with transactions in this batch (Prime's readiness is about its data).
   const batchImportKey = queue
-    .filter(q => q.status === "complete" && q.categorization === 'ran' && q.importId)
+    .filter(q => q.status === "complete" && q.importId && (q.txCount ?? 0) > 0)
     .map(q => q.importId as string).sort().join(',');
   useEffect(() => {
-    if (!batchFinished || !batchImportKey) {
-      if (!batchFinished) { batchKeyRef.current = ''; setBatchSummary({ state: 'none' }); }
-      return;
-    }
+    if (!batchFinished) { batchKeyRef.current = ''; setBatchSummary({ state: 'none' }); return; }
+    if (!batchImportKey) { batchKeyRef.current = ''; setBatchSummary({ state: 'empty' }); return; }
     if (batchKeyRef.current === batchImportKey) return;
     batchKeyRef.current = batchImportKey;
     setBatchSummary({ state: 'loading' });
     let cancelled = false;
+    const current = () => !cancelled && batchKeyRef.current === batchImportKey;
     const ids = batchImportKey.split(',');
-    // Read only after every import's second category pass has settled.
-    Promise.all(ids.map(id => secondPassRef.current.get(id) ?? Promise.resolve()))
-      .then(() => fetchFinancialSummary({ ...allTimeRange(), importIds: ids }))
-      .then(result => { if (!cancelled && batchKeyRef.current === batchImportKey) setBatchSummary(batchSummaryFrom(result)); })
-      .catch(() => { if (!cancelled && batchKeyRef.current === batchImportKey) setBatchSummary({ state: 'unavailable' }); });
+    // Tag HQ: read only after every import's delayed second category pass settles; a failed second
+    // pass makes that statement failed; never wait longer than SECOND_PASS_WAIT_MS.
+    const ceiling = new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), SECOND_PASS_WAIT_MS));
+    Promise.race([Promise.all(ids.map(id => secondPassRef.current.get(id) ?? Promise.resolve(true))), ceiling])
+      .then(passes => {
+        if (!current()) return null;
+        if (passes === 'timeout') { setBatchSummary({ state: 'partial' }); return null; }
+        const failedIds = ids.filter((_, i) => passes.at(i) === false);
+        if (failedIds.length > 0) {
+          setQueue(prev => prev.map(q => (q.importId && failedIds.includes(q.importId) ? { ...q, categorization: 'failed' as const } : q)));
+        }
+        return fetchFinancialSummary({ ...allTimeRange(), importIds: ids });
+      })
+      .then(result => { if (result && current()) setBatchSummary(batchSummaryFrom(result)); })
+      .catch(() => { if (current()) setBatchSummary({ state: 'unavailable' }); });
     return () => { cancelled = true; };
   }, [batchFinished, batchImportKey]);
 
