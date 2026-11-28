@@ -23,17 +23,35 @@ export type StatementCurrency = {
 
 const FX_LINE = /foreign\s+currency|exchange\s+rate|\bconver(?:ted|sion)\b|\bfx\b|@\s*\d/i;
 
-const RULES: Array<{ code: StatementCurrencyCode; re: RegExp }> = [
+/**
+ * Explicit statements of the currency ("all amounts are in US dollars", "Currency: USD"). They count
+ * anywhere in the statement, except on promotional lines.
+ */
+const EXPLICIT_RULES: Array<{ code: StatementCurrencyCode; re: RegExp }> = [
   { code: 'USD', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+(?:U\.?\s?S\.?|US|United\s+States)\s+(?:dollars|funds)\b/i },
-  { code: 'USD', re: /\bU\.?\s?S\.?\s+dollar\s+(?:account|chequing|checking|savings|visa|mastercard|card|statement)\b/i },
-  { code: 'USD', re: /\bUSD\s+(?:account|chequing|checking|savings|statement)\b/i },
   { code: 'CAD', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+canadian\s+(?:dollars|funds)\b/i },
-  { code: 'CAD', re: /\bcanadian\s+dollar\s+(?:account|chequing|savings|statement)\b/i },
-  { code: 'CAD', re: /\bCAD\s+(?:account|chequing|savings|statement)\b/i },
   { code: 'EUR', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+euros?\b/i },
   { code: 'GBP', re: /\b(?:all\s+)?amounts?\s+(?:are\s+)?(?:shown\s+|stated\s+|expressed\s+)?in\s+(?:pounds\s+sterling|british\s+pounds|sterling)\b/i },
 ];
 const CURRENCY_LABEL = /\b(?:account\s+|statement\s+)?currency\s*[:-]\s*(USD|CAD|EUR|GBP)\b/i;
+
+/**
+ * Account-TYPE wording ("US Dollar Account", "USD savings"). It is also common in bank promotions
+ * ("Open a US dollar account today"), so it counts only in the account-identification region: the
+ * statement header (first lines) or a line that carries the account number or statement period.
+ * AI Architecture HQ: a CAD statement must never be refused because of an insert or promo.
+ */
+const ACCOUNT_TYPE_RULES: Array<{ code: StatementCurrencyCode; re: RegExp }> = [
+  { code: 'USD', re: /\bU\.?\s?S\.?\s+dollar\s+(?:account|chequing|checking|savings|visa|mastercard|card|statement)\b/i },
+  { code: 'USD', re: /\bUSD\s+(?:account|chequing|checking|savings|statement)\b/i },
+  { code: 'CAD', re: /\bcanadian\s+dollar\s+(?:account|chequing|savings|statement)\b/i },
+  { code: 'CAD', re: /\bCAD\s+(?:account|chequing|savings|statement)\b/i },
+];
+/** Number of leading non-empty lines treated as the statement header (page 1 identification). */
+export const HEADER_LINES = 25;
+const ACCOUNT_ID_LINE = /\baccount\s*(?:no\.?|number|#)|\btransit\b|\bstatement\s+(?:period|date|from)\b|\bfor\s+the\s+period\b/i;
+/** Promotional or marketing wording: never evidence of the statement's own currency. */
+const PROMO_LINE = /\b(?:apply|ask\s+(?:us\s+)?about|open\s+(?:a|an|your)|learn\s+more|visit\s+us|today|offer|sign\s+up|switch\s+to|bonus|earn\s+up|rates?\s+as\s+low|did\s+you\s+know|introducing)\b|www\.|\.com\b|1-8\d\d/i;
 
 export function detectStatementCurrency(text: string | null | undefined): StatementCurrency {
   const found = new Map<StatementCurrencyCode, string[]>();
@@ -42,15 +60,22 @@ export function detectStatementCurrency(text: string | null | undefined): Statem
     if (list.length < 3) list.push(ev.trim().slice(0, 80));
     found.set(code, list);
   };
-  for (const line of String(text || '').split(/\r?\n/)) {
-    if (!line.trim() || FX_LINE.test(line)) continue;
-    for (const { code, re } of RULES) {
+  const lines = String(text || '').split(/\r?\n/).filter((l) => l.trim());
+  lines.forEach((line, idx) => {
+    if (FX_LINE.test(line) || PROMO_LINE.test(line)) return;
+    for (const { code, re } of EXPLICIT_RULES) {
       const m = line.match(re);
       if (m) add(code, m[0]);
     }
     const label = line.match(CURRENCY_LABEL);
     if (label) add(label[1].toUpperCase() as StatementCurrencyCode, label[0]);
-  }
+    const inIdRegion = idx < HEADER_LINES || ACCOUNT_ID_LINE.test(line) || ACCOUNT_ID_LINE.test(lines[idx - 1] || '');
+    if (!inIdRegion) return;
+    for (const { code, re } of ACCOUNT_TYPE_RULES) {
+      const m = line.match(re);
+      if (m) add(code, m[0]);
+    }
+  });
   const codes = [...found.keys()];
   if (codes.length === 0) return { code: 'CAD', basis: 'assumed_default', evidence: [] };
   if (codes.length > 1) return { code: null, basis: 'conflicting', evidence: codes.flatMap((c) => found.get(c) || []) };

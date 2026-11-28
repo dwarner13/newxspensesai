@@ -49,6 +49,66 @@ describe('detectStatementCurrency', () => {
   });
 });
 
+// AI Architecture HQ condition: promotional or insert text must never refuse a CAD statement.
+describe('no false holds from promotional text', () => {
+  const header = [
+    'Bank of Montreal', 'Everyday Banking', 'Primary Chequing Account', 'Account number 1234 5678-901',
+    'For the period ending March 31, 2026', 'Summary of your account', 'Opening balance 2,500.00',
+  ];
+  const body = Array.from({ length: 30 }, (_, i) => `Mar ${String(1 + (i % 28)).padStart(2, '0')} POS PURCHASE SYNTHETIC STORE ${10 + i}.00 ${2400 - i}.00`);
+
+  it('(a) CAD statement + a USD-account promo line → CAD assumed, imports', () => {
+    const t = [...header, ...body, 'Open a US dollar account today and save on exchange fees', 'Ask about our USD savings account'].join('\n');
+    const c = detectStatementCurrency(t);
+    expect(c).toMatchObject({ code: 'CAD', basis: 'assumed_default' });
+    expect(currencyHold(c)).toBeNull();
+  });
+
+  it('(b) CAD statement saying "Canadian dollars" + a USD promo → CAD, not conflicting', () => {
+    const t = [...header, 'All amounts are in Canadian dollars', ...body, 'US Dollar Visa: apply now at www.example.com'].join('\n');
+    const c = detectStatementCurrency(t);
+    expect(c).toMatchObject({ code: 'CAD', basis: 'printed' });
+    expect(currencyHold(c)).toBeNull();
+  });
+
+  it('(c) a real USD account header → held', () => {
+    const t = ['Bank of Montreal', 'US Dollar Account', 'Account number 1234 5678-901', ...body].join('\n');
+    expect(currencyHold(detectStatementCurrency(t))?.reason).toBe('currency_not_supported');
+  });
+
+  it('a promo inside the header region is still ignored', () => {
+    const t = ['Bank of Montreal', 'Introducing the US Dollar Visa: apply today', ...header.slice(1), ...body].join('\n');
+    expect(detectStatementCurrency(t)).toMatchObject({ code: 'CAD', basis: 'assumed_default' });
+  });
+
+  it('account-type wording deep in the body (an insert, not the account) is ignored', () => {
+    const t = [...header, ...body, 'USD account holders: see page 4'].join('\n');
+    expect(detectStatementCurrency(t).basis).toBe('assumed_default');
+  });
+
+  it('existing BMO golden fixtures (synthetic) stay CAD and are never held', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const dir = path.join(__dirname, 'fixtures/pdf-parse-golden');
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.txt'));
+    expect(files.length).toBeGreaterThan(0);
+    for (const f of files) {
+      const c = detectStatementCurrency(fs.readFileSync(path.join(dir, f), 'utf8'));
+      expect(currencyHold(c), f).toBeNull();
+      expect(c.code, f).toBe('CAD');
+    }
+  });
+
+  it('typical RBC Visa / card text with USD purchase lines stays CAD', () => {
+    const t = [
+      'RBC Avion Visa Infinite', 'STATEMENT FROM MAR 01 TO MAR 31, 2026', 'New balance $1,234.56', 'Account number 4500 **** **** 1234',
+      'MAR 03 MAR 04 SYNTHETIC STORE NEW YORK NY $15.80', 'Foreign Currency - USD 11.50 Exchange rate 1.373913',
+      'MAR 09 MAR 10 PAYMENT - THANK YOU / PAIEMENT - MERCI -$500.00',
+    ].join('\n');
+    expect(detectStatementCurrency(t)).toMatchObject({ code: 'CAD', basis: 'assumed_default' });
+  });
+});
+
 describe('normalize-transactions uses the detection', () => {
   it('records statementCurrency on the import and stages rows with it (no hard-coded CAD left)', async () => {
     const fs = await import('fs');
