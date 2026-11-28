@@ -15,6 +15,7 @@ drop function if exists public.verify_transaction_change_history(uuid);
 drop function if exists public.purge_transaction_change_history(uuid);
 drop function if exists public.record_history_checkpoint(uuid, bigint, text, text, text);
 drop function if exists public.history_checkpoint_status(uuid);
+drop function if exists public.transaction_history_health();
 drop function if exists public.tch_record_change();
 drop function if exists public.tch_record_insert();
 drop function if exists public.split_transaction(uuid, uuid, jsonb, jsonb, jsonb);

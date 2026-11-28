@@ -60,7 +60,7 @@ const tx = (id: string) => db.transactions.find(r => r.id === id)!;
 const total = () => db.transactions.filter(r => r.user_id === ALICE).reduce((s, r) => s + Number(r.amount), 0);
 
 beforeEach(() => {
-  db.transactions = [{ id: 'tx-1', user_id: ALICE, amount: -100, category: 'Shopping', subcategory: null, category_source: 'ai', merchant_name: 'Synthetic Store', type: 'expense' }];
+  db.transactions = [{ id: 'tx-1', user_id: ALICE, amount: -100, category: 'Shopping', subcategory: null, category_source: 'ai', merchant_name: 'Synthetic Store', type: 'expense', hash: 'h-orig' }];
   db.tag_activity_log = [];
   Object.assign(faults, { history: false, update: false, insertAt: -1 });
   inserts = 0; nextId = 1;
@@ -74,6 +74,13 @@ describe('tx-split integrity', () => {
     expect(total()).toBe(-100);
     expect(db.tag_activity_log.map(x => x.change_source)).toEqual(['user_split.row']);
     expect(String(db.tag_activity_log[0].change_note)).toMatch(/prev_amount=-100/);
+  });
+  it('equal parts (50/50) never collide on the dedupe hash: every split row gets its own', async () => {
+    const r = await split([{ amount: 50, category: 'Groceries' }, { amount: 50, category: 'Household' }]);
+    expect(r.statusCode).toBe(200);
+    const hashes = db.transactions.map(x => x.hash);
+    expect(new Set(hashes).size).toBe(2);
+    expect(hashes).toContain('h-orig');
   });
   it('no record → no change', async () => {
     faults.history = true;

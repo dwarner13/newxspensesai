@@ -8,11 +8,19 @@
 -- Tested only on a disposable local PostgreSQL 17 with a Supabase-like role setup and synthetic
 -- data (evidence: TAG_ATOMIC_CORRECTION_TEST_EVIDENCE.md).
 --
--- GUARANTEE
+-- GUARANTEE (application roles: anon, authenticated, service_role)
 --   Every committed change to a transaction's correction fields has exactly one change record, written
 --   in the SAME database transaction by a trigger. If either the change or the record fails, both are
---   rolled back. No path (server, browser, agent tool, SQL editor) can change those fields without a
---   record, and no record can exist for a change that did not commit.
+--   rolled back. No application path (server functions, browser, agent tools) can change those fields
+--   without a record, and no record can exist for a change that did not commit. Attribution (who /
+--   which confirmation / which rule) is SERVER-ASSERTED: the database trusts the service role's context.
+-- LIMITS (stated, not hidden): the table OWNER (database administrator) can disable triggers, and
+--   TRUNCATE bypasses row triggers; transaction_history_health() reports any disabled or missing
+--   trigger. Deletions of transactions are not recorded.
+-- TAMPER EVIDENCE: the hash chain detects edits to existing records; signed checkpoints detect a
+--   rewrite of existing records while the checkpoints are intact. Against a database owner who
+--   deletes history AND checkpoints together, only an EXTERNAL anchor (the latest signed head kept
+--   outside the database, append-only) detects it — the server keeps one (see the integration plan).
 --
 -- CORRECTION FIELDS (recorded when changed):
 --   category, subcategory, category_source, subcategory_source, type and direction (income/expense),
@@ -155,6 +163,9 @@ create trigger tchk_no_truncate before truncate on public.transaction_change_his
 drop trigger if exists tcc_append_only on public.transaction_correction_confirmations;
 create trigger tcc_append_only before update or delete on public.transaction_correction_confirmations
   for each row execute function public.tch_block_mutation();
+drop trigger if exists tcc_no_truncate on public.transaction_correction_confirmations;
+create trigger tcc_no_truncate before truncate on public.transaction_correction_confirmations
+  for each statement execute function public.tch_block_mutation();
 
 -- ── Chain helpers ────────────────────────────────────────────────────────────
 create or replace function public.tch_record_hash(
@@ -162,11 +173,12 @@ create or replace function public.tch_record_hash(
   p_session text, p_proposal text, p_confirm text, p_fp text, p_reverts bigint,
   p_rule text, p_reason text, p_prev jsonb, p_new jsonb, p_prev_hash text
 ) returns text language sql immutable set search_path = public, pg_temp as $$
-  select encode(sha256(convert_to(concat_ws('|',
-    p_user::text, p_seq::text, p_tx::text, p_kind, coalesce(p_action, '-'), p_role, coalesce(p_actor::text, '-'),
-    coalesce(p_session, '-'), coalesce(p_proposal, '-'), coalesce(p_confirm, '-'), coalesce(p_fp, '-'),
-    coalesce(p_reverts::text, '-'), coalesce(p_rule, '-'), coalesce(p_reason, '-'),
-    p_prev::text, p_new::text, coalesce(p_prev_hash, '-')), 'UTF8')), 'hex')
+  -- jsonb array: every field is delimited unambiguously (no value can imitate a separator); nulls stay nulls.
+  select encode(sha256(convert_to(jsonb_build_array(
+    p_user, p_seq, p_tx, p_kind, p_action, p_role, p_actor,
+    p_session, p_proposal, p_confirm, p_fp,
+    p_reverts, p_rule, p_reason,
+    p_prev, p_new, p_prev_hash)::text, 'UTF8')), 'hex')
 $$;
 
 -- Same as tagProposals.scopeFingerprint: sha256 of the ids sorted bytewise, joined with ',', 16 hex.
@@ -175,6 +187,14 @@ language sql immutable set search_path = public, pg_temp as $$
   select case when coalesce(cardinality(p_ids), 0) = 0 then 'none'
     else left(encode(sha256(convert_to(array_to_string(array(
       select x::text collate "C" from unnest(p_ids) x order by 1), ','), 'UTF8')), 'hex'), 16) end
+$$;
+
+-- Customer choices no Tag / automatic change may overwrite. Owned by the database: callers can ADD
+-- sources (p_protected_sources), never remove these. Kept equal to src/shared/tag-status.ts
+-- PROTECTED_SOURCES by a parity test.
+create or replace function public.tch_protected_sources() returns text[]
+language sql immutable as $$
+  select array['user_edit', 'user_split', 'user_type_fix', 'tag_confirmed', 'tag_rule', 'tag_chat', 'user_correction', 'user_chat', 'user_undo', 'manual', 'manual_edit', 'user_confirmed']
 $$;
 
 create or replace function public.tch_correction_fields() returns text[]
@@ -294,7 +314,8 @@ create trigger transaction_change_history_insert after insert on public.transact
 --   (the row exactly as the proposal / drawer saw it).
 -- p_expected_fingerprint: tch_fingerprint of the row ids the server validated against the signed
 --   proposal (required for tag_approved_proposal, category_merge and automatic_categorization batches).
--- p_protected_sources: customer-choice sources Tag must never overwrite (PROTECTED_SOURCES).
+-- p_protected_sources: OPTIONAL extra sources to protect; always added to tch_protected_sources(), never
+--   replacing it (an empty or null array cannot disable protection).
 -- Errors (everything rolls back): invalid_request, missing_confirmation, missing_reason,
 --   replayed_confirmation, stale_proposal, not_owned, stale_row, protected_row.
 create or replace function public.apply_transaction_correction(
@@ -357,7 +378,7 @@ begin
       if not cur ? k then raise exception 'invalid_request' using errcode = 'P0001'; end if;
       if (cur ->> k) is distinct from (r -> 'expected' ->> k) then raise exception 'stale_row' using errcode = 'P0001'; end if;
     end loop;
-    if v_tag and lower(coalesce(cur ->> 'category_source', '')) = any(coalesce(p_protected_sources, '{}')) then
+    if v_tag and lower(coalesce(cur ->> 'category_source', '')) = any(public.tch_protected_sources() || coalesce(p_protected_sources, '{}')) then
       raise exception 'protected_row' using errcode = 'P0001';
     end if;
     v_why := null;
@@ -505,6 +526,11 @@ begin
       select coalesce(jsonb_object_agg(key, value), '{}') into v_obj from jsonb_each(orig) where key = any(v_copy);
       v_obj := v_obj || jsonb_build_object('id', v_id, 'amount', v_sign * (sp ->> 'amount')::numeric, 'category', sp ->> 'category',
         'subcategory', nullif(sp ->> 'subcategory', ''), 'category_source', 'user_split', 'created_at', now(), 'updated_at', now());
+      -- Dedupe key (transactions.hash, UNIQUE): each split row gets its own value derived from the original
+      -- and its new id, so equal parts (e.g. 50/50) never collide with each other or the original.
+      if orig ? 'hash' then
+        v_obj := v_obj || jsonb_build_object('hash', encode(sha256(convert_to(coalesce(orig ->> 'hash', '') || ':split:' || v_id::text, 'UTF8')), 'hex'));
+      end if;
       select string_agg(format('%I', key), ', ') into v_cols from jsonb_object_keys(v_obj) key;
       execute format('insert into public.transactions (%1$s) select %1$s from jsonb_populate_record(null::public.transactions, $1)', v_cols)
         using v_obj;
@@ -561,6 +587,27 @@ language sql stable security definer set search_path = public, pg_temp as $$
    order by c.seq
 $$;
 
+-- ── 5c. Health check (read-only): every guarding trigger exists and is enabled ─
+create or replace function public.transaction_history_health()
+returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
+  with want(tbl, name) as (values
+    ('transactions', 'transaction_change_history_record'), ('transactions', 'transaction_change_history_insert'),
+    ('transactions', 'transaction_owner_immutable'),
+    ('transaction_change_history', 'tch_append_only'), ('transaction_change_history', 'tch_no_truncate'),
+    ('transaction_change_history_checkpoints', 'tchk_append_only'), ('transaction_change_history_checkpoints', 'tchk_no_truncate'),
+    ('transaction_correction_confirmations', 'tcc_append_only'), ('transaction_correction_confirmations', 'tcc_no_truncate')),
+  got as (
+    select w.tbl, w.name, t.tgenabled
+      from want w
+      left join pg_class c on c.relname = w.tbl and c.relnamespace = 'public'::regnamespace
+      left join pg_trigger t on t.tgrelid = c.oid and t.tgname = w.name and not t.tgisinternal)
+  select jsonb_build_object(
+    'ok', bool_and(tgenabled is not null and tgenabled <> 'D'),
+    'problems', coalesce(jsonb_agg(jsonb_build_object('table', tbl, 'trigger', name, 'state', case when tgenabled is null then 'missing' else 'disabled' end))
+                         filter (where tgenabled is null or tgenabled = 'D'), '[]'::jsonb))
+  from got
+$$;
+
 -- ── 6. Account deletion only ─────────────────────────────────────────────────
 create or replace function public.purge_transaction_change_history(p_user_id uuid)
 returns bigint language plpgsql security definer set search_path = public, pg_temp as $$
@@ -583,6 +630,7 @@ revoke all on function public.verify_transaction_change_history(uuid) from publi
 revoke all on function public.purge_transaction_change_history(uuid) from public, anon, authenticated;
 revoke all on function public.record_history_checkpoint(uuid, bigint, text, text, text) from public, anon, authenticated;
 revoke all on function public.history_checkpoint_status(uuid) from public, anon, authenticated;
+revoke all on function public.transaction_history_health() from public, anon, authenticated;
 revoke all on function public.split_transaction(uuid, uuid, jsonb, jsonb, jsonb) from public, anon, authenticated;
 revoke all on function public.tch_append_record(uuid, uuid, text, text, uuid, jsonb, bigint, jsonb, jsonb) from public, anon, authenticated, service_role;
 revoke all on function public.tch_record_insert() from public, anon, authenticated;
@@ -596,5 +644,6 @@ grant execute on function public.verify_transaction_change_history(uuid) to serv
 grant execute on function public.purge_transaction_change_history(uuid) to service_role;
 grant execute on function public.record_history_checkpoint(uuid, bigint, text, text, text) to service_role;
 grant execute on function public.history_checkpoint_status(uuid) to service_role;
+grant execute on function public.transaction_history_health() to service_role;
 
 commit;
