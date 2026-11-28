@@ -11568,7 +11568,9 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
       console.log('📊 Context Summary:', contextSummary);
       
       // Log user message
-      console.log('💬 User Message:', userMessageContent.substring(0, 200) + (userMessageContent.length > 200 ? '...' : ''));
+      // Owner 2026-11-28: raw document text must never reach logs. Log the customer's (masked) question
+      // only — never userMessageContent, which carries the appended document context.
+      console.log('💬 User Message:', masked.substring(0, 200) + (masked.length > 200 ? '...' : ''), { documentContextChars: attachmentContext ? attachmentContext.length : 0 });
       
       // Log expected context per employee
       const expectedContext = {
