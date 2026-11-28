@@ -16,6 +16,8 @@ export interface PeriodRow {
   start: string; end: string; label: string;
   deposits: number; withdrawals: number; netCashFlow: number;
   actualIncome: number; actualSpending: number; refunds: number; count: number;
+  /** Owner O-C7-1 (Prime HQ f4734a9b): part of deposits; absent until the engine serves it. */
+  unconfirmedMoneyIn?: number;
 }
 export interface CalendarMonth extends PeriodRow { coverage: 'complete' | 'partial' | 'unknown' | 'none'; comparable: false }
 export interface StatementTotals extends PeriodRow { importId: string; periodStart: string; periodEnd: string }
@@ -45,7 +47,7 @@ export interface FinancialSummary {
     allowed: { recordedTotals: boolean; completenessClaims: boolean; comparisons: boolean };
     totalsLabel: string;
   };
-  labels: { deposits: Money; withdrawals: Money; netCashFlow: Money; actualIncome: Money; actualSpending: Money; refunds: Money };
+  labels: { deposits: Money; withdrawals: Money; netCashFlow: Money; actualIncome: Money; actualSpending: Money; refunds: Money; unconfirmedMoneyIn?: Money };
   netExcludingTransfersAndSavings: Money;
   spendingByCategory: SpendingCategory[];
   categories: CategoryTotal[];
@@ -55,6 +57,11 @@ export interface FinancialSummary {
   needsReviewCount: number;
   /** LA-4 (Prime HQ a1ed1256): served review count AND amounts; amounts null unless complete. */
   needsReview?: NeedsReviewSummary;
+  /**
+   * Owner O-C7-1 (Prime HQ f4734a9b): money in whose purpose is not confirmed. Included in Deposits;
+   * never income, refunds or transfers. Screens render the served figure and label, never compute it.
+   */
+  unconfirmedMoneyIn?: { complete: true; count: number; cents: number; amount: number; label: string };
   perStatement: StatementTotals[];
   goals: { averageNetCashFlowPerPeriod: number | null; periodsUsed: number; savingsContributions: number };
   possibleBusinessExpenses: { status: 'needs_review'; count: number; amount: number; cents: number; categories: string[] };

@@ -24,6 +24,8 @@ export interface StatementSummary {
   /** Server Actual Spending / Actual Income for this statement (null when the server has no rows for it). */
   totalSpent: number | null;
   totalIncome: number | null;
+  /** Server "Money in — purpose not confirmed" for this statement (owner O-C7-1); null when not served. */
+  unconfirmedMoneyIn: number | null;
   /** First / last TRANSACTION dates in the statement (G5: not the printed statement period). */
   earliestDate: string | null;
   latestDate: string | null;
@@ -53,6 +55,13 @@ export interface ReportsData {
   issuerGroups: IssuerGroup[];
   grandTotalSpent: number;
   grandTotalIncome: number;
+  /** Server Deposits (all money in), kept distinct from Actual Income. */
+  deposits: number;
+  /**
+   * Owner O-C7-1 (Prime HQ f4734a9b): served figure and label only; null until the engine serves it.
+   * Part of Deposits; never income, refunds or transfers. Never computed here.
+   */
+  unconfirmedMoneyIn: { amount: number; count: number; label: string } | null;
   netCashFlow: number;
   grandTxCount: number;
   monthlyTrends: MonthlyTrend[];
@@ -111,6 +120,7 @@ export function useReportsData(): ReportsData {
         txCount: p ? p.count : 0,
         totalSpent: p ? p.actualSpending : null,
         totalIncome: p ? p.actualIncome : null,
+        unconfirmedMoneyIn: p && typeof p.unconfirmedMoneyIn === 'number' ? p.unconfirmedMoneyIn : null,
         earliestDate: p?.periodStart ?? null,
         latestDate: p?.periodEnd ?? null,
       };
@@ -134,6 +144,10 @@ export function useReportsData(): ReportsData {
       issuerGroups,
       grandTotalSpent: summary ? summary.labels.actualSpending.amount : 0,
       grandTotalIncome: summary ? summary.labels.actualIncome.amount : 0,
+      deposits: summary ? summary.labels.deposits.amount : 0,
+      unconfirmedMoneyIn: summary?.unconfirmedMoneyIn
+        ? { amount: summary.unconfirmedMoneyIn.amount, count: summary.unconfirmedMoneyIn.count, label: summary.unconfirmedMoneyIn.label }
+        : null,
       netCashFlow: summary ? summary.labels.netCashFlow.amount : 0,
       grandTxCount: summary ? summary.transactionCount : 0,
       monthlyTrends: (summary?.periods ?? []).map(p => ({ month: p.label, spent: p.actualSpending, income: p.actualIncome })),
