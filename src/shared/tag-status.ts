@@ -51,7 +51,10 @@ export const C4_PROVENANCE_CAVEAT =
 
 // Shared provenance definitions (owner GO 2026-11-25; Tag HQ + AI Architecture HQ concur).
 /** Written only by a customer action in the app, verified server-side. */
-export const VERIFIED_CUSTOMER_SOURCES: ReadonlySet<string> = new Set(['user_edit', 'user_split', 'user_type_fix']);
+// 'tag_confirmed': Tag proposed it and the customer explicitly confirmed it (signed receipt) — a verified
+// customer choice (owner "AR-1c ENGINE REVIEW": confirmed tier). tag_chat / tag_rule stay protected but
+// of unverified origin.
+export const VERIFIED_CUSTOMER_SOURCES: ReadonlySet<string> = new Set(['user_edit', 'user_split', 'user_type_fix', 'tag_confirmed']);
 /** Never changed by automatic writers. Superset of VERIFIED; the rest is "protected (origin unverified)". */
 export const PROTECTED_SOURCES: ReadonlySet<string> = new Set([
   ...VERIFIED_CUSTOMER_SOURCES,
@@ -66,7 +69,7 @@ export function isProtectedSource(source: unknown): boolean {
 // Use PROTECTED_SOURCES for protection and VERIFIED_CUSTOMER_SOURCES for "customer-approved" wording.
 // Source groups follow the C4 inventory (C4_category_integrity_plan.md §0).
 /** @deprecated use PROTECTED_SOURCES / VERIFIED_CUSTOMER_SOURCES */
-export const CUSTOMER_SOURCES: ReadonlySet<string> = new Set(['manual', 'manual_edit', 'user_correction', 'user_chat', 'user_edit', 'user_split', 'user_type_fix', 'user_undo', 'user_confirmed']);
+export const CUSTOMER_SOURCES: ReadonlySet<string> = new Set(['manual', 'manual_edit', 'user_correction', 'user_chat', 'user_edit', 'user_split', 'user_type_fix', 'user_undo', 'user_confirmed', 'tag_confirmed']);
 // Written both by customer-approved Tag actions AND by automatic writers. Until C4 separates them,
 // they are protected (origin unverified): counted separately, never proposed for change, never called customer-approved.
 /** @deprecated use PROTECTED_SOURCES */

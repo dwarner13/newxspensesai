@@ -182,6 +182,8 @@ export async function explainTransactionCategory(
     let message = '';
     if (protectedUnverified) {
       message = `This category is protected, so I won't change it automatically. I can't confirm who set it — tell me if it's wrong and I'll fix this one.`;
+    } else if (categorySource === 'manual' && String(categorySourceFromDb ?? '').trim().toLowerCase() === 'tag_confirmed') {
+      message = `You confirmed this category when I suggested it. I won't change it automatically — tell me if it's wrong and I'll fix this one.`;
     } else if (categorySource === 'manual') {
       message = `You set this category yourself${learnedCount > 1 ? ` — and you have corrected this merchant ${learnedCount} times` : ''}. I am locked in.`;
     } else if (categorySource === 'learned' && learnedCount >= 2) {

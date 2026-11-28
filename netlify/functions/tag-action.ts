@@ -26,7 +26,7 @@ import {
 } from './_shared/conversation-platform.js';
 import { resolveCategoryRequest } from './_shared/tagCategories.js';
 import { TAG_SINGLE_ACTION, UUID_RE, loadOwnedTransaction, buildSingleProposal, catLabel } from './_shared/tagSingleTransaction.js';
-import { TAG_PROPOSAL_ACTIONS, TAG_RULE_ACTION, TAG_SUGGESTIONS_ACTION, sameProposalSubject, executeActionProposal, buildActionProposal, buildImportSuggestionsProposal, type ProposalSubject, type TagActivityEntry, toActivityRow, TAG_BULK_ACTION, TAG_REVERT_ACTION, buildRevertProposal, historyFirstUpdate } from './_shared/tagProposals.js';
+import { TAG_PROPOSAL_ACTIONS, TAG_RULE_ACTION, TAG_SUGGESTIONS_ACTION, sameProposalSubject, executeActionProposal, buildActionProposal, buildImportSuggestionsProposal, type ProposalSubject, type TagActivityEntry, toActivityRow, TAG_BULK_ACTION, TAG_REVERT_ACTION, buildRevertProposal, historyFirstUpdate, TAG_CONFIRMED_SOURCE } from './_shared/tagProposals.js';
 import { isAutoWritable, AUTO_UPDATE_CATEGORY_FILTER, AUTO_UPDATE_SOURCE_FILTER } from './_shared/categorySource.js';
 
 const CORS = {
@@ -412,7 +412,7 @@ async function handleConversationalAction(
               .from('transactions')
               .update({
                 category: subject.targetCategory, subcategory: subject.targetSubcategory,
-                category_source: 'tag_chat', updated_at: new Date().toISOString(),
+                category_source: TAG_CONFIRMED_SOURCE, updated_at: new Date().toISOString(),
               })
               .eq('id', tx.id)
               .eq('user_id', userId)

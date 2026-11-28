@@ -29,6 +29,8 @@ import { AUTO_UPDATE_SOURCE_FILTER, AUTO_UPDATE_CATEGORY_FILTER } from './catego
 export const TAG_RULE_ACTION = 'save_merchant_rule';
 export const TAG_BULK_ACTION = 'bulk_move_category';
 export const TAG_RENAME_ACTION = 'rename_merchant';
+/** category_source for a Tag change the customer explicitly confirmed (signed receipt). */
+export const TAG_CONFIRMED_SOURCE = 'tag_confirmed';
 /** Owner GO 2026-11-25: "Apply suggestions" after an import is a confirmed bulk change. */
 export const TAG_SUGGESTIONS_ACTION = 'apply_import_suggestions';
 /** Integrity Engine revert_correction (non-migration; owner GO 2026-11-27): undo one confirmed Tag change. */
@@ -407,7 +409,7 @@ export async function historyFirstUpdate(
 }
 
 /** Sources Tag itself writes on a confirmed change (an undo only touches rows Tag still owns). */
-const TAG_WRITTEN_SOURCES = new Set(['tag_chat', 'tag_rule']);
+const TAG_WRITTEN_SOURCES = new Set(['tag_chat', 'tag_rule', TAG_CONFIRMED_SOURCE]);
 const RECEIPT_REF = /^[A-Za-z0-9_-]{3,80}$/;
 type RevertRecord = { transaction_id: string; previous_category: string | null; previous_subcategory: string | null; previous_source: string | null; new_category: string | null; new_subcategory: string | null; current_source?: string | null };
 type RevertScope = { complete: boolean; eligible: RevertRecord[]; kept: number; total: number };
@@ -559,8 +561,8 @@ export async function executeActionProposal(
       let count = 0;
       const changes: RowChange[] = [];
       for (const g of sug.groups) {
-        const payload: Record<string, unknown> = { category: g.category, category_source: 'tag_chat', updated_at: now };
-        if (g.subcategory) { payload.subcategory = g.subcategory; payload.subcategory_source = 'tag_chat'; }
+        const payload: Record<string, unknown> = { category: g.category, category_source: TAG_CONFIRMED_SOURCE, updated_at: now };
+        if (g.subcategory) { payload.subcategory = g.subcategory; payload.subcategory_source = TAG_CONFIRMED_SOURCE; }
         const before = new Map(g.rows.map(row => [row.id, row.fromCategory]));
         const describe = (id: string): RowChange => ({ transaction_id: id, previous_category: before.get(id) ?? null, previous_subcategory: null, new_category: g.category, new_subcategory: g.subcategory ?? null });
         const r = await historyFirstUpdate(sb, userId, g.ids, payload, { gapOnly: true }, hist, describe);
@@ -607,8 +609,8 @@ export async function executeActionProposal(
     }
 
     if (p.action === TAG_BULK_ACTION) {
-      const bulkPayload: Record<string, unknown> = { category: p.toCategory, category_source: 'tag_chat', updated_at: now };
-      if (p.toSubcategory) { bulkPayload.subcategory = p.toSubcategory; bulkPayload.subcategory_source = 'tag_chat'; }
+      const bulkPayload: Record<string, unknown> = { category: p.toCategory, category_source: TAG_CONFIRMED_SOURCE, updated_at: now };
+      if (p.toSubcategory) { bulkPayload.subcategory = p.toSubcategory; bulkPayload.subcategory_source = TAG_CONFIRMED_SOURCE; }
       const r = await historyFirstUpdate(sb, userId, ids, bulkPayload, {}, hist, id => rowChanges([id], previous, p.toCategory, p.toSubcategory ?? null, !p.toSubcategory)[0]);
       if (r.historyFailed && r.count === 0) return { state: 'failed', action, reason: 'history_not_saved', count: 0, reply: HISTORY_FAILED_REPLY };
       if (r.error) return { state: 'failed', action, reason: r.count ? 'partial' : 'update_failed', count: r.count, reply: r.count ? `I moved ${r.count} of ${ids.length} before an error stopped me. Please check your transactions before trying again.` : "I couldn't move those transactions, so nothing was changed." };
@@ -640,8 +642,10 @@ export async function executeActionProposal(
     let moved = 0;
     let ruleChanges: RowChange[] = [];
     if (p.applyToExisting && ids.length > 0) {
-      const payload: Record<string, unknown> = { category: p.targetCategory, category_source: 'tag_rule', updated_at: now };
-      if (p.targetSubcategory) { payload.subcategory = p.targetSubcategory; payload.subcategory_source = 'tag_rule'; }
+      // The existing rows were explicitly confirmed by the customer; future imports matched by the saved
+      // rule keep 'tag_rule' (automatic, not confirmed).
+      const payload: Record<string, unknown> = { category: p.targetCategory, category_source: TAG_CONFIRMED_SOURCE, updated_at: now };
+      if (p.targetSubcategory) { payload.subcategory = p.targetSubcategory; payload.subcategory_source = TAG_CONFIRMED_SOURCE; }
       const r = await historyFirstUpdate(sb, userId, ids, payload, {}, hist, id => rowChanges([id], previous, p.targetCategory, p.targetSubcategory, !p.targetSubcategory)[0]);
       if (r.historyFailed && r.count === 0) return { state: 'failed', action, reason: 'history_not_saved', count: 0, reply: HISTORY_FAILED_REPLY };
       moved = r.count;

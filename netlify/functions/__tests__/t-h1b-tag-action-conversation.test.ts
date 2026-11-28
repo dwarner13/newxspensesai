@@ -173,7 +173,7 @@ describe('T-H1b — confirmation completes only the server-recorded proposal', (
     expect(json.conversation.receipt).toMatchObject({ state: 'completed', result: { affectedCount: 2 }, proposalRef: 'msg_prop_00001', tool: 'save_merchant_rule', success: true, count: 2 });
     expect(json.conversation.reply).toBe('Done — saved the rule for future "UBER" imports (**Transportation**) and changed **2** existing transactions.');
     expect([tx('t1').category, tx('t2').category, tx('t3').category, tx('b1').category]).toEqual(['Transportation', 'Transportation', 'Groceries', 'Travel']);
-    expect(tx('t1').category_source).toBe('tag_rule');
+    expect(tx('t1').category_source).toBe('tag_confirmed'); // explicitly confirmed (owner AR-1c two tiers)
     expect(db.category_rules).toHaveLength(1);
     const confirmRow = msgs(json.conversation.sessionId).find(m => m.metadata?.client_message_id === 'msg_conf_00001');
     expect(confirmRow.metadata.actionIntent).toMatchObject({ state: 'confirmed', proposalRef: 'msg_prop_00001', matchesProposal: true });
