@@ -28,7 +28,9 @@ import { countPdfPagesWithText, extractPdfTextWithPdfParse, extractPdfTextWithLa
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
-import { documentSealValid, loadDocumentEvidence, pathPageCoverage, recordAuthoritativeRun, signDocumentEvidence } from './_shared/importReadiness.js';
+import {
+  authoritativeRunIs, documentSealValid, loadDocumentEvidence, pathPageCoverage, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence,
+} from './_shared/importReadiness.js';
 import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
 import {
   ocrPageImage,
@@ -2497,6 +2499,8 @@ export const handler: Handler = async (event, context) => {
         }),
       };
     }
+    // Plan 8.14 CAS step 1: the authoritative run as it is BEFORE this run's paid read.
+    const runBaseline = await readRunBaseline(sb, String(docId), String(effectiveUserId));
     if (alreadyProcessed && !hasUsableCachedEvidence) {
       console.warn('[OCR] Reprocessing cached document with missing OCR evidence', {
         docId,
@@ -4089,7 +4093,12 @@ export const handler: Handler = async (event, context) => {
       String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
       `${ocrJobId ?? 'run'}:${randomUUID()}`,
     );
-    const runRecord = await recordAuthoritativeRun(sb, String(docId), String(effectiveUserId), docSealForRun);
+    const runRecord = await recordAuthoritativeRun(sb, String(docId), String(effectiveUserId), docSealForRun, runBaseline);
+    // CAS steps 3-4: a run superseded by a newer one writes nothing to the document and starts no normalize.
+    if (runRecord === 'superseded' || (runRecord === 'recorded' && !(await authoritativeRunIs(sb, String(docId), String(effectiveUserId), docSealForRun?.runId)))) {
+      console.warn('[smart-import-ocr] superseded_by_newer_run', { traceId });
+      return { statusCode: 200, body: JSON.stringify({ ok: true, superseded: true, docId, traceId }) };
+    }
     if (runRecord !== 'recorded') console.warn('[smart-import-ocr] authoritative run not recorded; the import will hold', { code: runRecord, traceId });
     const baseUpdatePayload: Record<string, any> = {
       ocr_text: sanitizedText,

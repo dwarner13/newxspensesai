@@ -734,19 +734,54 @@ export async function loadDocumentEvidence<T>(sb: Sb, documentId: string | null 
 }
 
 /**
- * The OCR worker records the run BEFORE it writes the sealed document. Concurrent reads of one document fail
- * closed: whichever order the two writes interleave in, a record and a seal from different runs never verify.
+ * Compare-and-set of the authoritative run (Prime HQ + AI Architecture HQ, 2026-11-28): an authorized reading is
+ * only ever replaced by a run that STARTED after it was recorded. Concurrent readings can never put an older
+ * reading back over a newer one (a delayed retry, a recovery job or a second first read).
+ *   1. readRunBaseline at the START of the run, BEFORE the paid read: the current run id, or none.
+ *   2. recordAuthoritativeRun at record time: none → plain INSERT (a primary-key conflict = superseded; never an
+ *      upsert); otherwise UPDATE … WHERE document_id AND user_id AND run_id = the baseline (0 rows = superseded).
+ *   3. A superseded run writes NOTHING to the document (no seal, coverage or text) and dispatches no normalize.
+ *   4. authoritativeRunIs right before the document write: the record must still be this run; otherwise the run
+ *      stops as superseded. (A replacement in the instant after that check leaves record ≠ document → held.)
  */
-export async function recordAuthoritativeRun(sb: Sb, documentId: string, userId: string, seal: DocumentSeal | null): Promise<'recorded' | 'no_seal' | 'write_failed'> {
-  if (!seal || !seal.runId) return 'no_seal';
+export type RunBaseline = { ok: true; prevRunId: string | null } | { ok: false };
+export async function readRunBaseline(sb: Sb, documentId: string, userId: string): Promise<RunBaseline> {
   try {
-    const { error } = await sb.from(EVIDENCE_RUNS_TABLE).upsert({
-      document_id: documentId, user_id: userId, run_id: seal.runId, doc_seal_sig_hash: sha256(seal.sig), recorded_at: new Date().toISOString(),
-    }, { onConflict: 'document_id' });
-    return error ? 'write_failed' : 'recorded';
+    const { data, error } = await sb.from(EVIDENCE_RUNS_TABLE).select('run_id').eq('document_id', documentId).eq('user_id', userId).maybeSingle();
+    if (error) return { ok: false };
+    return { ok: true, prevRunId: typeof data?.run_id === 'string' ? data.run_id : null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function recordAuthoritativeRun(
+  sb: Sb, documentId: string, userId: string, seal: DocumentSeal | null, baseline: RunBaseline,
+): Promise<'recorded' | 'superseded' | 'no_seal' | 'baseline_unavailable' | 'write_failed'> {
+  if (!seal || !seal.runId) return 'no_seal';
+  if (!baseline.ok) return 'baseline_unavailable';
+  const row = { document_id: documentId, user_id: userId, run_id: seal.runId, doc_seal_sig_hash: sha256(seal.sig), recorded_at: new Date().toISOString() };
+  try {
+    if (baseline.prevRunId === null) {
+      const { error } = await sb.from(EVIDENCE_RUNS_TABLE).insert(row);
+      if (!error) return 'recorded';
+      return String((error as { code?: unknown }).code) === '23505' ? 'superseded' : 'write_failed';
+    }
+    const { data, error } = await sb.from(EVIDENCE_RUNS_TABLE)
+      .update({ run_id: row.run_id, doc_seal_sig_hash: row.doc_seal_sig_hash, recorded_at: row.recorded_at })
+      .eq('document_id', documentId).eq('user_id', userId).eq('run_id', baseline.prevRunId).select('document_id');
+    if (error) return 'write_failed';
+    return Array.isArray(data) && data.length === 1 ? 'recorded' : 'superseded';
   } catch {
     return 'write_failed';
   }
+}
+
+/** The record is still this run (checked right before the document write). */
+export async function authoritativeRunIs(sb: Sb, documentId: string, userId: string, runId: string | null | undefined): Promise<boolean> {
+  if (!runId) return false;
+  const b = await readRunBaseline(sb, documentId, userId);
+  return b.ok && b.prevRunId === runId;
 }
 
 function runMatches(documentId: string, userId: string, seal: Partial<DocumentSeal>, run: unknown): boolean {
