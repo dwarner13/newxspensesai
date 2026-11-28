@@ -58,7 +58,7 @@ describe('account filter (same grouping as Transactions)', () => {
       ['BMO|Chequing', 'BMO Chequing', ['a', 'c']],
       ['Canadian Tire|Credit Card', 'Canadian Tire Credit', ['b']],
     ]);
-    expect(detectIssuer({ id: 'x', docName: 'unknown.pdf' })).toBe('BMO');
+    expect(detectIssuer({ id: 'x', docName: 'unknown.pdf' })).toBe('Unknown'); // owner 2026-11-28: never defaults to BMO
     expect(detectType({ id: 'x', docName: 'visa.pdf' })).toBe('Credit Card');
   });
   it('scopes transactions by import id', () => {

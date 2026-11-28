@@ -1,70 +1,38 @@
-﻿import type { Handler } from '@netlify/functions';
-import { serverSupabase } from './_shared/supabase.js';
-import { verifyAuth } from './_shared/verifyAuth.js';
-import Anthropic from '@anthropic-ai/sdk';
+/**
+ * POST /.netlify/functions/set-import-issuer: RETIRED (410).
+ *
+ * Owner "BYTE BENCHMARK AUTHORIZATION" (2026-11-28): "GO to retire set-import-issuer.ts locally after
+ * confirming no active dependencies."
+ *
+ * Why: it read imports.file_url and up to 20 transactions_staging rows by importId WITHOUT a customer
+ * filter, and sent the file path plus up to 15 transaction descriptions to Claude Haiku (a model not
+ * in the extraction architecture) to GUESS an institution. That guess was unverified and was written
+ * to imports.issuer.
+ *
+ * Dependencies checked (2026-11-28):
+ * - Its only caller is a fire-and-forget fetch in src/pages/UploadV2/UploadPageV2.tsx after commit.
+ *   The upload never depended on its result, and a 410 answer changes nothing there. UI/UX Studio owns
+ *   removing that call.
+ * - imports.issuer had no other writer. Every reader already falls back when it is empty:
+ *   - StatementHistory: statement institution, then file name, then "Unknown";
+ *   - useReportsData: label, then "Unknown";
+ *   - statement-coverage: statement_meta.issuer first;
+ *   - accountGroups: file name, then "Unknown" (no longer BMO);
+ *   - useImportList: statement_meta.issuer.
+ *   Existing rows keep their stored value; nothing is deleted.
+ * It answers 410 before reading the body or credentials, and never calls a provider or the database.
+ * The previous implementation is in git history (before this commit).
+ */
 
-const headers = {
-  'Content-Type': 'application/json',
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
-
-async function detectIssuerFromData(fileUrl: string, descriptions: string[]): Promise<string> {
-  const client = new Anthropic();
-  const sample = descriptions.slice(0, 15).join('\n');
-  const msg = await client.messages.create({
-    model: 'claude-haiku-4-5-20251001',
-    max_tokens: 64,
-    messages: [{
-      role: 'user',
-      content: `You are identifying a financial institution from credit card or bank statement data.\n\nFile path: ${fileUrl}\n\nSample transaction descriptions:\n${sample}\n\nReply with ONLY the institution name, nothing else. Examples: "BMO", "CIBC", "TD", "RBC", "Canadian Tire", "Capital One", "Amex", "Scotiabank", "National Bank". If unsure, reply "Unknown".`
-    }]
-  });
-  const text = msg.content[0].type === 'text' ? msg.content[0].text.trim() : 'Unknown';
-  return text;
-}
+import type { Handler } from '@netlify/functions';
+import { corsHeaders, jsonResponse } from './_shared/http.js';
 
 export const handler: Handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers, body: '' };
-  if (event.httpMethod !== 'POST') return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method not allowed' }) };
-
-  const auth = await verifyAuth(event);
-  if (auth.error || !auth.userId) return { statusCode: 401, headers, body: JSON.stringify({ error: auth.error || 'Unauthorized' }) };
-
-  let body: { importId?: string; issuer?: string };
-  try { body = JSON.parse(event.body || '{}'); }
-  catch { return { statusCode: 400, headers, body: JSON.stringify({ error: 'Invalid JSON' }) }; }
-
-  const { importId, issuer: explicitIssuer } = body;
-  if (!importId) return { statusCode: 400, headers, body: JSON.stringify({ error: 'Missing importId' }) };
-
-  const sb = serverSupabase();
-  let issuer = explicitIssuer;
-
-  if (!issuer) {
-    try {
-      const { data: imp } = await sb.from('imports').select('file_url').eq('id', importId).single();
-      const { data: rows } = await sb.from('transactions_staging').select('data_json').eq('import_id', importId).limit(20);
-      const descriptions = (rows || []).map((r: any) => r.data_json?.description || r.data_json?.merchant || '').filter(Boolean);
-      issuer = await detectIssuerFromData(imp?.file_url || '', descriptions);
-      console.log('[set-import-issuer] auto-detected:', issuer);
-    } catch (err) {
-      console.error('[set-import-issuer] auto-detect failed:', err);
-      issuer = 'Unknown';
-    }
+  if (event.httpMethod === 'OPTIONS') {
+    return { statusCode: 204, headers: corsHeaders, body: '' };
   }
-
-  const { error } = await sb
-    .from('imports')
-    .update({ issuer, updated_at: new Date().toISOString() })
-    .eq('id', importId)
-    .eq('user_id', auth.userId);
-
-  if (error) {
-    console.error('[set-import-issuer] update failed:', error.message);
-    return { statusCode: 500, headers, body: JSON.stringify({ error: error.message }) };
-  }
-
-  return { statusCode: 200, headers, body: JSON.stringify({ success: true, issuer }) };
+  return jsonResponse(410, {
+    ok: false,
+    error: { code: 'ENDPOINT_RETIRED', message: 'This endpoint is no longer available.' },
+  });
 };

@@ -195,7 +195,8 @@ export const handler: Handler = async (event, context) => {
       text_length: textMetrics.length || 0,
       metadata: {
         parser: transactions.length > 0 ? (transactions[0]?.source_type === 'ocr_ai_fallback' ? 'ai_fallback' : 'normalizeOcrResult') : 'none',
-        detectedFormat: transactions.length > 0 ? 'BMO Everyday Banking' : 'unknown',
+        // Owner 2026-11-28: the institution or format is never assumed (this used to say BMO for any parse).
+        detectedFormat: 'unknown',
         timestamp: new Date().toISOString(),
         usedAiFallback: transactions.length > 0 && transactions.some(tx => (tx as any).source_type === 'ocr_ai_fallback'),
       },
