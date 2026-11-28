@@ -115,14 +115,14 @@ describe('wiring (static)', () => {
   it('both printed-total writes in normalize go through mergePrintedTotals', () => {
     expect(src).toMatch(/import \{ mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod \} from '\.\/_shared\/printedTotals\.js';/);
     // Step 6 adds the printed period beside the merged totals; the totals still go through mergePrintedTotals.
-    expect(src).toMatch(/const mergedSbdEarly: Record<string, unknown> = \{\s*\.\.\.mergePrintedTotals\(existingSbdEarly, bmoTotalsEarly\),/);
+    expect(src).toMatch(/const mergedSbdEarly: Record<string, unknown> = \{\s*\.\.\.mergePrintedTotals\(memBase\(existingSbdEarly\), bmoTotalsEarly\),/);
     // Batch 1: only PRINTED Vision totals are merged (classifyTotalsProvenance); the rest stay apart.
     expect(src).toMatch(/anyPrinted \? mergePrintedTotals\(existingSbd, visionTotals\) : existingSbd/);
     // The staged rows' amounts are passed, so a row-explained figure is never "printed" (P5 finding).
     expect(src).toMatch(/const provenance = classifyTotalsProvenance\(vs, guardedOcrInputText, primaryTxns\.map\(/);
     expect(src).not.toMatch(/statementTotals: visionTotals/);
     expect(src).not.toMatch(/\[totalsKey\]: bmoTotalsEarly/);
-    expect(src).toMatch(/recordRowsSource\(existingSbdRows, rowsSourceFromViaMethod\(viaMethod\)\)/);
+    expect(src).toMatch(/recordRowsSource\(memBase\(existingSbdRows\), rowsSourceFromViaMethod\(viaMethod\)\)/);
   });
   it('the extraction path is untouched: no Claude/Google model or prompt change in this fix', () => {
     const ocr = fs.readFileSync(path.resolve(__dirname, '../smart-import-ocr-background.ts'), 'utf8');

@@ -163,7 +163,8 @@ describe('normalize-transactions uses the detection', () => {
     const path = await import('path');
     const src = fs.readFileSync(path.join(__dirname, '../normalize-transactions.ts'), 'utf8');
     expect(src).toMatch(/const statementCurrency = detectStatementCurrency\(guardedOcrInputText\);/);
-    expect(src).toMatch(/const currencyPayload = \{ \.\.\.existingSbdCur, statementCurrency \};[\s\S]*statement_breakdown_json: currencyPayload/);
+    // Arch HQ: evidence keys come from normalize's memory (memBase), never from the read-back.
+    expect(src).toMatch(/const currencyPayload = \{ \.\.\.memBase\(existingSbdCur\), statementCurrency \};[\s\S]*statement_breakdown_json: currencyPayload/);
     expect(src).not.toMatch(/currency: 'CAD'/);
     expect(src).not.toMatch(/\|\| 'CAD',/);
   });

@@ -8,7 +8,8 @@
 -- signature hash equal this record. An older set then fails, because the authoritative run has moved on.
 --
 -- Access: RLS on with NO policies, and ALL privileges revoked from anon / authenticated / public, so a later
--- permissive policy cannot open it. Only the service role (server functions) reads and writes.
+-- permissive policy cannot open it. Only the service role (server functions) reads and writes, with exactly
+-- SELECT / INSERT / UPDATE / DELETE.
 -- Contents: identifiers and hashes only. No statement text, amounts or personal information.
 -- Lifetime: one row per document, removed with the document (ON DELETE CASCADE). It outlives the 72-hour
 -- original on purpose: a pending import's evidence still needs it after the file is gone.
@@ -45,6 +46,9 @@ end $$;
 revoke all on table public.document_evidence_runs from public;
 revoke all on table public.document_evidence_runs from anon;
 revoke all on table public.document_evidence_runs from authenticated;
+-- Supabase default privileges grant ALL at create; reset service_role to exactly s / i / u / d
+-- (no TRUNCATE / TRIGGER / REFERENCES), as Prime HQ's PG17 run found.
+revoke all on table public.document_evidence_runs from service_role;
 grant select, insert, update, delete on table public.document_evidence_runs to service_role;
 
 commit;
