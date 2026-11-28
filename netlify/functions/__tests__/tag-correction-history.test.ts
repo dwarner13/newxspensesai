@@ -297,6 +297,24 @@ describe('Undo a confirmed Tag change (Integrity revert_correction; signed, boun
     expect(c.json.conversation.receipt.reason).toBe('stale');
     expect(t(moved()[1]).category).toBe('Shopping');
   });
+  it('Prime HQ review: a voided or missing history record is never undone', async () => {
+    // A legacy change (before history-first) has no prev_source record → refused outright.
+    db.transactions.push(r('eeeeeeee-0000-4000-8000-00000000d0a1', 'Shopping', 'tag_chat'));
+    db.tag_activity_log = [{ id: 'old-1', user_id: ALICE, transaction_id: 'eeeeeeee-0000-4000-8000-00000000d0a1', change_source: 'bulk_move_category.row',
+      change_note: 'Before this change (receipt msg_legacy_0001); reversible', previous_category: 'Travel', new_category: 'Shopping' }];
+    expect((await undo('msg_legacy_0001', 'msg_rev_0020')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'nothing_to_undo' });
+    // A voided record (the change did not apply) is not in scope.
+    db.tag_activity_log.push({ id: 'v-1', user_id: ALICE, transaction_id: 'eeeeeeee-0000-4000-8000-00000000d0a1', change_source: 'bulk_move_category.row.void',
+      change_note: 'Before this change (receipt msg_void_0001; prev_source=ai); reversible', previous_category: 'Travel', new_category: 'Shopping' });
+    expect((await undo('msg_void_0001', 'msg_rev_0021')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'nothing_to_undo' });
+    // A record whose void failed (row never changed) does not match the row → kept, nothing undone.
+    db.transactions.push(r('eeeeeeee-0000-4000-8000-00000000d0a2', 'Travel', 'ai'));
+    db.tag_activity_log.push({ id: 'vf-1', user_id: ALICE, transaction_id: 'eeeeeeee-0000-4000-8000-00000000d0a2', change_source: 'bulk_move_category.row',
+      change_note: 'Before this change (receipt msg_vf_0001; prev_source=ai); reversible', previous_category: 'Travel', new_category: 'Shopping' });
+    const u = await undo('msg_vf_0001', 'msg_rev_0022');
+    expect(u.json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'nothing_to_undo' });
+    expect(t('eeeeeeee-0000-4000-8000-00000000d0a2')).toMatchObject({ category: 'Travel', category_source: 'ai' });
+  });
   it('an unknown or malformed receipt proposes nothing', async () => {
     expect((await undo('msg_nothing_here', 'msg_rev_0011')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'nothing_to_undo' });
     expect((await undo('bad receipt!', 'msg_rev_0012')).json.conversation.receipt).toMatchObject({ state: 'failed', reason: 'invalid_receipt' });
