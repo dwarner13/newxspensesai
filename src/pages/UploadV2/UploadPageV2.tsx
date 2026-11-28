@@ -14,6 +14,7 @@ import StatementProcessingOverlay, { StatementImportResult } from "@/components/
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
 import JSZip from "jszip";
 import { UploadPrivacyNotice } from "./UploadPrivacyNotice";
+import { blocksReupload, liveImport, type ImportForDuplicateCheck } from "./duplicateRelease";
 
 function buildStatementLabel(filename: string): string {
   const f = (filename || '').toLowerCase().replace(/[_\-]/g, ' ');
@@ -70,21 +71,31 @@ async function checkDuplicateHash(hash: string, userId: string): Promise<Duplica
     .eq("file_hash", hash)
     .neq("status", "rejected") // skip prior failures so they don't block retries
     .neq("status", "discarded") // deleted uploads release dedupe fingerprint
-    .limit(1);
+    .limit(10);
   if (!data || data.length === 0) return { isDuplicate: false };
 
-  const matched = data[0];
-  // Check for associated imports (fetch status for recovery classification)
-  const { data: imports } = await supabase
-    .from("imports")
-    .select("id, status")
-    .eq("document_id", matched.id)
-    .eq("user_id", userId)
-    .limit(1);
-  const hasImport = (imports && imports.length > 0) || false;
-  const importId = imports?.[0]?.id || null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const importStatus: string | null = (imports?.[0] as any)?.status || null;
+  // U-A: a document whose imports were ALL removed from History (soft-deleted) no longer blocks a
+  // re-upload of the same file; one with a live import, or none yet, still does (see duplicateRelease).
+  let matched: { id: string; status?: string | null } | null = null;
+  let imports: ImportForDuplicateCheck[] = [];
+  for (const doc of data) {
+    const { data: docImports } = await supabase
+      .from("imports")
+      .select("id, status, deleted_at")
+      .eq("document_id", doc.id)
+      .eq("user_id", userId);
+    if (blocksReupload(docImports as ImportForDuplicateCheck[] | null)) {
+      matched = doc;
+      imports = (docImports as ImportForDuplicateCheck[] | null) ?? [];
+      break;
+    }
+  }
+  if (!matched) return { isDuplicate: false };
+
+  const live = liveImport(imports);
+  const hasImport = live !== null;
+  const importId = live?.id || null;
+  const importStatus: string | null = live?.status || null;
 
   // Check for committed transactions
   const { count } = await supabase
