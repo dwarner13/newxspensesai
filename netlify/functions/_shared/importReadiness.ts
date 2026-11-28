@@ -9,6 +9,7 @@ import { decideReconciliation, type ReconciliationBasis } from './accountReconci
 import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from './statementPeriodCheck.js';
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
+import { readFlag } from '../../../src/shared/env-flags';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -318,6 +319,13 @@ export type ImportReadiness = {
   limitedApproval: 'limited' | 'customer_attested' | null;
   /** What the customer must confirm to approve (a sorted SET, inside the evaluationId). Empty when none. */
   requiredConfirmations: string[];
+  /**
+   * Whether approve-statement would accept this evaluation (the SAME approvalKindFor decision it uses), and when
+   * not, the code the card renders through holdSentence: 'same_source_test_only', 'limited_evidence_insufficient'
+   * or the hold's own code. The card shows Approve only when approvable === true.
+   */
+  approvable: boolean;
+  notApprovableReason: string | null;
 };
 
 /**
@@ -445,6 +453,11 @@ export function evaluateReadinessFromInputs(input: {
   // P4 (joint review 9.9): 'limited' means approvable WITH the customer's acknowledgement, nothing else.
   // A statement without printed totals is 'limited' only with the section 3 / C8 evidence; otherwise held.
   // Customer-typed balances are never evidence: held. Spreadsheets (customer_attested) are added in section 9.
+  // Owner (2026-11-28): same-source reconciliation is approvable ONLY in controlled testing (server flag, default
+  // OFF). Off → held 'same_source_test_only': never ready, so approve-statement and commit-import both refuse.
+  if (state === 'ready' && verification === 'same_source' && !readFlag('IMPORT_SAME_SOURCE_APPROVAL_TEST')) {
+    state = 'held'; held = { code: 'same_source_test_only', details: null }; evidence.held = held;
+  }
   let limitedApproval: ImportReadiness['limitedApproval'] = null;
   const requiredConfirmations: string[] = [];
   let limitedEvidence: LimitedEvidence | null = null;
@@ -468,10 +481,16 @@ export function evaluateReadinessFromInputs(input: {
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
   }));
-  return {
+  const result: ImportReadiness = {
     state, verification, reason, evidence, rowsFingerprint: fp, evaluationId, version: READINESS_VERSION,
-    limitedApproval, requiredConfirmations: confirmationSet(requiredConfirmations),
+    limitedApproval, requiredConfirmations: confirmationSet(requiredConfirmations), approvable: false, notApprovableReason: null,
   };
+  result.approvable = approvalKindFor(result) !== null;
+  result.notApprovableReason = result.approvable ? null
+    : held?.code === 'same_source_test_only' ? 'same_source_test_only'
+      : reason === 'no_statement_totals' ? 'limited_evidence_insufficient'
+        : held?.code ?? reason ?? 'not_approvable';
+  return result;
 }
 
 // ── Signed customer approval (design §8.3 / §8.10-2) ──────────────────────────────────────────────────
@@ -556,7 +575,10 @@ type Sb = { from: (table: string) => any };
 
 export type StagedFetch = { complete: boolean; truncated: boolean; rowsFetched: number };
 export type ReadinessInputs = {
-  importRow: { id: string; user_id: string; status: string | null; document_id: string | null; statement_breakdown_json: unknown };
+  importRow: {
+    id: string; user_id: string; status: string | null; document_id: string | null; statement_breakdown_json: unknown;
+    filename?: string | null; issuer?: string | null; created_at?: string | null;
+  };
   extractedData: unknown;
   /** The document's upload time (for the 72 h re-read window); optional for older callers. */
   documentCreatedAt?: string | null;
@@ -624,7 +646,7 @@ export async function stagedTotalsFor(rows: readonly StagedRow[], fetch: StagedF
 /** Reads the import, its document's extracted_data and its staged rows for this user. Fails closed. */
 export async function loadReadinessInputs(sb: Sb, importId: string, userId: string): Promise<{ ok: true; inputs: ReadinessInputs } | { ok: false; error: 'not_found' | 'read_failed' }> {
   const { data: imp, error: impErr } = await sb.from('imports')
-    .select('id, user_id, status, document_id, statement_breakdown_json')
+    .select('id, user_id, status, document_id, statement_breakdown_json, filename, issuer, created_at')
     .eq('id', importId).eq('user_id', userId).maybeSingle();
   if (impErr) return { ok: false, error: 'read_failed' };
   if (!imp) return { ok: false, error: 'not_found' };

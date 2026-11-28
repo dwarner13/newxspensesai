@@ -269,6 +269,8 @@ beforeEach(() => {
   paid.categorize.mockClear(); paid.openai.mockClear();
   process.env.INTERNAL_JOB_SIGNING_SECRET = SECRET;
   process.env.DEPLOY_URL = DEPLOY;
+  // Controlled-testing configuration (owner): same-source approval is allowed here; the OFF case is tested below.
+  process.env.IMPORT_SAME_SOURCE_APPROVAL_TEST = '1';
   process.env.SUPABASE_SERVICE_ROLE_KEY = SERVICE_KEY;
   delete process.env.CONTEXT;
   vi.stubGlobal('fetch', fakeFetch);
@@ -278,7 +280,7 @@ beforeEach(() => {
 afterEach(() => {
   logSpies.forEach((s) => s.mockRestore());
   vi.unstubAllGlobals();
-  for (const k of ['INTERNAL_JOB_SIGNING_SECRET', 'DEPLOY_URL', 'CONTEXT', 'URL']) delete process.env[k];
+  for (const k of ['INTERNAL_JOB_SIGNING_SECRET', 'DEPLOY_URL', 'CONTEXT', 'URL', 'IMPORT_SAME_SOURCE_APPROVAL_TEST']) delete process.env[k];
 });
 
 // ── commit-import ────────────────────────────────────────────────────────────
@@ -1008,6 +1010,56 @@ describe('shared import approval: one signed customer approval per statement (ow
       const kindSwap = { ...sign(['currency_confirmed', 'transactions_reviewed']), kind: 'customer_attested' };
       expect(readinessLib.approvalCheck(kindSwap, cur, ctx)).toMatchObject({ ok: false, code: 'approval_required' });
       expect(readinessLib.sameConfirmations(['a', 'a'], ['a'])).toBe(false); // duplicates are not a set match
+    });
+  });
+
+  // Owner (2026-11-28): same-source reconciliation is approvable only in controlled testing (server flag, default OFF).
+  describe('same-source approval: controlled testing only', () => {
+    const SAME = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
+    const setSame = async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(SAME)); await sealAsServer(IMP_A); };
+
+    it('flag OFF (default, any other value): held same_source_test_only, approvable false, approve AND commit refuse', async () => {
+      for (const v of [undefined, '', 'true', 'TRUE', '0', ' 1']) {
+        if (v === undefined) delete process.env.IMPORT_SAME_SOURCE_APPROVAL_TEST; else process.env.IMPORT_SAME_SOURCE_APPROVAL_TEST = v;
+        await setSame();
+        const c = await current();
+        expect(c.verification, String(v)).toBe('same_source');
+        expect(c).toMatchObject({ state: 'held', approvable: false, notApprovableReason: 'same_source_test_only' });
+        const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+        expect(a.statusCode, String(v)).toBe(409);
+        expect(a.json.error).toBe('not_approvable');
+      }
+      expect(db.transactions).toHaveLength(0);
+    });
+
+    it('approved while ON, flag turned OFF before commit → commit refuses (it re-checks), nothing inserted', async () => {
+      await setSame();
+      const c = await current();
+      expect(c).toMatchObject({ state: 'ready', approvable: true, notApprovableReason: null });
+      expect((await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint })).statusCode).toBe(200);
+      delete process.env.IMPORT_SAME_SOURCE_APPROVAL_TEST;
+      const r = await invoke(commit.handler, userA, { importId: IMP_A });
+      expect(r.statusCode).not.toBe(200);
+      expect(db.transactions).toHaveLength(0);
+    });
+
+    it('approvable === what approve-statement accepts, for every case (the card can never disagree with the server)', async () => {
+      const cases: Array<[string, () => Promise<void>, string | undefined]> = [
+        ['independent', async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); await sealAsServer(IMP_A); }, undefined],
+        ['same-source, flag on', setSame, '1'],
+        ['same-source, flag off', setSame, undefined],
+        ['no printed totals', async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = {}; await sealAsServer(IMP_A); }, undefined],
+        ['unsigned', async () => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY)); }, undefined],
+      ];
+      for (const [name, setup, flag] of cases) {
+        seed();
+        if (flag) process.env.IMPORT_SAME_SOURCE_APPROVAL_TEST = flag; else delete process.env.IMPORT_SAME_SOURCE_APPROVAL_TEST;
+        await setup();
+        const c = await current();
+        const a = await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+        expect(a.statusCode === 200, name).toBe(c.approvable);
+        if (!c.approvable) expect(c.notApprovableReason, name).toBeTruthy();
+      }
     });
   });
 

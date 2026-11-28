@@ -90,6 +90,10 @@ export function holdSentence(
       return make(code, `This statement can't be approved because it's on hold, so nothing was added to your account.`, 'none');
     case 'customer_attested_balances':
       return make(code, `Balances entered by hand can't confirm a statement on their own, ${HELD}`, 'none');
+    case 'same_source_test_only':
+      return make(code, "Byte checked this statement's totals against the transactions it read, but not against a separate reading yet, so it can't be added right now. It stays here, and nothing is added.", 'none');
+    case 'limited_evidence_insufficient':
+      return make(code, `This statement doesn't print totals, and Byte doesn't yet have enough other evidence to check it, ${HELD}`, 'none');
     case 'no_staged_rows':
       return make(code, `No transactions were read from this statement, ${HELD}`, 'upload_again');
     default:
@@ -102,5 +106,5 @@ export const HOLD_CODES = [
   'pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals',
   'rows_outside_period', 'page_coverage_unavailable', 'evidence_unverified', 'read_incomplete', 'coverage_unsigned',
   'coverage_check_unavailable', 'approval_check_unavailable', 'approval_stale', 'not_approvable',
-  'customer_attested_balances', 'no_staged_rows',
+  'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient',
 ] as const;
