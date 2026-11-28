@@ -13,8 +13,10 @@
  * - Page coverage, transaction-level matching and totals reconciliation are separate lines and
  *   never merged into one claim. Coverage never implies every transaction was found.
  * - Only an independent reconciliation may say the totals match the statement.
- * - The transaction-level line ("N of M transactions matched to a second reading") is produced only
- *   from served second-reading counts (E4); it is never filled from staged totals or row counts.
+ * - The transaction-level line ("N of M transactions matched against independent statement evidence",
+ *   owner 2026-11-28) is produced only from served E4 counts; it is never filled from staged totals or
+ *   row counts. A failed or unavailable check is stated honestly when it affects import readiness.
+ * - Currency says whether it was read from the statement or assumed (owner 2026-11-28).
  * - Hold-reason sentences are NOT here: they come from the server's code → sentence function
  *   (Attachments HQ).
  */
@@ -92,14 +94,42 @@ export function pagesReadLine(pages: { read: number | null; total: number | null
 }
 
 /**
- * "84 of 84 transactions matched to a second reading". Only from served second-reading counts (E4).
- * Returns null when they are not served, so the line is not rendered.
+ * "84 of 84 transactions matched against independent statement evidence" (owner 2026-11-28 wording
+ * for E4). Only from served E4 counts. Returns null when they are not served, so nothing renders.
  */
 export function secondReadingLine(secondReading: { matched: number; total: number } | null | undefined): string | null {
   if (!secondReading) return null;
   const { matched, total } = secondReading;
   if (!Number.isInteger(matched) || !Number.isInteger(total) || total <= 0 || matched < 0 || matched > total) return null;
-  return `${matched} of ${total} transaction${total === 1 ? '' : 's'} matched to a second reading`;
+  return `${matched} of ${total} transaction${total === 1 ? '' : 's'} matched against independent statement evidence`;
+}
+
+/** The served E4 result (importReadiness.evidence.transactionMatch). */
+export type TransactionMatchResult = { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' };
+
+/**
+ * The transaction-check line for any served E4 result, including a failed or unavailable check
+ * (owner 2026-11-28: explained honestly, never hidden when it affects import readiness).
+ */
+export function transactionCheckLine(m: TransactionMatchResult | null | undefined): string | null {
+  if (!m) return null;
+  if (m.current === 'unavailable') return "Byte couldn't check the transactions against independent statement evidence";
+  if (!Number.isInteger(m.rows) || m.rows <= 0 || !Number.isInteger(m.matched) || m.matched < 0 || m.matched > m.rows) return null;
+  const line = secondReadingLine({ matched: m.matched, total: m.rows });
+  if (m.current === 'pass' && m.matched === m.rows) return line;
+  return m.matched === m.rows ? line : `${line}; ${m.rows - m.matched} didn't match`;
+}
+
+const CURRENCY_NAMES: Readonly<Record<string, string>> = { CAD: 'Canadian dollars', USD: 'US dollars' };
+
+/** Currency, distinguishing what was read from the statement from what was assumed. */
+export function currencyLine(c: { code: string | null; basis: string | null } | null | undefined): string | null {
+  if (!c) return null;
+  const name = (code: string) => (CURRENCY_NAMES[code] ? `${CURRENCY_NAMES[code]} (${code})` : code);
+  if (c.basis === 'printed' && c.code) return `Currency: ${name(c.code)}, read from the statement`;
+  if (c.basis === 'assumed_default') return `Currency: assumed to be ${name(c.code || 'CAD')}; it isn't printed on the statement`;
+  if (c.basis === 'conflicting') return 'Currency: the statement shows more than one currency';
+  return null;
 }
 
 /** The period line from the server's periodCheck; an estimated window is never an exact check. */

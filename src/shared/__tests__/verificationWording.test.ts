@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   VERIFICATION_PHRASES, LIMITED_VERIFICATION, APPROVE_ACTION, VERIFICATION_FOOTER,
-  containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine,
+  containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine,
   type ServerReadinessState, type ServerVerification,
 } from '../verificationWording';
 
@@ -60,12 +60,24 @@ describe('verification wording (§16A + plan §4)', () => {
   });
 
   it('the transaction-level line comes only from served second-reading counts', () => {
-    expect(secondReadingLine({ matched: 84, total: 84 })).toBe('84 of 84 transactions matched to a second reading');
+    expect(secondReadingLine({ matched: 84, total: 84 })).toBe('84 of 84 transactions matched against independent statement evidence');
     expect(secondReadingLine(null)).toBeNull();
     expect(secondReadingLine(undefined)).toBeNull();
     expect(secondReadingLine({ matched: 90, total: 84 })).toBeNull();
   });
 
+  it('a failed or unavailable transaction check is stated honestly (owner 2026-11-28)', () => {
+    expect(transactionCheckLine({ rows: 84, matched: 84, current: 'pass' })).toBe('84 of 84 transactions matched against independent statement evidence');
+    expect(transactionCheckLine({ rows: 84, matched: 80, current: 'fail' })).toBe("80 of 84 transactions matched against independent statement evidence; 4 didn't match");
+    expect(transactionCheckLine({ rows: 84, matched: 0, current: 'unavailable' })).toBe("Byte couldn't check the transactions against independent statement evidence");
+    expect(transactionCheckLine(null)).toBeNull();
+  });
+  it('currency says whether it was read or assumed (owner 2026-11-28)', () => {
+    expect(currencyLine({ code: 'CAD', basis: 'printed' })).toBe('Currency: Canadian dollars (CAD), read from the statement');
+    expect(currencyLine({ code: 'CAD', basis: 'assumed_default' })).toBe("Currency: assumed to be Canadian dollars (CAD); it isn't printed on the statement");
+    expect(currencyLine({ code: null, basis: 'conflicting' })).toBe('Currency: the statement shows more than one currency');
+    expect(currencyLine(null)).toBeNull();
+  });
   it('an estimated period window is never an exact check', () => {
     expect(periodLine('passed (estimated window, not exact)')).toMatch(/not an exact period check/);
     expect(periodLine('unavailable (not a pass)')).toBeNull();

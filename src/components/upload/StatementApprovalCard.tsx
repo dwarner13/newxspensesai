@@ -19,7 +19,8 @@ import {
   MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
-  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
+  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine,
+  APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
 } from "@/shared/verificationWording";
 // Checkbox wording for the server's required confirmations (P4) is shared (Attachments HQ d51d44cd).
 // A code not listed there can't be confirmed on this card, so the card offers no Approve (fails closed).
@@ -199,10 +200,16 @@ export function StatementApprovalCard({
   const totals = displayableStagedTotals(readiness);
   const shownHold = held ? hold : null;
   const headline = verificationHeadline({ state: readiness.state, verification: readiness.verification });
+  // Owner 2026-11-28: a passed transaction check is shown on a ready statement; a failed or
+  // unavailable check is explained honestly whenever the statement isn't ready to approve.
+  const readyToApprove = readiness.state === "ready" && readiness.approvable === true;
   const evidenceLines = [
     pagesReadLine(readiness.evidence.pages),
-    secondReadingLine(displayableSecondReading(readiness)),
+    readyToApprove
+      ? secondReadingLine(displayableSecondReading(readiness))
+      : transactionCheckLine(readiness.evidence.transactionMatch ?? null),
     periodLine(readiness.evidence.periodCheck),
+    currencyLine(readiness.evidence.currency),
   ].filter((l): l is string => !!l);
   const stateText = imported ? CARD_TEXT.imported : held ? CARD_TEXT.held : CARD_TEXT.ready;
   const stateColor = imported ? TEAL : held ? T.amber : TEAL;

@@ -65,6 +65,13 @@ describe('approval card wording', () => {
     expect(displayableSecondReading(r(null))).toBeNull();
     expect(card).toMatch(/secondReadingLine\(displayableSecondReading\(readiness\)\)/);
   });
+  it('failed or unavailable transaction checks are explained when the statement is not ready (owner 2026-11-28)', () => {
+    expect(card).toMatch(/const readyToApprove = readiness\.state === "ready" && readiness\.approvable === true;/);
+    expect(card).toMatch(/: transactionCheckLine\(readiness\.evidence\.transactionMatch \?\? null\)/);
+  });
+  it('shows whether the currency was read from the statement or assumed', () => {
+    expect(card).toMatch(/currencyLine\(readiness\.evidence\.currency\)/);
+  });
   it('card titles come from the server', () => {
     expect(subtitleOf({ institution: 'RBC', accountLast4: '4821', period: { start: '2026-09-27', end: '2026-10-26' } }))
       .toBe('RBC ••4821 · Sep 27, 2026 – Oct 26, 2026');
