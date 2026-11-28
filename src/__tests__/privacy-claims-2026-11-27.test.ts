@@ -36,6 +36,21 @@ describe('upload privacy disclosure', () => {
   });
 });
 
+describe('Upload page', () => {
+  const up = read('src/pages/UploadV2/UploadPageV2.tsx');
+  it('shows the privacy disclosure', () => {
+    expect(up).toMatch(/import \{ UploadPrivacyNotice \} from "\.\/UploadPrivacyNotice";/);
+    expect(up).toMatch(/<UploadPrivacyNotice \/>/);
+  });
+  it('has no SECURED badge', () => {
+    expect(up).not.toMatch(/>SECURED</);
+  });
+  it('does not call the stuck-upload removal a deletion', () => {
+    expect(up).not.toMatch(/Delete & Re-upload|Deleting old upload/);
+    expect(up).toMatch(/Remove this upload and try again/);
+  });
+});
+
 const LIVE = [
   'index.html',
   'src/pages/AuthV2/LoginPageV2.tsx',

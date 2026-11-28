@@ -13,6 +13,7 @@ import { AgentFloatingBubble } from "@/components/ui/AgentFloatingBubble";
 import StatementProcessingOverlay, { StatementImportResult } from "@/components/upload/StatementProcessingOverlay";
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
 import JSZip from "jszip";
+import { UploadPrivacyNotice } from "./UploadPrivacyNotice";
 
 function buildStatementLabel(filename: string): string {
   const f = (filename || '').toLowerCase().replace(/[_\-]/g, ' ');
@@ -867,7 +868,7 @@ export default function UploadPageV2() {
       setHistoryRefreshKey(k => k + 1);
     } catch (err: unknown) {
       updateItem(queueItemId, { status: "failed", error: err instanceof Error ? err.message : "Resume failed" });
-      toast.error('Resume failed — try Delete & Re-upload');
+      toast.error('Resume failed — try Remove this upload and try again');
     } finally {
       setRecoveryDialog(null);
       setRecoveryBusy(false);
@@ -878,7 +879,7 @@ export default function UploadPageV2() {
   const handleDeleteAndReupload = useCallback(async () => {
     if (!recoveryDialog || !userId || recoveryBusy) return;
     setRecoveryBusy(true);
-    setRecoveryStep('Deleting old upload\u2026');
+    setRecoveryStep('Removing this upload\u2026');
     const { orphanedDocId, queueItemId } = recoveryDialog;
     try {
       const authToken = session?.access_token;
@@ -888,7 +889,7 @@ export default function UploadPageV2() {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ uploadId: orphanedDocId }),
       });
-      if (!delRes.ok) throw new Error(`Delete failed: ${await delRes.text()}`);
+      if (!delRes.ok) throw new Error(`Couldn't remove this upload: ${await delRes.text()}`);
       setRecoveryStep('Starting fresh import\u2026');
       updateItem(queueItemId, { status: "queued", error: undefined });
       processingRef.current = false;
@@ -900,7 +901,7 @@ export default function UploadPageV2() {
         setRecoveryStep(null);
       }, 100);
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Delete failed');
+      toast.error(err instanceof Error ? err.message : "Couldn't remove this upload");
       setRecoveryBusy(false);
       setRecoveryStep(null);
     }
@@ -973,7 +974,7 @@ export default function UploadPageV2() {
                   cursor: recoveryBusy ? 'not-allowed' : 'pointer', opacity: recoveryBusy && !recoveryStep ? 0.5 : 1,
                 }}
               >
-                {recoveryStep || 'Delete & Re-upload'}
+                {recoveryStep || 'Remove this upload and try again'}
               </button>
               <button
                 onClick={() => { if (!recoveryBusy) setRecoveryDialog(null); }}
@@ -1053,6 +1054,7 @@ export default function UploadPageV2() {
               Tip: <kbd style={{ padding: "1px 6px", borderRadius: 4, background: T.surface, border: `1px solid ${T.border}`, fontFamily: "inherit", fontSize: 10 }}>Ctrl+V</kbd> to paste a screenshot or copied file
             </div>
           </div>
+          <UploadPrivacyNotice />
           <input ref={fileRef} type="file" accept={ACCEPT} multiple style={{ display: "none" }}
             onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
           <input ref={cameraRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }}
@@ -1388,7 +1390,6 @@ export default function UploadPageV2() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 18, fontWeight: 800, color: tok.text, letterSpacing: -0.3 }}>Byte</span>
                       <span style={{ fontSize: 12, color: tok.textMuted, fontWeight: 500 }}>Upload Assistant</span>
-                      <span style={{ fontSize: 8.5, fontWeight: 800, padding: '2px 7px', borderRadius: 6, background: `${tok.green}18`, border: `1px solid ${tok.green}35`, color: tok.green, letterSpacing: '0.08em' }}>SECURED</span>
                     </div>
                     <div style={{ fontSize: 11, color: active ? tok.green : tok.textMuted, marginTop: 3, fontWeight: 600 }}>{statusLine}</div>
                   </div>
