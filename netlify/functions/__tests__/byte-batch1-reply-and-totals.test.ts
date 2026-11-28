@@ -91,35 +91,54 @@ describe('printed versus calculated totals', () => {
 
   it('an OCR misread of the thousands comma as ";" still counts (live benchmark: "Total debits : 1;070.12")', () => {
     const ocrTail = ['153.52', '7,706.08', 'Total debits', ': 1;070.12', 'Total credits', 'CLOSING BALANCE', '1,176.20', '7,706.08'].join('\n');
-    const p = classifyTotalsProvenance({ totalDeducted: 1070.12, totalAdded: 1176.2 }, ocrTail);
+    const p = classifyTotalsProvenance({ totalDeducted: 1070.12, totalAdded: 1176.2 }, ocrTail, [-153.52]);
     expect(p.fields).toMatchObject({ totalDeducted: 'printed', totalAdded: 'printed' });
   });
 
   it('a figure on the statement is printed; a figure the model computed is not', () => {
-    const p = classifyTotalsProvenance({ totalDeducted: 18.51, totalAdded: 0, openingBalance: 900, closingBalance: 881.49 }, TEXT);
-    // 18.51 appears only as a transaction amount, not as a total, but it is in the text. That
-    // coincidence can only make a check stricter (rows must still sum to it), never pass wrong rows.
-    expect(p.fields).toEqual({ totalDeducted: 'printed', totalAdded: 'not_in_text', openingBalance: 'printed', closingBalance: 'printed' });
-    expect(p.printed).toEqual({ totalDeducted: 18.51, openingBalance: 900, closingBalance: 881.49 });
-    expect(p.calculatedOrUnconfirmed).toEqual({ totalAdded: 0 });
+    const p = classifyTotalsProvenance({ totalDeducted: 18.51, totalAdded: 0, openingBalance: 900, closingBalance: 881.49 }, TEXT, [-18.51]);
+    // 18.51 appears ONCE, as the single row's own amount: a calculated single-row "total" (P5 finding).
+    // Not printed. The balances are printed (but the gate does not use balances as evidence).
+    expect(p.fields).toEqual({ totalDeducted: 'not_in_text', totalAdded: 'not_in_text', openingBalance: 'printed', closingBalance: 'printed' });
+    expect(p.printed).toEqual({ openingBalance: 900, closingBalance: 881.49 });
+    expect(p.calculatedOrUnconfirmed).toEqual({ totalDeducted: 18.51, totalAdded: 0 });
+  });
+
+  // Prime HQ P5 finding (2026-11-28): no totals printed, 2 deposits, Vision reads 1 and calculates
+  // totalAdded = that deposit. It must NOT count as printed (that would reconcile a missing row).
+  const TWO_DEPOSITS = ['Everyday Chequing', '2026-03-01 PAYROLL DEPOSIT 398.68 1,298.68', '2026-03-15 PAYROLL DEPOSIT 412.10 1,710.78', '2026-03-20 POS CAFE 18.51 1,692.27'].join('\n');
+  it('a one-row direction with no printed total → not printed (a missed deposit cannot reconcile)', () => {
+    const p = classifyTotalsProvenance({ totalDeducted: 18.51, totalAdded: 398.68 }, TWO_DEPOSITS, [398.68, -18.51]);
+    expect(p.fields).toMatchObject({ totalDeducted: 'not_in_text', totalAdded: 'not_in_text' });
+    expect(p.printed).toEqual({});
+  });
+  it('the same statement WITH printed total lines → printed', () => {
+    const withTotals = [TWO_DEPOSITS, 'Total deposits 810.78', 'Total withdrawals 18.51'].join('\n');
+    const p = classifyTotalsProvenance({ totalDeducted: 18.51, totalAdded: 810.78 }, withTotals, [398.68, 412.1, -18.51]);
+    expect(p.fields).toMatchObject({ totalDeducted: 'printed', totalAdded: 'printed' });
+  });
+  it('a single-row total is printed only when the text has the figure once MORE than the rows explain', () => {
+    expect(classifyTotalsProvenance({ totalAdded: 50 }, 'DEP 50.00', [50]).fields.totalAdded).toBe('not_in_text');
+    expect(classifyTotalsProvenance({ totalAdded: 50 }, ['DEP 50.00', 'Total deposits 50.00'].join('\n'), [50]).fields.totalAdded).toBe('printed');
+    expect(classifyTotalsProvenance({ totalAdded: 50 }, ['DEP 50.00', 'DEP 50.00', 'Total 100.00'].join('\n'), [50, 50]).fields.totalAdded).toBe('not_in_text');
   });
 
   it('the benchmark case: every total calculated by the model, none printed → nothing counts as printed', () => {
     const noTotalsText = 'Everyday Chequing\n2026-03-01 PAYROLL DEPOSIT ACME LTD 398.68 1,298.68\n2026-03-02 POS BLUEFIN FUEL 68.24 1,230.44';
-    const p = classifyTotalsProvenance({ totalDeducted: 1077.14, totalAdded: 1487.5, openingBalance: 900, closingBalance: 1310.36 }, noTotalsText);
+    const p = classifyTotalsProvenance({ totalDeducted: 1077.14, totalAdded: 1487.5, openingBalance: 900, closingBalance: 1310.36 }, noTotalsText, [398.68, -68.24]);
     expect(p.printed).toEqual({});
     expect(Object.values(p.fields).every((f) => f === 'not_in_text')).toBe(true);
   });
 
   it('no statement text → fails closed (nothing can be shown to be printed)', () => {
-    const p = classifyTotalsProvenance({ totalDeducted: 10, totalAdded: 20 }, '');
+    const p = classifyTotalsProvenance({ totalDeducted: 10, totalAdded: 20 }, '', []);
     expect(p.printed).toEqual({});
     expect(p.fields.totalDeducted).toBe('no_text');
     expect(p.textAvailable).toBe(false);
   });
 
   it('missing numbers are "absent", not zero', () => {
-    const p = classifyTotalsProvenance({ totalDeducted: null }, TEXT);
+    const p = classifyTotalsProvenance({ totalDeducted: null }, TEXT, [-18.51]);
     expect(p.fields.totalDeducted).toBe('absent');
     expect(p.printed.totalDeducted).toBeUndefined();
   });

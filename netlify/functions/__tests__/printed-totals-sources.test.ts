@@ -117,7 +117,8 @@ describe('wiring (static)', () => {
     expect(src).toMatch(/const mergedSbdEarly = mergePrintedTotals\(existingSbdEarly, bmoTotalsEarly\);/);
     // Batch 1: only PRINTED Vision totals are merged (classifyTotalsProvenance); the rest stay apart.
     expect(src).toMatch(/anyPrinted \? mergePrintedTotals\(existingSbd, visionTotals\) : existingSbd/);
-    expect(src).toMatch(/const provenance = classifyTotalsProvenance\(vs, guardedOcrInputText\);/);
+    // The staged rows' amounts are passed, so a row-explained figure is never "printed" (P5 finding).
+    expect(src).toMatch(/const provenance = classifyTotalsProvenance\(vs, guardedOcrInputText, primaryTxns\.map\(/);
     expect(src).not.toMatch(/statementTotals: visionTotals/);
     expect(src).not.toMatch(/\[totalsKey\]: bmoTotalsEarly/);
     expect(src).toMatch(/recordRowsSource\(existingSbdRows, rowsSourceFromViaMethod\(viaMethod\)\)/);

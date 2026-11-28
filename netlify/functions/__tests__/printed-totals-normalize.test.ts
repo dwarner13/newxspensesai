@@ -29,6 +29,9 @@ const OCR_TEXT = [
   '900.00',
   'Closing totals 300.00 200.00',
   'Date Description Amount',
+  // The rows are printed too, as on any real statement (the row-explained rule counts them).
+  '2031-03-05 Synthetic Grocer 300.00',
+  '2031-03-15 Synthetic Payroll 200.00',
 ].join('\n');
 
 function visionExtraction(totalDeducted: number, totalAdded: number) {
