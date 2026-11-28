@@ -257,14 +257,7 @@ async function handleSpreadsheetUpload(file: File, userId: string, authToken?: s
     }).catch(err => {
       console.error('[UploadV2] tag-categorize-committed error', err);
     });
-
-    // Tag the import with detected issuer - non-blocking
-    const issuer = detectIssuer(file.name);
-    fetch('/.netlify/functions/set-import-issuer', {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({ importId: data.import_id }),
-    }).catch(err => console.warn('set-import-issuer failed (non-blocking):', err));
+    // set-import-issuer is retired (410, Attachments HQ ba746a78, owner GO); its result was never used.
   }
 
   return data;
