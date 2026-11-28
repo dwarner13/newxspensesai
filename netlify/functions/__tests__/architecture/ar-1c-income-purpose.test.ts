@@ -126,4 +126,36 @@ describe('AR-1c before/after comparison (synthetic; totals and counts only)', ()
     expect(after.unconfirmed_inflow).toEqual({ cents: (200 + 150 + 50 + 40 + 30 + 450) * 100, count: 6 });
     expect(after.transfer_in.cents).toBe(before.transfer_in.cents);
   });
+
+  it('owner check: Deposits, Net Cash Flow and the internal-movement net are unchanged over 2,000 random rows', () => {
+    // deterministic pseudo-random rows over every category family, both directions, all sign quirks
+    let seed = 20261128;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const cats = [null, '', 'Uncategorized', 'Other', 'Needs Review', 'Salary', 'Payroll', 'Income', 'Business Income', 'Interest',
+      'Cashback', 'E-Transfer', 'Deposit', "Mom's Rent Share", 'Groceries', 'Shopping', 'Food & Dining', 'Transfers',
+      'Debt Payments', 'Savings', 'Investments', 'Bank Fees', 'Utilities'];
+    const subs = [null, 'E-Transfer', 'Car Loan', 'TFSA', 'ATM Withdrawal', 'Mortgage', null, null];
+    const rows = Array.from({ length: 2000 }, (_, i) => ({
+      date: `2026-10-${String(1 + (i % 28)).padStart(2, '0')}`,
+      type: rnd() < 0.5 ? 'income' : 'expense',
+      amount: Math.round((rnd() * 4000 - 200) * 100) / 100,
+      category: cats[Math.floor(rnd() * cats.length)],
+      subcategory: subs[Math.floor(rnd() * subs.length)],
+    }));
+    const after = buildPeriodAggregate(rows, { fetch: { complete: true, truncated: false, rowsFetched: rows.length } }).cents;
+    // BEFORE: the same aggregate with the legacy inflow rule (outflow rules are unchanged by AR-1c)
+    let inBefore = 0; let incomeRefundBefore = 0;
+    for (const r of rows) {
+      const c = classifyCashFlow(r);
+      if (c.direction !== 'inflow' || c.amountCents === null) continue;
+      inBefore += c.amountCents;
+      const p = legacyInflowPurpose(r.category, r.subcategory);
+      if (p === 'income' || p === 'refund') incomeRefundBefore += c.amountCents;
+    }
+    const outflowNetPart = after.spending + after.debtPayments + after.otherNonSpend + after.classificationConflict;
+    expect(after.totalInflow).toBe(inBefore);                                        // Deposits unchanged
+    expect(after.rawNetCashMovement).toBe(inBefore - after.totalOutflow);            // Net Cash Flow unchanged
+    expect(after.netExcludingInternalMovements).toBe(incomeRefundBefore - outflowNetPart); // internal-movement net unchanged
+    expect(after.unconfirmedInflow).toBeGreaterThan(0);
+  });
 });
