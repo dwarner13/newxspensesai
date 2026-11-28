@@ -5,9 +5,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { CARD_TEXT, CONFIRMATION_LABELS, subtitleOf } from '../StatementApprovalCard';
+import { CARD_TEXT, subtitleOf } from '../StatementApprovalCard';
 import { containsBannedVerificationWord } from '@/shared/verificationWording';
-import { holdSentence, HOLD_CODES, HOLD_ACTION_LABELS } from '@/shared/importHoldSentences';
+import { holdSentence, HOLD_CODES, HOLD_ACTION_LABELS, CONFIRMATION_LABELS } from '@/shared/importHoldSentences';
+import { displayableSecondReading } from '@/lib/importApproval';
 import { rereadStatement } from '@/lib/importApproval';
 
 const card = fs.readFileSync(path.resolve(__dirname, '../StatementApprovalCard.tsx'), 'utf8');
@@ -50,6 +51,19 @@ describe('approval card wording', () => {
   });
   it('an unknown confirmation code means no Approve (fails closed)', () => {
     expect(card).toMatch(/const confirmable = required\.every\(c => CONFIRMATION_LABELS\[c\]\);/);
+  });
+  it('uses the shared confirmation labels, not its own copy', () => {
+    expect(card).toMatch(/import \{ holdSentence, HOLD_ACTION_LABELS, CONFIRMATION_LABELS \} from "@\/shared\/importHoldSentences";/);
+    expect(card).not.toMatch(/export const CONFIRMATION_LABELS/);
+  });
+  it('the transaction-level line only for a passed E4 where every row matched', () => {
+    const r = (m: unknown) => ({ evidence: { transactionMatch: m } }) as never;
+    expect(displayableSecondReading(r({ rows: 84, matched: 84, current: 'pass' }))).toEqual({ matched: 84, total: 84 });
+    expect(displayableSecondReading(r({ rows: 84, matched: 80, current: 'pass' }))).toBeNull();
+    expect(displayableSecondReading(r({ rows: 84, matched: 84, current: 'fail' }))).toBeNull();
+    expect(displayableSecondReading(r({ rows: 84, matched: 84, current: 'unavailable' }))).toBeNull();
+    expect(displayableSecondReading(r(null))).toBeNull();
+    expect(card).toMatch(/secondReadingLine\(displayableSecondReading\(readiness\)\)/);
   });
   it('card titles come from the server', () => {
     expect(subtitleOf({ institution: 'RBC', accountLast4: '4821', period: { start: '2026-09-27', end: '2026-10-26' } }))

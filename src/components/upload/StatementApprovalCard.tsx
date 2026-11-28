@@ -15,22 +15,15 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { formatMoney } from "@/components/finance/FinancialState";
 import {
-  approveStatement, commitApproved, displayableStagedTotals, getReadiness, rereadStatement, tagFinished, tagFollowUp,
+  approveStatement, commitApproved, displayableSecondReading, displayableStagedTotals, getReadiness, rereadStatement, tagFinished, tagFollowUp,
   MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
   verificationHeadline, pagesReadLine, secondReadingLine, periodLine, APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
 } from "@/shared/verificationWording";
-import { holdSentence, HOLD_ACTION_LABELS } from "@/shared/importHoldSentences";
-
-/**
- * Checkbox wording for the server's required confirmations (P4). A code not listed here can't be
- * confirmed on this card, so the card offers no Approve for it (fails closed).
- */
-export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
-  transactions_reviewed: LIMITED_VERIFICATION.acknowledgement,
-  currency_confirmed: "These amounts are in Canadian dollars (CAD)",
-};
+// Checkbox wording for the server's required confirmations (P4) is shared (Attachments HQ d51d44cd).
+// A code not listed there can't be confirmed on this card, so the card offers no Approve (fails closed).
+import { holdSentence, HOLD_ACTION_LABELS, CONFIRMATION_LABELS } from "@/shared/importHoldSentences";
 
 const TEAL = "#2dd4bf";
 const T = { surface: "#0f1729", surface2: "#0b1424", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd", amber: "#fbbf24", red: "#f87171", in: "#34d399", out: "#f8a4a4" };
@@ -208,7 +201,7 @@ export function StatementApprovalCard({
   const headline = verificationHeadline({ state: readiness.state, verification: readiness.verification });
   const evidenceLines = [
     pagesReadLine(readiness.evidence.pages),
-    secondReadingLine(readiness.evidence.secondReading ?? null),
+    secondReadingLine(displayableSecondReading(readiness)),
     periodLine(readiness.evidence.periodCheck),
   ].filter((l): l is string => !!l);
   const stateText = imported ? CARD_TEXT.imported : held ? CARD_TEXT.held : CARD_TEXT.ready;

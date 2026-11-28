@@ -39,8 +39,8 @@ export interface ImportReadiness {
     currency: { code: string | null; basis: string | null };
     held: { code: string; details: unknown } | null;
     stagedTotals: unknown;
-    /** E4, once served. */
-    secondReading?: { matched: number; total: number } | null;
+    /** E4 (Attachments HQ d51d44cd): one-to-one transaction matching against an independent reading. */
+    transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' } | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -223,6 +223,16 @@ export async function rereadStatement(importId: string, token: string): Promise<
     if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
     return { kind: 'error', code: String(b.error || res.status) };
   } catch { return { kind: 'unavailable', retryable: true }; }
+}
+
+/**
+ * The served E4 counts for the transaction-level line, only when the server's check passed and every
+ * row matched (Attachments HQ: show nothing otherwise until the policy question is settled).
+ */
+export function displayableSecondReading(r: ImportReadiness | null | undefined): { matched: number; total: number } | null {
+  const m = r?.evidence.transactionMatch;
+  if (!m || m.current !== 'pass' || !Number.isInteger(m.rows) || m.rows <= 0 || m.matched !== m.rows) return null;
+  return { matched: m.matched, total: m.rows };
 }
 
 /** Tag is done only when the server recorded 'finished'. */
