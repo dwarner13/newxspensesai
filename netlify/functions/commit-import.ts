@@ -1372,7 +1372,7 @@ export const handler: Handler = async (event, context) => {
         return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'read_incomplete', importId, readiness }) };
       }
       const LEGACY_GATE_HOLDS = new Set(['pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals', 'rows_outside_period', 'invalid_statement_totals', 'sbd_read_failed', 'no_staged_rows']);
-      if (readiness.state !== 'ready' && readiness.reason !== 'evidence_unverified' && !LEGACY_GATE_HOLDS.has(readiness.reason) && readiness.evidence.held?.code !== 'no_statement_totals') {
+      if (readiness.state !== 'ready' && !(readiness.state === 'limited' && readiness.approvable) && readiness.reason !== 'evidence_unverified' && !LEGACY_GATE_HOLDS.has(readiness.reason) && readiness.evidence.held?.code !== 'no_statement_totals') {
         console.warn('[CommitImport][Approval] HELD — not approvable', { importId, code: readiness.evidence.held?.code });
         return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: readiness.evidence.held?.code || 'not_approvable', importId, status: 'parsed_unreconciled', readiness }) };
       }

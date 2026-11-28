@@ -308,7 +308,7 @@ export type ImportReadiness = {
     /** For a statement without printed totals: the section 3 evidence (E1-E4) and whether it suffices. */
     limitedEvidence?: LimitedEvidence | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
-    transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' } | null;
+    transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' | 'missing' } | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -351,13 +351,14 @@ export type LimitedEvidence = {
   sufficient: boolean;
 };
 const E1_TOLERANCE = 0.05;
-export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; stagedRows: readonly StagedRow[]; coverageComplete: boolean }): LimitedEvidence {
+export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; stagedRows: readonly StagedRow[]; coverageComplete: boolean; textIndependent?: boolean }): LimitedEvidence {
   const src = ((input.sbd.printedTotalsSources || {}) as Record<string, Record<string, unknown> | undefined>).ocr_text;
   const rowsSource = (input.sbd.printedTotalsCheck as { rowsSource?: unknown } | undefined)?.rowsSource;
   let e1: LimitedEvidence['e1'] = 'unavailable';
   const open = Number(src?.openingBalance);
   const close = Number(src?.closingBalance);
-  const independent = Boolean(src) && rowsSource === 'claude_vision' && src?.source !== 'claude_vision';
+  // The text must itself be a non-model channel (Arch HQ): a model transcription is never independent.
+  const independent = input.textIndependent === true && Boolean(src) && rowsSource === 'claude_vision' && src?.source !== 'claude_vision';
   if (independent && src?.openingBalance != null && src?.closingBalance != null && Number.isFinite(open) && Number.isFinite(close)) {
     let out = 0;
     let inn = 0;
@@ -372,7 +373,10 @@ export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; 
   // E2 (running-balance reader) is not built → unavailable, never a pass. E4: the sealed one-to-one match,
   // re-checked against the CURRENT staged rows (an edited row loses its match).
   const e2: LimitedEvidence['e2'] = 'unavailable';
-  const e4: LimitedEvidence['e4'] = transactionMatchHolds(input.sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow));
+  const e4raw = input.textIndependent === true
+    ? transactionMatchHolds(input.sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow))
+    : 'unavailable';
+  const e4: LimitedEvidence['e4'] = e4raw === 'missing' ? 'unavailable' : e4raw;
   const sufficient = input.coverageComplete && e1 === 'pass' && (e2 === 'pass' || e4 === 'pass');
   return { e3: input.coverageComplete, e1, e2, e4, sufficient };
 }
@@ -419,6 +423,11 @@ export function evaluateReadinessFromInputs(input: {
   // Owner decision 3 (option B): only server-signed evidence, bound to these rows and rules, is used.
   const seal = sealStatus({ importId: input.importId, userId: input.userId, documentId: input.documentId, sbd: input.sbd, extractedData: input.extractedData, stagedRows: input.stagedRows });
   const coverage = seal === 'ok' ? pageCoverageHold(input.extractedData) : null;
+  // The signed text channel (Arch HQ): only non-model OCR / embedded text is independent evidence.
+  const textIndependent = seal === 'ok' && independentTextChannel(input.documentId, input.userId, input.extractedData) !== null;
+  const textChannel = (input.extractedData as { docSeal?: { textChannel?: unknown } } | null | undefined)?.docSeal?.textChannel ?? null;
+  let e4Status: 'pass' | 'fail' | 'unavailable' | 'missing' | null = null;
+  let unavailableLimited = false;
   const currency = seal !== 'ok' || coverage ? null : currencyHold(cur);
   const readIncomplete = input.stagedFetch ? !(input.stagedFetch.complete && !input.stagedFetch.truncated) : false;
   if (seal !== 'ok') {
@@ -449,6 +458,25 @@ export function evaluateReadinessFromInputs(input: {
     } else if (!gate.gated) state = 'ready';
     else if (gate.verification === 'limited') { state = 'limited'; held = { code: gate.reason, details: null }; }
     else { state = 'held'; held = { code: gate.reason, details: gate.details ?? null }; }
+    // Arch HQ: printed totals read from a MODEL transcription are not an independent reading.
+    if (verification === 'independent' && !textIndependent) verification = 'same_source';
+    // Owner decision (E4 AND E5): full verification requires E4. A failed match holds; unavailable independent
+    // transaction evidence never counts as a pass (held as well).
+    if (state === 'ready') {
+      e4Status = textIndependent ? transactionMatchHolds(sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable';
+      if (e4Status === 'fail') { state = 'held'; held = { code: 'rows_not_found_in_statement_text', details: null }; }
+      else if (e4Status === 'missing') { state = 'held'; held = { code: 'transaction_check_not_recorded', details: null }; }
+      else if (e4Status === 'unavailable') {
+        // Owner decision "INDEPENDENT EVIDENCE": LIMITED (never ready / verified) ONLY with independently
+        // reconciled printed totals (the signed non-model text channel), complete coverage, no known transaction
+        // discrepancy (no E4 fail, no period hold) and every other safeguard passed — all of which a 'ready'
+        // gate decision already means — plus two separate customer confirmations (below). Otherwise held.
+        if (verification === 'independent' && textIndependent && Boolean(cov) && !coverage) {
+          state = 'limited'; reason = 'transaction_check_unavailable'; held = { code: 'transaction_check_unavailable', details: null };
+          unavailableLimited = true;
+        } else { state = 'held'; held = { code: 'transaction_check_unavailable', details: null }; }
+      }
+    }
   }
   const evidence = { ...base, decidedBy, method, periodCheck, held, stagedTotals: input.stagedTotals ?? null };
   // The evaluation id covers the rules version, the rows and everything the decision read, AND the exact OCR
@@ -466,8 +494,12 @@ export function evaluateReadinessFromInputs(input: {
   const requiredConfirmations: string[] = [];
   let limitedEvidence: LimitedEvidence | null = null;
   if (state === 'limited') {
-    if (reason === 'no_statement_totals') {
-      limitedEvidence = statementLimitedEvidence({ sbd, stagedRows: input.stagedRows, coverageComplete: Boolean(cov) && !coverage });
+    if (unavailableLimited) {
+      limitedApproval = 'limited';
+      requiredConfirmations.push('transactions_reviewed', 'limited_verification_confirmed');
+      if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed');
+    } else if (reason === 'no_statement_totals') {
+      limitedEvidence = statementLimitedEvidence({ sbd, stagedRows: input.stagedRows, coverageComplete: Boolean(cov) && !coverage, textIndependent });
       if (limitedEvidence.sufficient) {
         limitedApproval = 'limited';
         requiredConfirmations.push('transactions_reviewed');
@@ -480,12 +512,12 @@ export function evaluateReadinessFromInputs(input: {
   {
     const tm = sbd.transactionMatch as { rows?: unknown; matched?: unknown } | undefined;
     evidence.transactionMatch = tm && seal === 'ok'
-      ? { rows: Number(tm.rows) || 0, matched: Number(tm.matched) || 0, current: transactionMatchHolds(tm, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) }
+      ? { rows: Number(tm.rows) || 0, matched: Number(tm.matched) || 0, current: textIndependent ? transactionMatchHolds(tm, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable' as const }
       : null;
   }
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
-    la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence,
+    la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence, e4: e4Status, tc: textChannel,
     run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
@@ -718,16 +750,36 @@ function documentSealKey(): Buffer | null {
  * import evidence + import seal) reinstates an earlier genuine server state; the gate still re-checks the
  * current rows against it and the customer's approval binds the current evaluation.
  */
-export type DocumentSeal = { textHash: string; runId: string | null; sig: string };
-const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null) =>
-  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null });
+export type DocumentSeal = { textHash: string; runId: string | null; textChannel?: string | null; sig: string };
+const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null, textChannel: string | null) =>
+  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null, t: textChannel ?? null });
+
+/**
+ * Arch HQ (E4 review, REQUIRED): the channel that PRODUCED the stored text. Only non-model OCR / embedded text is
+ * independent of the AI row extractor (E1, E4, 'independent' totals). Any model transcription (the Claude PDF
+ * fallback, OpenAI vision text, or text mixed from them) is never independent. Unknown → not independent.
+ */
+export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'tesseract']);
+export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
+  const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];
+  if (engines.some((e) => /openai|claude|anthropic|gpt/i.test(e))) return 'openai_vision_text';
+  switch (String(provider ?? '')) {
+    case 'vision': return 'google_vision_ocr';
+    case 'embedded_pdf_parse': return 'embedded_pdf_text';
+    case 'ocrspace': return 'ocrspace_ocr';
+    case 'openai_vision': return 'openai_vision_text';
+    default: return null;
+  }
+}
 
 /** Signed by the OCR worker when it stores the text and page coverage; null without the secret. */
-export function signDocumentEvidence(documentId: string, userId: string, text: string, pageCoverage: unknown, runId: string | null = null): DocumentSeal | null {
+export function signDocumentEvidence(
+  documentId: string, userId: string, text: string, pageCoverage: unknown, runId: string | null = null, textChannel: string | null = null,
+): DocumentSeal | null {
   const key = documentSealKey();
   if (!key) return null;
   const textHash = sha256(String(text ?? ''));
-  return { textHash, runId: runId ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null)) };
+  return { textHash, runId: runId ?? null, textChannel: textChannel ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null, textChannel ?? null)) };
 }
 
 // ── Authoritative reading run (plan 8.14; migration 20261128_document_evidence_runs) ───────────────────────
@@ -833,7 +885,8 @@ export function documentSealValid(documentId: string | null | undefined, userId:
   const ed = (extractedData || {}) as { pageCoverage?: unknown; docSeal?: Partial<DocumentSeal> } & Record<symbol, unknown>;
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
-  if (!eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage, typeof seal.runId === 'string' ? seal.runId : null)))) return false;
+  if (!eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage,
+    typeof seal.runId === 'string' ? seal.runId : null, typeof seal.textChannel === 'string' ? seal.textChannel : null)))) return false;
   return runMatches(String(documentId), userId, seal, ed[AUTHORITATIVE_RUN]);
 }
 
@@ -872,6 +925,13 @@ export function pathPageCoverage(input: {
   }
   if (input.textLength > 0) return { ...base, pagesTotal: 1, pagesRead: 1, incomplete: false, reason: 'all_pages_read', reader: 'image_ocr' };
   return null;
+}
+
+/** The SIGNED text channel when the document seal is valid and that channel is independent; otherwise null. */
+export function independentTextChannel(documentId: string | null | undefined, userId: string, extractedData: unknown): string | null {
+  if (!documentSealValid(documentId, userId, extractedData)) return null;
+  const ch = (extractedData as { docSeal?: { textChannel?: unknown } } | null | undefined)?.docSeal?.textChannel;
+  return typeof ch === 'string' && INDEPENDENT_TEXT_CHANNELS.has(ch) ? ch : null;
 }
 
 /** Page coverage (present OR absent) is trusted only under a valid OCR-worker seal. */

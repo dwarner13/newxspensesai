@@ -34,6 +34,13 @@ export type TransactionMatchEvidence = {
   /** Hashes of the fully matched rows (multiset), for the gate's re-check against the current staged rows. */
   matchedKeys: string[];
   pass: boolean;
+  /**
+   * Owner / Arch HQ: 'unavailable' is decided from the TEXT only (no date + amount lines at all, or rows read from
+   * the text itself), never from the match result. Any attempt with candidate lines that does not reach a full
+   * match is 'fail'.
+   */
+  status: 'pass' | 'fail' | 'unavailable';
+  unavailableReason: 'rows_from_text' | 'no_candidate_lines' | 'no_rows' | null;
 };
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
@@ -120,10 +127,15 @@ export function matchTransactions(input: {
   statementText: string;
   rowsSource: string;
   accountClass: 'deposit' | 'owed';
-}): TransactionMatchEvidence | null {
-  if (!INDEPENDENT_ROW_SOURCES.has(input.rowsSource)) return null; // same channel: E4 unavailable
+}): TransactionMatchEvidence {
+  const unavailable = (why: TransactionMatchEvidence['unavailableReason']): TransactionMatchEvidence => ({
+    version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource, rows: input.rows.length,
+    matched: 0, directionUnconfirmed: 0, unmatched: 0, matchedKeys: [], pass: false, status: 'unavailable', unavailableReason: why,
+  });
+  if (!INDEPENDENT_ROW_SOURCES.has(input.rowsSource)) return unavailable('rows_from_text'); // same channel
+  if (!input.rows.length) return unavailable('no_rows');
   const lines = sourceLines(input.statementText);
-  if (!lines.length || !input.rows.length) return null;
+  if (!lines.length) return unavailable('no_candidate_lines');
   const rows = input.rows.map(rowParts);
 
   // The layout's marker convention: when every MARKED amount on candidate lines points one way, an unmarked
@@ -179,14 +191,23 @@ export function matchTransactions(input: {
   return {
     version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource,
     rows: rows.length, matched, directionUnconfirmed, unmatched, matchedKeys: matchedKeys.sort(), pass: matched === rows.length,
+    status: matched === rows.length ? 'pass' : 'fail', unavailableReason: null,
   };
 }
 
-/** The gate's E4 re-check against the CURRENT staged rows (an edited, added or removed row loses the match). */
-export function transactionMatchHolds(evidence: unknown, currentRows: readonly MatchableRow[]): 'pass' | 'fail' | 'unavailable' {
+/**
+ * The gate's E4 re-check against the CURRENT staged rows (an edited, added or removed row loses the match).
+ * 'missing' = no (valid) record at all: a processing failure, never "unavailable" and never a pass.
+ */
+export function transactionMatchHolds(evidence: unknown, currentRows: readonly MatchableRow[]): 'pass' | 'fail' | 'unavailable' | 'missing' {
   const e = evidence as Partial<TransactionMatchEvidence> | null | undefined;
-  if (!e || e.version !== TRANSACTION_MATCH_VERSION || !INDEPENDENT_ROW_SOURCES.has(String(e.rowsSource)) || !Array.isArray(e.matchedKeys)) return 'unavailable';
-  if (!e.pass || currentRows.length === 0 || currentRows.length !== e.rows || e.matchedKeys.length !== currentRows.length) return 'fail';
+  if (!e || e.version !== TRANSACTION_MATCH_VERSION || !Array.isArray(e.matchedKeys)) return 'missing';
+  if (e.status === 'unavailable') {
+    // Only the reasons decided from the text; and the rows must still be the ones that were checked.
+    return (e.unavailableReason === 'no_candidate_lines' || e.unavailableReason === 'rows_from_text') && e.rows === currentRows.length ? 'unavailable' : 'missing';
+  }
+  if (!INDEPENDENT_ROW_SOURCES.has(String(e.rowsSource))) return 'missing';
+  if (e.status !== 'pass' || !e.pass || currentRows.length === 0 || currentRows.length !== e.rows || e.matchedKeys.length !== currentRows.length) return 'fail';
   const pool = new Map<string, number>();
   for (const k of e.matchedKeys) pool.set(k, (pool.get(k) || 0) + 1);
   for (const r of currentRows) {

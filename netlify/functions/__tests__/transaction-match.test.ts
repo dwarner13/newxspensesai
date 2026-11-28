@@ -29,9 +29,23 @@ describe('E4: transaction-level verification', () => {
     expect(JSON.stringify(e)).not.toMatch(/GROCER|42\.1|Synthetic/i); // only hashes and counts are kept
   });
 
-  it('same channel (rows read from the text itself) → unavailable, never a pass', () => {
-    expect(deposit(ROWS, TEXT, 'ocr_text')).toBeNull();
-    expect(transactionMatchHolds(null, ROWS)).toBe('unavailable');
+  it('unavailable is decided from the TEXT only: rows read from the text itself, or no date + amount lines at all', () => {
+    const same = deposit(ROWS, TEXT, 'ocr_text');
+    expect(same).toMatchObject({ status: 'unavailable', unavailableReason: 'rows_from_text', pass: false });
+    expect(transactionMatchHolds(same, ROWS)).toBe('unavailable');
+    const noLines = deposit(ROWS, ['Synthetic Bank', 'Thank you for banking with us'].join(String.fromCharCode(10)));
+    expect(noLines).toMatchObject({ status: 'unavailable', unavailableReason: 'no_candidate_lines' });
+    expect(transactionMatchHolds(noLines, ROWS)).toBe('unavailable');
+    // No record at all is a processing failure: 'missing', never 'unavailable' and never a pass.
+    expect(transactionMatchHolds(null, ROWS)).toBe('missing');
+    // An 'unavailable' record for a different number of rows does not carry over.
+    expect(transactionMatchHolds(noLines, ROWS.slice(0, 2))).toBe('missing');
+  });
+
+  it('candidate lines exist but nothing matches (0 of N) → FAIL, never unavailable (Arch)', () => {
+    const e = deposit(ROWS.map((r) => ({ ...r, amount: Number(r.amount) * 3 })), TEXT)!;
+    expect(e).toMatchObject({ status: 'fail', matched: 0 });
+    expect(transactionMatchHolds(e, ROWS.map((r) => ({ ...r, amount: Number(r.amount) * 3 })))).toBe('fail');
   });
 
   it('ADVERSARIAL: compensating amount errors that keep the totals equal → fail', () => {
@@ -84,7 +98,8 @@ describe('E4: transaction-level verification', () => {
     expect(transactionMatchHolds(e, [...ROWS, ROWS[1]])).toBe('fail');
     expect(transactionMatchHolds(e, ROWS.slice(0, 2))).toBe('fail');
     expect(transactionMatchHolds({ ...e, matchedKeys: [...e.matchedKeys.slice(0, 2), rowMatchKey({ ...ROWS[0], amount: -1 })] }, ROWS)).toBe('fail');
-    expect(transactionMatchHolds({ ...e, rowsSource: 'ocr_text' }, ROWS)).toBe('unavailable');
+    expect(transactionMatchHolds({ ...e, rowsSource: 'ocr_text' }, ROWS)).toBe('missing'); // a passing record from the text channel is not valid
+    expect(transactionMatchHolds({ ...e, status: 'unavailable', unavailableReason: 'no_rows' }, ROWS)).toBe('missing');
   });
 
   it('benchmark mw-card-scan shape: sums equal, but no row is on its source line → fail (the false verification is caught)', () => {
@@ -92,5 +107,6 @@ describe('E4: transaction-level verification', () => {
     const e = deposit(misread, TEXT)!;
     expect(e.matched).toBe(0);
     expect(e.pass).toBe(false);
+    expect(e.status).toBe('fail');
   });
 });
