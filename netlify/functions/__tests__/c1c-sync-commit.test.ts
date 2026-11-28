@@ -856,7 +856,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(events().length).toBe(eventsAfterCommit);
   });
 
-  it('Tag answering complete:false is never recorded as finished (3 safe passes, then "incomplete")', async () => {
+  it('Tag answering complete:false is never recorded as finished ("incomplete"; one pass within the budget)', async () => {
     const { runPostCommitHandoff } = await import('../_shared/postCommitHandoff');
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.status = 'committed';
@@ -864,7 +864,7 @@ describe('shared import approval: one signed customer approval per statement (ow
     const fetchImpl = (async () => { calls += 1; return new Response(JSON.stringify({ ok: true, complete: false }), { status: 200 }); }) as unknown as typeof fetch;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     const st = await runPostCommitHandoff({ sb: fakeClient as any, importId: IMP_A, userId: USER_A, authorization: `Bearer ${TOKEN_A}`, documentId: DOC_A, committedCount: 2, durationMs: 0, fetchImpl });
-    expect(calls).toBe(3);
+    expect(calls).toBe(1);
     expect(st.tag.status).toBe('incomplete');
     expect(imp.statement_breakdown_json.postCommit.tag.status).toBe('incomplete');
     // Not committed → nothing runs at all.
@@ -874,6 +874,35 @@ describe('shared import approval: one signed customer approval per statement (ow
     const none = await runPostCommitHandoff({ sb: fakeClient as any, importId: IMP_A, userId: USER_A, authorization: `Bearer ${TOKEN_A}`, documentId: DOC_A, committedCount: 0, durationMs: 0, fetchImpl });
     expect(calls).toBe(0);
     expect(none.tag.status).toBe('not_started');
+  });
+
+  it('Tag slower than the budget → the handoff gives up in time, "timeout", never finished; "pending" was recorded first', async () => {
+    const { runPostCommitHandoff } = await import('../_shared/postCommitHandoff');
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.status = 'committed';
+    let sawPending = false;
+    const fetchImpl = ((_u: string, init: RequestInit) => new Promise((_res, rej) => {
+      sawPending = imp.statement_breakdown_json?.postCommit?.tag?.status === 'pending';
+      init.signal?.addEventListener('abort', () => rej(Object.assign(new Error('slow'), { name: 'TimeoutError' })));
+    })) as unknown as typeof fetch;
+    const t0 = Date.now();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const st = await runPostCommitHandoff({ sb: fakeClient as any, importId: IMP_A, userId: USER_A, authorization: `Bearer ${TOKEN_A}`, documentId: DOC_A, committedCount: 2, durationMs: 0, fetchImpl, tagTimeoutMs: 50 });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(sawPending).toBe(true);
+    expect(st.tag.status).toBe('timeout');
+    expect(imp.statement_breakdown_json.postCommit.tag.status).toBe('timeout');
+  });
+
+  it('a commit whose Tag pass is not complete still answers 200 ok (the commit never depends on Tag)', async () => {
+    await setReady();
+    const c = await current();
+    await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    fakeFetch.mockImplementationOnce(async () => new Response(JSON.stringify({ ok: true, complete: false }), { status: 200 }));
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(200);
+    expect(r.json.ok).toBe(true);
+    expect(r.json.postCommit.tag.status).not.toBe('finished');
   });
 
   it('a held or unapproved commit never triggers Tag or Byte\'s completion notice', async () => {
