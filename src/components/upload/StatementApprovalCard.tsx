@@ -38,6 +38,7 @@ export const CARD_TEXT = {
   approveUnavailable: "Couldn't approve this statement right now. Try again.",
   commitFailed: "Approved, but it couldn't be added yet.",
   commitRetry: "Try adding it again",
+  notApprovableYet: "Approving this statement isn't available yet. It stays here, and nothing is added.",
   tagStillCategorizing: "Tag is still categorizing; this continues next time you open the statement",
   rereading: "Byte is reading this statement again…",
   checking: "Checking this statement…",
@@ -199,7 +200,9 @@ export function StatementApprovalCard({
   ].filter((l): l is string => !!l);
   const stateText = imported ? CARD_TEXT.imported : held ? CARD_TEXT.held : CARD_TEXT.ready;
   const stateColor = imported ? TEAL : held ? T.amber : TEAL;
-  const canApprove = !held && !imported && (!limited || acknowledged) && (phase === "idle");
+  // The server decides approvability (same-source is controlled testing only, owner 2026-11-28).
+  const serverAllows = readiness.approvable !== false;
+  const canApprove = !held && !imported && serverAllows && (!limited || acknowledged) && (phase === "idle");
 
   return (
     <div data-testid="statement-approval-card" style={{ border: `1px solid ${T.border}`, borderRadius: 14, background: T.surface, overflow: "hidden", maxWidth: 480 }}>
@@ -261,8 +264,10 @@ export function StatementApprovalCard({
                 {LIMITED_VERIFICATION.acknowledgement}
               </label>
             </>
-          ) : (
+          ) : serverAllows ? (
             <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{APPROVE_ACTION}</div>
+          ) : (
+            <div role="status" style={{ fontSize: 13.5, color: T.amber, marginBottom: 8 }}>{CARD_TEXT.notApprovableYet}</div>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             {phase === "commit_failed" ? (

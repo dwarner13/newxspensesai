@@ -45,6 +45,11 @@ export interface ImportReadiness {
   rowsFingerprint: string;
   evaluationId: string;
   version: string;
+  /**
+   * Server-decided (owner 2026-11-28: same-source approval is controlled testing only until the
+   * production policy is approved). false = the card offers no Approve, whatever the state.
+   */
+  approvable?: boolean;
 }
 
 export type TagStatus = 'finished' | 'pending' | 'incomplete' | 'failed' | 'timeout' | 'not_started';
