@@ -32,7 +32,7 @@ import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_sha
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
 import { decideReconciliation, type ReconciliationBasis } from './_shared/accountReconciliation.js';
-import { checkRowsWithinPeriod, type PrintedPeriod } from './_shared/statementPeriodCheck.js';
+import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from './_shared/statementPeriodCheck.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
@@ -992,6 +992,7 @@ async function runReconciliationGate(
   const periodCheck = checkRowsWithinPeriod(
     (sbd as Record<string, unknown>)?.printedPeriodFromText as PrintedPeriod | undefined,
     transactionsToInsert.map((tx) => (tx as { date?: unknown })?.date),
+    { owedAccount: basis?.accountClass === 'owed' },
   );
   const outsidePeriod = decision.state === 'reconciled' && periodCheck.status === 'rows_outside_period';
   const failed = decision.state === 'failed' || outsidePeriod;
@@ -1014,9 +1015,8 @@ async function runReconciliationGate(
       decidedBy: chosenSource,
       method: decision.method,
       totalsComparison: ((sbd as Record<string, unknown>)?.printedTotalsCheck as { comparison?: string } | undefined)?.comparison ?? null,
-      periodCheck: periodCheck.status === 'rows_outside_period'
-        ? `rows_outside_period (${periodCheck.outside} outside, ${periodCheck.undated} undated)`
-        : periodCheck.status,
+      // Owner: distinguish a printed period from the estimated 45-day window; 'unavailable' is never a pass.
+      periodCheck: describePeriodCheck(periodCheck),
     },
     details: {
       bank_total_deducted: expected ? expected.out : (bankDeducted ?? 0),

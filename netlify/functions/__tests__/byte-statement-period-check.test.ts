@@ -3,7 +3,7 @@
  * it. Synthetic layouts from the benchmark collection (fictional institutions).
  */
 import { describe, it, expect } from 'vitest';
-import { checkRowsWithinPeriod, readPrintedPeriodFromText } from '../_shared/statementPeriodCheck';
+import { checkRowsWithinPeriod, describePeriodCheck, readPrintedPeriodFromText } from '../_shared/statementPeriodCheck';
 
 describe('reading the printed period (no guessing)', () => {
   it.each([
@@ -56,5 +56,23 @@ describe('rows inside the period', () => {
   });
   it('no period → unavailable (neither holds nor verifies)', () => {
     expect(checkRowsWithinPeriod(null, ['2026-03-05']).status).toBe('unavailable');
+  });
+});
+
+describe('evidence wording and card grace (owner + Prime HQ P5)', () => {
+  const range = { start: '2026-03-01', end: '2026-03-31', source: 'statement_text' as const, kind: 'range' as const };
+  const ending = { start: '2026-02-14', end: '2026-03-31', source: 'statement_text' as const, kind: 'ending' as const };
+  it('a printed period and the estimated window are described differently; unavailable is never a pass', () => {
+    expect(describePeriodCheck(checkRowsWithinPeriod(range, ['2026-03-05']))).toBe('passed: printed statement period');
+    expect(describePeriodCheck(checkRowsWithinPeriod(ending, ['2026-03-05']))).toBe('passed: estimated window from the printed statement date');
+    expect(describePeriodCheck(checkRowsWithinPeriod(null, ['2026-03-05']))).toBe('unavailable (not checked; never counts as passed)');
+  });
+  it('owed accounts: a charge dated 8 days before the period start is not a hold; a deposit account holds it', () => {
+    expect(checkRowsWithinPeriod(range, ['2026-02-21'], { owedAccount: true }).status).toBe('ok');
+    expect(checkRowsWithinPeriod(range, ['2026-02-21']).status).toBe('rows_outside_period');
+    expect(checkRowsWithinPeriod(range, ['2026-04-04'], { owedAccount: true }).status).toBe('rows_outside_period'); // end grace stays 3
+  });
+  it('a period with no year on one side is unavailable, never the current year', () => {
+    expect(readPrintedPeriodFromText('Statement period Oct 1 - Oct 31, 2026')).toBeNull();
   });
 });
