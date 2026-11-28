@@ -31,6 +31,7 @@ import { getFirstMoney } from './_shared/money.js';
 import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
+import { decideReconciliation, type ReconciliationBasis } from './_shared/accountReconciliation.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
@@ -835,6 +836,8 @@ async function runReconciliationGate(
     delta_added: number;
     tolerance: number;
     source: string;
+    /** Batch 2: 'totals' or 'balance_identity'. */
+    method?: string;
   };
 }> {
   const TOLERANCE = 0.05;
@@ -906,17 +909,11 @@ async function runReconciliationGate(
 
   const totalsObj = stmtTotals as Record<string, unknown>;
   // Batch 1 (owner 2026-11-28): a total that is not printed is null (normalize records only figures
-  // found in the statement's own text), never 0. Without BOTH printed totals there is nothing
-  // independent to compare against: limited verification, held, never reported as reconciled.
+  // found in the statement's own text), never 0.
   const absent = (v: unknown) => v === null || v === undefined;
-  if (absent(totalsObj.totalDeducted) || absent(totalsObj.totalAdded)) {
-    console.warn('[CommitImport][Gate] HELD — printed totals not found on the statement (limited verification)', { importId });
-    return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
-  }
-  const bankDeducted = Number(totalsObj.totalDeducted);
-  const bankAdded = Number(totalsObj.totalAdded);
-
-  if (!Number.isFinite(bankDeducted) || !Number.isFinite(bankAdded)) {
+  const dRaw = totalsObj.totalDeducted;
+  const aRaw = totalsObj.totalAdded;
+  if ((!absent(dRaw) && !Number.isFinite(Number(dRaw))) || (!absent(aRaw) && !Number.isFinite(Number(aRaw)))) {
     console.warn('[CommitImport][Gate] statementTotals present but values non-finite, blocking commit (data problem)', { importId });
     return {
       gated: true,
@@ -933,6 +930,8 @@ async function runReconciliationGate(
       },
     };
   }
+  const bankDeducted = absent(dRaw) ? null : Number(dRaw);
+  const bankAdded = absent(aRaw) ? null : Number(aRaw);
 
   let rowDeducted = 0;
   let rowAdded = 0;
@@ -944,20 +943,36 @@ async function runReconciliationGate(
   }
   rowDeducted = round2(rowDeducted);
   rowAdded = round2(rowAdded);
-
-  const deltaDeducted = Math.abs(rowDeducted - bankDeducted);
-  const deltaAdded = Math.abs(rowAdded - bankAdded);
   const source = String(totalsObj.source || 'unknown');
+
+  // Batch 2 (owner 2026-11-28): account-specific reconciliation (_shared/accountReconciliation.ts).
+  // Claude's totals are oriented by the statement's own arithmetic for owed accounts (card / line of
+  // credit); statements that print only opening and closing balances are checked with the balance
+  // identity, using label-anchored balances only. Orientation applies only to Claude's own totals.
+  const rawBasis = (sbd as Record<string, unknown>)?.reconciliationBasis as ReconciliationBasis | undefined;
+  const basis: ReconciliationBasis | null = rawBasis && typeof rawBasis === 'object'
+    ? { ...rawBasis, totalsOrientation: source === 'claude_vision' ? rawBasis.totalsOrientation : 'as_named' }
+    : null;
+  const decision = decideReconciliation({ totalDeducted: bankDeducted, totalAdded: bankAdded }, basis, rowDeducted, rowAdded);
+  if (decision.state === 'limited') {
+    console.warn('[CommitImport][Gate] HELD — no printed totals or anchored balances to check against (limited verification)', { importId });
+    return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
+  }
+  const expected = decision.expected && 'out' in decision.expected ? decision.expected : null;
+  const deltaDeducted = expected ? Math.abs(rowDeducted - expected.out) : 0;
+  const deltaAdded = expected ? Math.abs(rowAdded - expected.in) : 0;
 
   console.log('[CommitImport][Gate] Reconciliation check', {
     importId,
+    method: decision.method,
+    accountClass: basis?.accountClass ?? null,
+    orientation: basis?.totalsOrientation ?? null,
     bank: { deducted: bankDeducted, added: bankAdded, source },
     row: { deducted: rowDeducted, added: rowAdded },
-    delta: { deducted: round2(deltaDeducted), added: round2(deltaAdded) },
     tolerance: TOLERANCE,
   });
 
-  const failed = deltaDeducted > TOLERANCE || deltaAdded > TOLERANCE;
+  const failed = decision.state === 'failed';
   // Recorded separately from the gate decision (owner: keep extraction accuracy, independent
   // verification and import readiness apart). 'independent' only when the printed totals came from a
   // different channel than the rows (AR-1c §C5); totals read by the same reader as the rows are
@@ -973,14 +988,15 @@ async function runReconciliationGate(
     reason: failed ? 'reconciliation_failed' : 'reconciled',
     verification,
     details: {
-      bank_total_deducted: bankDeducted,
-      bank_total_added: bankAdded,
+      bank_total_deducted: expected ? expected.out : (bankDeducted ?? 0),
+      bank_total_added: expected ? expected.in : (bankAdded ?? 0),
       row_total_deducted: rowDeducted,
       row_total_added: rowAdded,
       delta_deducted: round2(deltaDeducted),
       delta_added: round2(deltaAdded),
       tolerance: TOLERANCE,
       source,
+      method: decision.method ?? undefined,
     },
   };
 }
