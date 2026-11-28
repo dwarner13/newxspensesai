@@ -393,6 +393,28 @@ describe('smart-import-finalize — chat document content validation', () => {
     expect(ocrDispatched()).toBe(true);
   });
 
+  // Least privilege (Gate A / F1): the duplicate fingerprint is stored by the SERVER from the stored
+  // bytes, so the browser's storeFileHash UPDATE can go.
+  it('finalize stores file_hash = SHA-256 of the stored bytes (server-side), scoped to the owner', async () => {
+    const { createHash } = await import('crypto');
+    const bytes = await makePdf(3);
+    storageFiles[chatPath] = bytes;
+    const doc = db.user_documents.find((d) => d.id === CHAT_A)!;
+    doc.file_hash = null;
+    await invoke(finalize.handler, bearer(TOKEN_A), { docId: CHAT_A });
+    expect(doc.file_hash).toBe(createHash('sha256').update(Buffer.from(bytes)).digest('hex'));
+    const hashWrite = dbCalls.find((c) => c.table === 'user_documents' && c.op === 'update' && (c.payload as Record<string, unknown>)?.file_hash);
+    expect(hashWrite?.filters).toEqual(expect.arrayContaining([['id', CHAT_A], ['user_id', USER_A]]));
+  });
+
+  it('an existing file_hash is not overwritten', async () => {
+    storageFiles[chatPath] = await makePdf(3);
+    const doc = db.user_documents.find((d) => d.id === CHAT_A)!;
+    doc.file_hash = 'already-set';
+    await invoke(finalize.handler, bearer(TOKEN_A), { docId: CHAT_A });
+    expect(doc.file_hash).toBe('already-set');
+  });
+
   it('51 pages → 413, document rejected, object removed, no OCR', async () => {
     storageFiles[chatPath] = await makePdf(51);
     const r = await invoke(finalize.handler, bearer(TOKEN_A), { docId: CHAT_A });
