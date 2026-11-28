@@ -36,6 +36,7 @@ import { approvalCheck, commitIsIncome, evaluateReadinessFromInputs, pageCoverag
 export { pageCoverageHold, type PageCoverageHold } from './_shared/importReadiness.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
 import { runPostCommitHandoff } from './_shared/postCommitHandoff.js';
+import { NO_STATEMENT_TOTALS_SENTENCE, ROWS_OUTSIDE_PERIOD_SENTENCE } from '../../src/shared/importHoldSentences';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
 const STAGED_ROWS_WAIT_MS = 12000;
@@ -1564,9 +1565,9 @@ export const handler: Handler = async (event, context) => {
           reason: gateResult.reason,
           verification: gateResult.verification ?? null,
           message: gateResult.reason === 'no_statement_totals'
-            ? "We couldn't check this statement against printed totals because none were found on it, so it wasn't imported."
+            ? NO_STATEMENT_TOTALS_SENTENCE
             : gateResult.reason === 'rows_outside_period'
-              ? "Some transactions read from this statement are dated outside its statement period, so it's on hold and hasn't been added to your account."
+              ? ROWS_OUTSIDE_PERIOD_SENTENCE
               : 'Row totals do not match printed statement totals. Import marked parsed_unreconciled.',
           importId,
           status: 'parsed_unreconciled',

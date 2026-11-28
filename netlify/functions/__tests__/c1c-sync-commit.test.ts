@@ -118,6 +118,8 @@ function query(table: string) {
   return q;
 }
 
+let storageFiles: string[] = [];
+let storageCalls: string[] = [];
 const fakeClient = {
   auth: {
     getUser: async (token: string) =>
@@ -127,7 +129,11 @@ const fakeClient = {
   },
   from: (table: string) => query(table),
   rpc: async () => ({ data: null, error: null }),
-  storage: { from: () => ({ download: async () => ({ data: null, error: { message: 'n/a' } }), remove: async () => ({ data: [], error: null }) }) },
+  storage: { from: () => ({
+    download: async () => ({ data: null, error: { message: 'n/a' } }),
+    remove: async () => ({ data: [], error: null }),
+    list: async (dir: string, opts?: { search?: string }) => { storageCalls.push(dir); return { data: storageFiles.filter((f) => f.startsWith(`${dir}/`) && (!opts?.search || f.endsWith(`/${opts.search}`))).map((f) => ({ name: f.split('/').pop() })), error: null }; },
+  }) },
 };
 
 const paid = { categorize: vi.fn(async () => ({ category: 'Dining', confidence: 0.9, source: 'rule' })), openai: vi.fn() };
@@ -238,6 +244,7 @@ let logSpies: Array<ReturnType<typeof vi.spyOn>> = [];
 
 beforeEach(() => {
   seed();
+  storageFiles = []; storageCalls = [];
   failCoverageRead = false;
   dbCalls = []; fnCalls = [];
   paid.categorize.mockClear(); paid.openai.mockClear();
@@ -1255,5 +1262,148 @@ describe('static guards for the sync / commit chain', () => {
     expect([...syncBytes].includes(13)).toBe(false);
     const commitBytes = fs.readFileSync(path.join(fnDir, 'commit-import.ts'));
     expect([...commitBytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+  });
+});
+
+// ── Safe reprocessing: "Re-read statement" (owner; Prime HQ P5 design OK, conditions 1-6; plan 8.15) ──
+describe('reread-statement: customer-initiated fresh read of an unsigned statement', () => {
+  const reread = await_import();
+  function await_import() { return import('../reread-statement'); }
+  const policy = () => import('../_shared/rereadPolicy');
+  const userA = { ...bearer(TOKEN_A), 'x-user-id': USER_A };
+  const READY = { statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, printedTotalsSources: { ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
+  const FULL = { pagesTotal: 1, pagesRead: 1, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read', reader: 'claude_vision' };
+  const doc = () => db.user_documents.find((d) => d.id === DOC_A)!;
+  const imp = () => db.imports.find((i) => i.id === IMP_A)!;
+  function unsignedWithinRetention() {
+    doc().extracted_data = { pageCoverage: FULL }; // processed before the OCR worker signed documents
+    doc().created_at = new Date(Date.now() - 3600 * 1000).toISOString();
+    storageFiles = [String(doc().storage_path)];
+    imp().statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+  }
+  async function current() {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const l = await readinessLib.loadReadinessInputs(fakeClient as any, IMP_A, USER_A);
+    if (!l.ok) throw new Error('setup');
+    return readinessLib.evaluateReadinessFromInputs({ extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId: IMP_A, userId: USER_A, documentId: l.inputs.importRow.document_id, stagedFetch: l.inputs.stagedFetch, stagedTotals: l.inputs.stagedTotals });
+  }
+  /** What the OCR worker + normalize do after the fresh read: new run, new seal, re-staged, re-sealed. */
+  async function freshRunCompletes(runId: string) {
+    doc().extracted_data = { pageCoverage: FULL, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, runId) };
+    imp().status = 'parsed';
+    imp().statement_breakdown_json = { ...imp().statement_breakdown_json, ...JSON.parse(JSON.stringify(READY)) };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('sealed');
+  }
+  const ocrDispatches = () => fnCalls.filter((c) => c.fn === 'smart-import-ocr-background');
+
+  it('unsigned + in window → one fresh read is started for THIS document; the token is reread-only, with retry; then sealed → ready', async () => {
+    unsignedWithinRetention();
+    expect((await current()).reason).toBe('evidence_unverified');
+    const r = await invoke((await reread).handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(202);
+    expect(ocrDispatches()).toHaveLength(1);
+    const tok = ocrDispatches()[0].headers[JOB_TOKEN_HEADER];
+    const claims = JSON.parse(Buffer.from(String(tok).split('.')[1], 'base64url').toString('utf8'));
+    expect(claims).toMatchObject({ sub: USER_A, doc: DOC_A, imp: IMP_A, scope: 'ocr.run', retry: true, src: 'reread-statement' });
+    expect(imp().status).toBe('ocr_processing');
+    expect(imp().statement_breakdown_json.reread.pending).toBe(true);
+    expect(doc().metadata.rereads).toHaveLength(1);
+    await freshRunCompletes('job-2:r2');
+    expect((await current()).state).toBe('ready');
+  });
+
+  it('an earlier customer approval is void after a re-read (removed, and the new evaluation differs) → commit refused', async () => {
+    // A genuine sealed run r1 approved by the customer, whose document seal is later lost (unsigned again).
+    doc().extracted_data = { pageCoverage: FULL, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, 'job-1:r1') };
+    imp().statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize');
+    const before = await current();
+    expect(before.state).toBe('ready');
+    expect((await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: before.evaluationId, rowsFingerprint: before.rowsFingerprint })).statusCode).toBe(200);
+    const oldApproval = imp().statement_breakdown_json.customerApproval;
+    expect(oldApproval).toBeTruthy();
+    doc().extracted_data = { pageCoverage: FULL };
+    doc().created_at = new Date(Date.now() - 3600 * 1000).toISOString();
+    storageFiles = [String(doc().storage_path)];
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).statusCode).toBe(202);
+    expect(imp().statement_breakdown_json.customerApproval).toBeUndefined();
+    await freshRunCompletes('job-2:r2');
+    const after = await current();
+    expect(after.evaluationId).not.toBe(before.evaluationId);
+    imp().statement_breakdown_json = { ...imp().statement_breakdown_json, customerApproval: oldApproval }; // put the old one back
+    const c = await invoke(commit.handler, userA, { importId: IMP_A });
+    expect(c.statusCode).toBe(409);
+    expect(['approval_stale', 'approval_required']).toContain(c.json.error);
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('past the retention window → "upload again", and the original is not touched (no storage call, no read)', async () => {
+    unsignedWithinRetention();
+    doc().created_at = new Date(Date.now() - 73 * 3600 * 1000).toISOString();
+    const r = await invoke((await reread).handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(410);
+    expect(r.json).toMatchObject({ error: 'original_expired', action: 'upload_again' });
+    expect(storageCalls).toHaveLength(0);
+    expect(ocrDispatches()).toHaveLength(0);
+  });
+
+  it('original missing from storage → "upload again", no read', async () => {
+    unsignedWithinRetention();
+    storageFiles = [];
+    const r = await invoke((await reread).handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(410);
+    expect(r.json.error).toBe('original_missing');
+    expect(ocrDispatches()).toHaveLength(0);
+  });
+
+  it('a storage path outside the customer\'s folder is refused before any storage call', async () => {
+    unsignedWithinRetention();
+    doc().storage_path = `${USER_B}/${DOC_B}/b.pdf`;
+    const r = await invoke((await reread).handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(403);
+    expect(r.json.error).toBe('storage_path_not_owned');
+    expect(storageCalls).toHaveLength(0);
+    expect(ocrDispatches()).toHaveLength(0);
+  });
+
+  it('nothing to fix (validly signed), committed, another customer\'s import, a job token or no JWT → no read', async () => {
+    unsignedWithinRetention();
+    doc().extracted_data = { pageCoverage: FULL, docSeal: readinessLib.signDocumentEvidence(DOC_A, USER_A, '', FULL, 'job-1:r1') };
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).json.error).toBe('reread_not_needed');
+    unsignedWithinRetention();
+    imp().status = 'committed';
+    expect((await invoke((await reread).handler, userA, { importId: IMP_A })).json.error).toBe('already_committed');
+    expect((await invoke((await reread).handler, userA, { importId: IMP_B })).statusCode).toBe(404);
+    imp().status = 'parsed';
+    const tok = await jobTokenFor(DOC_A, 'ocr.run');
+    expect((await invoke((await reread).handler, { ...userA, [JOB_TOKEN_HEADER]: tok }, { importId: IMP_A })).statusCode).toBe(401);
+    expect((await invoke((await reread).handler, {}, { importId: IMP_A })).statusCode).toBe(401);
+    expect(ocrDispatches()).toHaveLength(0);
+  });
+
+  it('cost guard: at most 3 re-reads per document per day, then a clear message and no read', async () => {
+    unsignedWithinRetention();
+    const recent = new Date(Date.now() - 60_000).toISOString();
+    doc().metadata = { rereads: [recent, recent, recent, '2020-01-01T00:00:00Z'] };
+    const r = await invoke((await reread).handler, userA, { importId: IMP_A });
+    expect(r.statusCode).toBe(429);
+    expect(r.json).toMatchObject({ error: 'reread_limit', limit: 3 });
+    expect(String(r.json.message)).toMatch(/re-read 3 times today/);
+    expect(ocrDispatches()).toHaveLength(0);
+  });
+
+  it('worker caches: only a reread token re-reads an unsigned document; a sealed one is never re-read; statement documents never take the ocr_jobs cache', async () => {
+    const p = await policy();
+    const base = { alreadyProcessed: true, hasUsableCachedEvidence: true };
+    expect(p.skipAsAlreadyProcessed({ ...base, customerReread: true, documentSealValid: false })).toBe(false); // fresh read
+    expect(p.skipAsAlreadyProcessed({ ...base, customerReread: true, documentSealValid: true })).toBe(true);
+    expect(p.skipAsAlreadyProcessed({ ...base, customerReread: false, documentSealValid: false })).toBe(true); // never automatic
+    expect(p.isCustomerReread({ src: 'reread-statement' }, true)).toBe(true);
+    expect(p.isCustomerReread({ src: 'reread-statement' }, false)).toBe(false);
+    expect(p.isCustomerReread({ src: 'prime-router' }, true)).toBe(false); // stale-lock recovery is not a re-read
+    expect(p.mayApplyOcrJobCache({ isChatDocument: false })).toBe(false); // cache (2) + unsigned statement → fresh read
+    expect(p.mayApplyOcrJobCache({ isChatDocument: true })).toBe(true);
   });
 });

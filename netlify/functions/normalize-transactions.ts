@@ -1112,9 +1112,18 @@ async function processNormalizationInBackground(
     // only if the stored evidence equals that record exactly (otherwise no seal → held).
     const evidenceWritten: Record<string, unknown> = {};
     const noteEvidence = (sbdWritten: unknown) => { Object.assign(evidenceWritten, pickEvidence(sbdWritten)); };
+    // Safe reprocessing (plan 8.15): a customer re-read re-stages THIS import's rows. Honoured only on the
+    // job-token path (the OCR worker after a fresh read) and only while this run holds the normalizing lock,
+    // which a committed import can never be in.
+    let rereadRestage = false;
     try {
       const { data: resetRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();
       const resetSbd = { ...((resetRow?.statement_breakdown_json || {}) as Record<string, unknown>) };
+      rereadRestage = options?.callerVia === 'job_token' && (resetSbd.reread as { pending?: unknown } | undefined)?.pending === true;
+      if (rereadRestage) {
+        delete resetSbd.customerApproval;
+        resetSbd.reread = { pending: false, restagedAt: new Date().toISOString() };
+      }
       for (const k of EVIDENCE_SBD_KEYS) delete resetSbd[k];
       delete resetSbd.evidenceSeal;
       await sb.from('imports').update({ statement_breakdown_json: resetSbd }).eq('id', importRecord.id);
@@ -1229,7 +1238,7 @@ async function processNormalizationInBackground(
       .select('id', { count: 'exact', head: true })
       .eq('import_id', importRecord.id);
 
-    if ((existingStagingCount || 0) > 0) {
+    if ((existingStagingCount || 0) > 0 && !rereadRestage) {
       console.log('[normalize-transactions] Staging already populated, skipping', {
         importId: importRecord.id,
         stagedCount: existingStagingCount,
@@ -1799,6 +1808,15 @@ async function processNormalizationInBackground(
     });
 
     // 5. Save to transactions_staging
+    if (rereadRestage) {
+      // Replace ONLY this uncommitted import's staged rows with the fresh read's (never transactions, never
+      // another import). A failure here leaves no seal (held), and the customer can re-read again.
+      const { error: clearErr } = await sb.from('transactions_staging').delete().eq('import_id', importRecord.id).eq('user_id', userIdText);
+      if (clearErr) {
+        await releaseNormalizationLock();
+        return { ok: false, error: { code: 'restage_clear_failed', message: clearErr.message }, importId: importRecord.id };
+      }
+    }
     if (dedupedStagingRows.length > 0) {
       const { error: stagingError } = await sb
         .from('transactions_staging')

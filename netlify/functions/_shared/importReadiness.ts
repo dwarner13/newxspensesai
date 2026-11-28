@@ -8,6 +8,7 @@
 import { decideReconciliation, type ReconciliationBasis } from './accountReconciliation.js';
 import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from './statementPeriodCheck.js';
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
+import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -34,12 +35,8 @@ export function pageCoverageHold(extractedData: unknown): PageCoverageHold | nul
   // Only real options: while coverage is incomplete every commit of this import is refused, and no path
   // merges separately uploaded pages, so the customer's action is a fresh upload of the whole statement.
   // (Importing what was read, with the missing pages acknowledged, would be an owner decision.)
-  const message =
-    reason === 'pages_failed' || pagesRead >= pagesTotal
-      ? `Only ${pagesRead} of ${pagesTotal} pages of this statement could be read, so it wasn't imported. You can upload a clearer copy of the full statement to try reading every page.`
-      : pagesTotal === pagesRead + 1
-        ? `Page ${pagesTotal} of this statement wasn't read, so it wasn't imported. You can upload the full statement again to try reading every page.`
-        : `Pages ${pagesRead + 1}–${pagesTotal} of this statement weren't read, so it wasn't imported. You can upload the full statement again to try reading every page.`;
+  // One wording for the card, Byte and commit-import (src/shared/importHoldSentences).
+  const message = pagesNotReadSentence({ pagesRead, pagesTotal, reason });
   return { reason, pagesRead, pagesTotal, message };
 }
 
@@ -374,9 +371,12 @@ export function evaluateReadinessFromInputs(input: {
     else { state = 'held'; held = { code: gate.reason, details: gate.details ?? null }; }
   }
   const evidence = { ...base, decidedBy, method, periodCheck, held, stagedTotals: input.stagedTotals ?? null };
-  // The evaluation id covers the rules version, the rows and everything the decision read.
+  // The evaluation id covers the rules version, the rows and everything the decision read, AND the exact OCR
+  // run (its document-seal signature): a re-read voids an earlier approval even when it reads the same rows.
+  const docRunSig = (input.extractedData as { docSeal?: { sig?: unknown } } | null | undefined)?.docSeal?.sig;
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
+    run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
     b: sbd.reconciliationBasis ?? null, p: sbd.printedPeriodFromText ?? null, a: sbd.attestedBalances ?? null,
@@ -461,6 +461,8 @@ export type StagedFetch = { complete: boolean; truncated: boolean; rowsFetched: 
 export type ReadinessInputs = {
   importRow: { id: string; user_id: string; status: string | null; document_id: string | null; statement_breakdown_json: unknown };
   extractedData: unknown;
+  /** The document's upload time (for the 72 h re-read window); optional for older callers. */
+  documentCreatedAt?: string | null;
   stagedRows: StagedRow[];
   /** Read completeness of the staged rows (paged; Prime HQ P5 note 3). */
   stagedFetch: StagedFetch;
@@ -530,16 +532,18 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
   if (impErr) return { ok: false, error: 'read_failed' };
   if (!imp) return { ok: false, error: 'not_found' };
   let extractedData: unknown = null;
+  let documentCreatedAt: string | null = null;
   if (imp.document_id) {
     const { data: doc, error: docErr } = await sb.from('user_documents')
-      .select('extracted_data').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle();
+      .select('extracted_data, created_at').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle();
     if (docErr) return { ok: false, error: 'read_failed' };
     extractedData = doc?.extracted_data ?? null;
+    documentCreatedAt = typeof doc?.created_at === 'string' ? doc.created_at : null;
   }
   const staged = await readStagedRows(sb, importId, userId);
   if (!staged.ok) return { ok: false, error: 'read_failed' };
   const stagedTotals = await stagedTotalsFor(staged.rows, staged.fetch);
-  return { ok: true, inputs: { importRow: imp, extractedData, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
+  return { ok: true, inputs: { importRow: imp, extractedData, documentCreatedAt, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
 }
 
 // ── Server-signed verification evidence (owner decision 3, option B; design §8.11-2) ───────────────────
