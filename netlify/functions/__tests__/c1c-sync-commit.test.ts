@@ -424,6 +424,44 @@ describe('commit-import — ownership', () => {
     expect(r.json).toMatchObject({ reason: 'no_statement_totals', verification: 'limited' });
     expect(db.transactions).toHaveLength(0);
   });
+
+  // Step 4: totals read from the statement's own text (a channel different from Claude's rows) decide.
+  it('independent totals (universal reader) that match the rows → reconciled as "independent"', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' },
+      printedTotalsSources: { claude_vision: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
+      printedTotalsCheck: { rowsSource: 'claude_vision' },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'independent' });
+  });
+
+  it('independent totals that DISAGREE with the rows hold, even when Claude\'s own totals agree (§C5)', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' },
+      printedTotalsSources: { claude_vision: { totalDeducted: 12.5, totalAdded: 300, source: 'claude_vision' }, ocr_text: { totalDeducted: 99, totalAdded: 300, source: 'universal_text_reader' } },
+      printedTotalsCheck: { rowsSource: 'claude_vision' },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json).toMatchObject({ reason: 'reconciliation_failed', verification: 'failed' });
+    expect(db.transactions).toHaveLength(0);
+  });
+
+  it('rows read from the OCR text itself: the OCR-text totals are the same channel, never "independent"', async () => {
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = {
+      statementTotals: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' },
+      printedTotalsSources: { ocr_text: { totalDeducted: 12.5, totalAdded: 300, source: 'universal_text_reader' } },
+      printedTotalsCheck: { rowsSource: 'ocr_text' },
+    };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(imp.statement_breakdown_json.reconciliationVerification).toMatchObject({ state: 'same_source' });
+  });
 });
 
 describe('commit-import — batch keeps the verified identity', () => {

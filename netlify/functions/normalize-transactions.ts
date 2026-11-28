@@ -11,6 +11,7 @@ import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
+import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -1102,7 +1103,8 @@ async function processNormalizationInBackground(
     // "no transactions found" early-return at line ~1031 and got skipped on that path.
     // parseBmoStatementTotals returns null for non-BMO statements â†’ field stays unset.
     try {
-      const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText);
+      // Step 4: the generic label-based reader (universalTotalsReader) when the BMO parser finds nothing.
+      const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText) ?? readPrintedTotalsUniversal(guardedOcrInputText);
       if (bmoTotalsEarly) {
         const { data: importSbdRowEarly } = await sb
           .from('imports')
