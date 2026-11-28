@@ -200,13 +200,15 @@ const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
 const approveStatement = await import('../approve-statement');
 const readinessFn = await import('../import-readiness');
 const readinessLib = await import('../_shared/importReadiness');
+const tmLib = await import('../_shared/transactionMatch');
 let workerRunSeq = 0;
 /**
  * What the OCR worker does (plan 8.14): sign the document AND record that run as authoritative in the
  * server-only document_evidence_runs (one row per document; the newest run replaces the older).
  */
 function workerSeal(documentId: string, userId: string, text: string, coverage: unknown, runId?: string) {
-  const seal = readinessLib.signDocumentEvidence(documentId, userId, text, coverage, runId ?? `job-test:${++workerRunSeq}`);
+  // A Google Vision OCR text channel (non-model, independent), signed into the seal like the worker does.
+  const seal = readinessLib.signDocumentEvidence(documentId, userId, text, coverage, runId ?? `job-test:${++workerRunSeq}`, 'google_vision_ocr');
   if (seal) {
     db.document_evidence_runs = [
       ...((db.document_evidence_runs || []) as Row[]).filter((r) => r.document_id !== documentId),
@@ -233,8 +235,21 @@ async function sealAsServer(importId: string) {
     const pageCoverage = doc.extracted_data?.pageCoverage ?? { pagesTotal: 1, pagesRead: 1, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read', reader: 'embedded_text' };
     doc.extracted_data = { ...(doc.extracted_data || {}), pageCoverage, docSeal: workerSeal(String(doc.id), USER_A, '', pageCoverage) };
   }
+  addE4(importId);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
   return readinessLib.writeEvidenceSeal(fakeClient as any, importId, USER_A, 'test-normalize');
+}
+/**
+ * What normalize records for a well-formed statement: every staged row found on its own line of the statement
+ * text (E4). Tests about E4 set transactionMatch themselves (including null for "not recorded").
+ */
+function addE4(importId: string) {
+  const imp = db.imports.find((i) => i.id === importId);
+  if (imp && imp.statement_breakdown_json && !('transactionMatch' in imp.statement_breakdown_json)) {
+    const rows = db.transactions_staging.filter((r) => r.import_id === importId).map((r) => r.data_json);
+    const text = rows.map((r) => `${r.date} ${String(r.merchant || r.description || '').toUpperCase()} ${Math.abs(Number(r.amount)).toFixed(2)}${Number(r.amount) > 0 ? ' CR' : ''}`).join(String.fromCharCode(10));
+    imp.statement_breakdown_json = { ...imp.statement_breakdown_json, transactionMatch: tmLib.matchTransactions({ rows, statementText: text, rowsSource: 'claude_vision', accountClass: 'deposit' }) };
+  }
 }
 async function commitAsCustomer(importId: string) {
   await sealAsServer(importId);
@@ -636,8 +651,9 @@ describe('shared import approval: one signed customer approval per statement (ow
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     if (l.ok) await readinessLib.refreshSealIfRowsChanged(fakeClient as any, l.inputs, IMP_A, USER_A);
     const r2 = await invoke(commit.handler, userA, { importId: IMP_A });
-    expect(r2.statusCode).toBe(409);
-    expect(r2.json.error).toBe('approval_stale');
+    // E4 (owner): the edited row is no longer on its source line → held, before the (stale) approval is even used.
+    expect(r2.statusCode).toBe(422);
+    expect(r2.json.error).toBe('rows_not_found_in_statement_text');
     expect(db.transactions).toHaveLength(0);
   });
 
@@ -664,7 +680,7 @@ describe('shared import approval: one signed customer approval per statement (ow
   });
 
   it('a statement without printed totals and without the section 3 evidence is HELD (joint review 9.9), not approvable', async () => {
-    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = {};
+    db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { transactionMatch: null }; // E4 not recorded
     await sealAsServer(IMP_A);
     const c = await current();
     expect(c.state).toBe('held');
@@ -826,6 +842,7 @@ describe('shared import approval: one signed customer approval per statement (ow
       const doc = db.user_documents.find((d) => d.id === DOC_A)!;
       doc.extracted_data = { pageCoverage: cov, docSeal: workerSeal(DOC_A, USER_A, '', cov, runId) };
       db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+      addE4(IMP_A);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
       expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('sealed');
       return doc;
@@ -971,14 +988,16 @@ describe('shared import approval: one signed customer approval per statement (ow
     it('E1 is computed from the INDEPENDENT reading only; Claude\'s own balances or a same-channel reading never count', () => {
       const f = readinessLib.statementLimitedEvidence;
       // deposit: 100 - 12.50 + 300 = 387.50
-      expect(f({ sbd: indep(100, 387.5), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('pass');
-      expect(f({ sbd: indep(100, 387.6), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('fail'); // > $0.05
-      expect(f({ sbd: { ...indep(100, 387.5), printedTotalsCheck: { rowsSource: 'ocr_text' } }, stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('unavailable');
-      expect(f({ sbd: { printedTotalsSources: { claude_vision: { openingBalance: 100, closingBalance: 387.5, source: 'claude_vision' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } }, stagedRows: rows([-12.5, 300]) as never, coverageComplete: true }).e1).toBe('unavailable');
+      expect(f({ sbd: indep(100, 387.5), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true, textIndependent: true }).e1).toBe('pass');
+      expect(f({ sbd: indep(100, 387.6), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true, textIndependent: true }).e1).toBe('fail'); // > $0.05
+      // Arch HQ: balances read from a MODEL transcription (Claude PDF fallback text) are never independent.
+      expect(f({ sbd: indep(100, 387.5), stagedRows: rows([-12.5, 300]) as never, coverageComplete: true, textIndependent: false }).e1).toBe('unavailable');
+      expect(f({ sbd: { ...indep(100, 387.5), printedTotalsCheck: { rowsSource: 'ocr_text' } }, stagedRows: rows([-12.5, 300]) as never, coverageComplete: true, textIndependent: true }).e1).toBe('unavailable');
+      expect(f({ sbd: { printedTotalsSources: { claude_vision: { openingBalance: 100, closingBalance: 387.5, source: 'claude_vision' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } }, stagedRows: rows([-12.5, 300]) as never, coverageComplete: true, textIndependent: true }).e1).toBe('unavailable');
     });
 
     it('E1 + E3 alone are NOT sufficient (E2 / E4 required): held, not approvable even WITH an acknowledgement', async () => {
-      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(indep(100, 387.5))) };
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(indep(100, 387.5))), transactionMatch: null };
       await sealAsServer(IMP_A);
       const c = await current();
       expect(c.reason).toBe('no_statement_totals');
@@ -1127,6 +1146,108 @@ describe('shared import approval: one signed customer approval per statement (ow
         expect(a.statusCode === 200, name).toBe(c.approvable);
         if (!c.approvable) expect(c.notApprovableReason, name).toBeTruthy();
       }
+    });
+  });
+
+  // Owner decision "INDEPENDENT EVIDENCE" (Prime HQ + Arch HQ acceptance bar): independently reconciled totals with
+  // transaction evidence UNAVAILABLE (decided from the text only) → LIMITED, never ready / verified, with two
+  // separate confirmations. Each condition below fails on its own.
+  describe('E4 unavailable + independent totals → limited (owner), and every condition is required', () => {
+    const UNAVAIL = (rows: number) => ({ version: 'transaction-match/v1', channel: 'statement_text', rowsSource: 'claude_vision', rows, matched: 0, directionUnconfirmed: 0, unmatched: 0, matchedKeys: [], pass: false, status: 'unavailable', unavailableReason: 'no_candidate_lines' });
+    const setUnavailable = async (extra: Record<string, unknown> = {}) => {
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...JSON.parse(JSON.stringify(READY)), transactionMatch: UNAVAIL(2), ...extra };
+      await sealAsServer(IMP_A);
+    };
+    const BOTH = ['limited_verification_confirmed', 'transactions_reviewed'];
+    const approve = (c: { evaluationId: string; rowsFingerprint: string }, confirms?: string[]) => invoke(approveStatement.handler, userA, {
+      importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint,
+      ...(confirms ? { acknowledgement: { kind: 'limited_verification', confirms } } : {}),
+    });
+
+    it('all conditions met → limited (kind limited, verification stays independent, never ready); approve needs BOTH confirmations; commit succeeds', async () => {
+      await setUnavailable();
+      const c = await current();
+      expect(c).toMatchObject({ state: 'limited', reason: 'transaction_check_unavailable', verification: 'independent', limitedApproval: 'limited', approvable: true, requiredConfirmations: BOTH });
+      expect((await approve(c)).json.error).toBe('confirmations_required');
+      expect((await approve(c, ['transactions_reviewed'])).statusCode).toBe(409); // 6: the limited confirmation alone missing
+      expect((await approve(c, ['limited_verification_confirmed'])).statusCode).toBe(409); // 5: the review alone missing
+      const ok = await approve(c, BOTH);
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json.kind).toBe('limited');
+      expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(200);
+    });
+
+    it('1. totals NOT independently reconciled (text from a MODEL transcription, e.g. the Claude PDF fallback) → not approvable', async () => {
+      await setUnavailable();
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      const cov = doc.extracted_data.pageCoverage;
+      const s = readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov, 'job-m:1', 'claude_pdf_text')!;
+      db.document_evidence_runs = [{ document_id: DOC_A, user_id: USER_A, run_id: s.runId, doc_seal_sig_hash: createHash('sha256').update(s.sig).digest('hex') }];
+      doc.extracted_data = { pageCoverage: cov, docSeal: s };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize');
+      const c = await current();
+      expect(c.verification).not.toBe('independent');
+      expect(c.approvable).toBe(false);
+      expect(c.state).not.toBe('limited');
+    });
+
+    it('a FORGED text channel (model text relabelled as Google OCR after signing) → the seal is invalid → held', async () => {
+      await setUnavailable();
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      const cov = doc.extracted_data.pageCoverage;
+      const s = readinessLib.signDocumentEvidence(DOC_A, USER_A, '', cov, 'job-m:2', 'claude_pdf_text')!;
+      db.document_evidence_runs = [{ document_id: DOC_A, user_id: USER_A, run_id: s.runId, doc_seal_sig_hash: createHash('sha256').update(s.sig).digest('hex') }];
+      doc.extracted_data = { pageCoverage: cov, docSeal: { ...s, textChannel: 'google_vision_ocr' } };
+      expect(readinessLib.documentSealValid(DOC_A, USER_A, asLoaded(DOC_A, doc.extracted_data))).toBe(false);
+      expect(await current()).toMatchObject({ state: 'held', reason: 'evidence_unverified', approvable: false });
+    });
+
+    it('2. page coverage incomplete → held pages_not_read, not approvable', async () => {
+      const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+      const part = { pagesTotal: 3, pagesRead: 2, truncated: true, earlyStopped: false, earlyStopReason: null, incomplete: true, reason: 'page_cap' };
+      doc.extracted_data = { pageCoverage: part, docSeal: workerSeal(DOC_A, USER_A, '', part) };
+      await setUnavailable();
+      expect(await current()).toMatchObject({ state: 'held', reason: 'pages_not_read', approvable: false });
+    });
+
+    it('3a. a known transaction discrepancy (E4 FAIL: candidate lines, rows not on them) → held, never limited', async () => {
+      await setUnavailable({ transactionMatch: { ...UNAVAIL(2), status: 'fail', unavailableReason: null } });
+      expect(await current()).toMatchObject({ state: 'held', approvable: false });
+      expect((await current()).evidence.held?.code).toBe('rows_not_found_in_statement_text');
+    });
+
+    it('3b. rows outside the printed statement period → held, never limited', async () => {
+      await setUnavailable({ printedPeriodFromText: { start: '2025-01-01', end: '2025-01-31', basis: 'printed_range' } });
+      const c = await current();
+      expect(c.state).toBe('held');
+      expect(c.approvable).toBe(false);
+      expect(c.evidence.held?.code).toBe('rows_outside_period');
+    });
+
+    it('4a. another safeguard failing (evidence modified after sealing) → held', async () => {
+      await setUnavailable();
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json.transactionMatch = { ...UNAVAIL(2), unavailableReason: 'rows_from_text' };
+      expect(await current()).toMatchObject({ state: 'held', reason: 'evidence_unverified', approvable: false });
+    });
+
+    it('4b. another safeguard failing (statement in US dollars) → held', async () => {
+      await setUnavailable({ statementCurrency: { code: 'USD', basis: 'printed' } });
+      const c = await current();
+      expect(c).toMatchObject({ state: 'held', approvable: false });
+      expect(c.evidence.held?.code).toBe('currency_not_supported');
+    });
+
+    it('E4 never recorded (a processing failure) is not "unavailable" → held transaction_check_not_recorded', async () => {
+      await setUnavailable({ transactionMatch: null });
+      const c = await current();
+      expect(c).toMatchObject({ state: 'held', approvable: false });
+      expect(c.evidence.held?.code).toBe('transaction_check_not_recorded');
+    });
+
+    it('assumed CAD adds currency_confirmed to the required set', async () => {
+      await setUnavailable({ statementCurrency: { code: 'CAD', basis: 'assumed_default' } });
+      expect((await current()).requiredConfirmations).toEqual(['currency_confirmed', 'limited_verification_confirmed', 'transactions_reviewed']);
     });
   });
 
@@ -1533,6 +1654,8 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
     imp().status = 'parsed';
     // normalize (job-token path) clears the pending re-read when it re-stages.
     imp().statement_breakdown_json = { ...imp().statement_breakdown_json, ...JSON.parse(JSON.stringify(READY)), reread: { pending: false } };
+    delete imp().statement_breakdown_json.transactionMatch;
+    addE4(IMP_A);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     expect(await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize')).toBe('sealed');
   }
@@ -1558,6 +1681,7 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
     // A genuine sealed run r1 approved by the customer, whose document seal is later lost (unsigned again).
     doc().extracted_data = { pageCoverage: FULL, docSeal: workerSeal(DOC_A, USER_A, '', FULL, 'job-1:r1') };
     imp().statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    addE4(IMP_A);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
     await readinessLib.writeEvidenceSeal(fakeClient as any, IMP_A, USER_A, 'normalize');
     const before = await current();

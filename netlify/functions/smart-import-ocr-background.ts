@@ -30,6 +30,7 @@ import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
 import {
   authoritativeRunIs, documentSealValid, loadDocumentEvidence, pathPageCoverage, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence,
+  textChannelFor,
 } from './_shared/importReadiness.js';
 import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
 import {
@@ -2913,6 +2914,9 @@ export const handler: Handler = async (event, context) => {
     let ocrText: string;
     let ocrPageTexts: string[] | null = null;
     let ocrProvider: OCRProvider | null = null;
+    // Arch HQ (E4 review): the channel that PRODUCED the stored text, signed into the document seal. Only
+    // non-model OCR / embedded text counts as independent evidence (E1, E4, 'independent' totals).
+    let textChannel: string | null = null;
     let ocrDurationMs: number | null = null;
     let ocrPages: number | undefined;
     let ocrPageLimitReached = false;
@@ -2951,6 +2955,7 @@ export const handler: Handler = async (event, context) => {
       ocrText = ocrResult.text;
       ocrPageTexts = ocrResult.pageTexts ?? null;
       ocrProvider = ocrResult.provider;
+      textChannel = textChannelFor(ocrProvider);
       ocrDurationMs = ocrResult.durationMs;
       ocrPages = ocrResult.pages;
       ocrPageLimitReached = !!ocrResult.pageLimitReached;
@@ -3003,6 +3008,7 @@ export const handler: Handler = async (event, context) => {
             : scannedPdfMerged.engineUsed.includes('vision')
               ? 'vision'
               : 'ocrspace';
+          textChannel = textChannelFor(ocrProvider, scannedPdfMerged.engineUsed);
           ocrPages = scannedPdfMerged.pages;
           fallbackUsed = true;
           handoffSource = 'scanned_pdf_fallback';
@@ -3055,6 +3061,7 @@ export const handler: Handler = async (event, context) => {
               if (gvText.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(gvText)) {
                 ocrText = gvText;
                 ocrProvider = 'vision';
+                textChannel = textChannelFor(ocrProvider);
                 ocrPages = undefined;
                 fallbackUsed = true;
                 handoffSource = 'google_vision_pdf_direct';
@@ -3160,8 +3167,9 @@ export const handler: Handler = async (event, context) => {
               );
               if (claudeResult.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(claudeResult)) {
                 ocrText = claudeResult;
-                ocrProvider = 'openai_vision'; // closest existing provider type
+                ocrProvider = 'openai_vision'; // provider type only; the TEXT channel is recorded truthfully below
                 ocrPages = undefined;
+                textChannel = 'claude_pdf_text'; // Arch HQ: a model transcription, never independent evidence
                 fallbackUsed = true;
                 handoffSource = 'claude_vision_pdf_direct';
                 recoveredViaClaudeVisionPdf = true;
@@ -3221,6 +3229,7 @@ export const handler: Handler = async (event, context) => {
                 : emergencyPass.engineUsed.includes('openai_vision')
                   ? 'openai_vision'
                   : 'ocrspace';
+              textChannel = textChannelFor(ocrProvider, emergencyPass.engineUsed);
               ocrPages = emergencyPass.pages;
               fallbackUsed = true;
               handoffSource = 'emergency_scanned_provider_pass';
@@ -3253,6 +3262,7 @@ export const handler: Handler = async (event, context) => {
               scannedPdfMerged = imageOnly;
               ocrText = imageOnlyText;
               ocrProvider = 'vision';
+              textChannel = textChannelFor(ocrProvider);
               ocrPages = imageOnly.pages;
               fallbackUsed = true;
               handoffSource = 'strict_structure_image_only_ocr';
@@ -3331,6 +3341,7 @@ export const handler: Handler = async (event, context) => {
             ocrText = readableIslands;
             rescuedTextForHandoff = readableIslands;
             ocrProvider = 'embedded_pdf_parse';
+            textChannel = textChannelFor(ocrProvider);
             ocrPages = undefined;
             fallbackUsed = true;
             handoffSource = 'raw_stream_compat_rescue';
@@ -3371,6 +3382,7 @@ export const handler: Handler = async (event, context) => {
             ocrText = rawStreamText;
             rescuedTextForHandoff = rawStreamText;
             ocrProvider = 'embedded_pdf_parse';
+            textChannel = textChannelFor(ocrProvider);
             ocrPages = undefined;
             fallbackUsed = true;
             handoffSource = 'raw_stream_fallback';
@@ -3496,6 +3508,7 @@ export const handler: Handler = async (event, context) => {
           : scannedPdfMerged.engineUsed.includes('vision')
             ? 'vision'
             : 'ocrspace';
+        textChannel = textChannelFor(ocrProvider, scannedPdfMerged.engineUsed);
         ocrPages = scannedPdfMerged.pages;
         fallbackUsed = Boolean(scannedPdfMerged.fallbackUsed);
         handoffSource = 'scanned_pdf_fallback';
@@ -3585,6 +3598,7 @@ export const handler: Handler = async (event, context) => {
         if (fallbackNormalized.confidence.overall > normalizedPreGuard.confidence.overall) {
           ocrText = fallbackResult.text;
           ocrProvider = fallbackResult.provider;
+          textChannel = textChannelFor(ocrProvider);
           ocrDurationMs = (ocrDurationMs || 0) + fallbackResult.durationMs;
           ocrPages = fallbackResult.pages || ocrPages;
           fallbackUsed = true;
@@ -4092,6 +4106,7 @@ export const handler: Handler = async (event, context) => {
     const docSealForRun = signDocumentEvidence(
       String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
       `${ocrJobId ?? 'run'}:${randomUUID()}`,
+      textChannel ?? textChannelFor(ocrProvider),
     );
     const runRecord = await recordAuthoritativeRun(sb, String(docId), String(effectiveUserId), docSealForRun, runBaseline);
     // CAS steps 3-4: a run superseded by a newer one writes nothing to the document and starts no normalize.

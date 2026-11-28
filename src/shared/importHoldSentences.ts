@@ -94,6 +94,13 @@ export function holdSentence(
       return make(code, "Byte checked this statement's totals against the transactions it read, but not against a separate reading yet, so it can't be added right now. It stays here, and nothing is added.", 'none');
     case 'limited_evidence_insufficient':
       return make(code, `This statement doesn't print totals, and Byte doesn't yet have enough other evidence to check it, ${HELD}`, 'none');
+    case 'rows_not_found_in_statement_text':
+      return make(code, `Some transactions Byte read couldn't be matched against independent statement evidence, ${HELD}`, 'upload_again');
+    case 'transaction_check_unavailable':
+      // Limited (owner): totals matched an independent reading; the individual transactions couldn't be checked.
+      return make(code, "The totals match your statement's printed totals, but Byte couldn't check the individual transactions against independent statement evidence. Please look over the transactions before adding them; this is limited verification.", 'none');
+    case 'transaction_check_not_recorded':
+      return make(code, `Byte couldn't finish checking the transactions against independent statement evidence, ${HELD}`, 'upload_again');
     case 'no_staged_rows':
       return make(code, `No transactions were read from this statement, ${HELD}`, 'upload_again');
     default:
@@ -106,7 +113,7 @@ export const HOLD_CODES = [
   'pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals',
   'rows_outside_period', 'page_coverage_unavailable', 'evidence_unverified', 'read_incomplete', 'coverage_unsigned',
   'coverage_check_unavailable', 'approval_check_unavailable', 'approval_stale', 'not_approvable',
-  'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient',
+  'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient', 'rows_not_found_in_statement_text', 'transaction_check_unavailable', 'transaction_check_not_recorded',
 ] as const;
 
 /**
@@ -116,4 +123,5 @@ export const HOLD_CODES = [
 export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
   transactions_reviewed: "I've looked over these transactions",
   currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
+  limited_verification_confirmed: "I understand Byte couldn't check the individual transactions against independent statement evidence",
 };
