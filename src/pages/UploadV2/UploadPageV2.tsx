@@ -513,7 +513,7 @@ export default function UploadPageV2() {
         }
         const msg = dupeResult.status === 'purged'
           ? `Source document was purged but transactions remain: ${current.file.name}`
-          : `This file has already been uploaded: ${current.file.name}. Delete the existing statement from History first if you want to re-import.`;
+          : `This file has already been uploaded: ${current.file.name}.`;
         toast.error(msg);
         updateItem(current.id, { status: "failed", error: "Duplicate file" });
         processingRef.current = false;
@@ -642,7 +642,7 @@ export default function UploadPageV2() {
           }
           const msg = dupeResult.status === 'purged'
             ? `Source document was purged but transactions remain: ${next.file.name}`
-            : `This file has already been uploaded: ${next.file.name}. Delete the existing statement from History first if you want to re-import.`;
+            : `This file has already been uploaded: ${next.file.name}.`;
           toast.error(msg);
           updateItem(next.id, { status: "failed", error: "Duplicate file" });
           processingRef.current = false;

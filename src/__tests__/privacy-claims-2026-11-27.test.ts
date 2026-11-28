@@ -51,6 +51,22 @@ describe('Upload page', () => {
   });
 });
 
+describe('Statement history removal wording', () => {
+  // History "delete" hard-deletes transactions (snapshotted for Trash), soft-deletes the import and
+  // leaves the original file and its text in place (Attachments HQ, 2026-11-27).
+  const h = read('src/components/upload/StatementHistory.tsx');
+  it('never says the statement is permanently deleted', () => {
+    expect(h).not.toMatch(/permanently delete|Delete permanently|delete and re-upload|delete and try again/i);
+  });
+  it('says the original file is kept and Trash can restore', () => {
+    expect(h).toMatch(/restore it later from Trash\. Your original statement file is kept for now\./);
+    expect(h).toMatch(/Your original statement file is still kept for now\./);
+  });
+  it('the duplicate message gives no instruction that does not work', () => {
+    expect(read('src/pages/UploadV2/UploadPageV2.tsx')).not.toMatch(/Delete the existing statement from History first/);
+  });
+});
+
 const LIVE = [
   'index.html',
   'src/pages/AuthV2/LoginPageV2.tsx',
