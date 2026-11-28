@@ -4,7 +4,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { attachForDiscussion, CHAT_DOCUMENT_FAILURE_LABELS, RETRYABLE_CHAT_DOCUMENT_FAILURES } from '../attachForDiscussion';
+import { attachForDiscussion, CHAT_DOCUMENT_FAILURE_LABELS, PAPERCLIP_UNAVAILABLE_MESSAGE, RETRYABLE_CHAT_DOCUMENT_FAILURES } from '../attachForDiscussion';
 import type { UploadChatDocumentResult, UploadableFile } from '../uploadChatDocument';
 
 const file = Object.assign(new Blob(['x'], { type: 'application/pdf' }), { name: 'a.pdf' }) as UploadableFile;
@@ -16,9 +16,13 @@ describe('attachForDiscussion', () => {
     expect(await attachForDiscussion({ file, authToken: 't', uploader: up })).toEqual({ kind: 'attached', documentId: 'doc-1', pages: 2 });
   });
 
-  it('feature off on the server (or an older deploy) → fallback to the existing import path', async () => {
-    expect(await attachForDiscussion({ file, authToken: 't', uploader: with_({ ok: false, reason: 'disabled', documentId: null }) })).toEqual({ kind: 'fallback_import' });
-    expect(await attachForDiscussion({ file, authToken: 't', uploader: with_({ ok: false, reason: 'server_mismatch', documentId: 'd' }) })).toEqual({ kind: 'fallback_import' });
+  // Owner decision 2026-11-27 ("Honest message"): the paperclip never falls back to an import.
+  it('feature off on the server (or an older deploy) → unavailable, never an import; one upload attempt only', async () => {
+    const off = with_({ ok: false, reason: 'disabled', documentId: null });
+    expect(await attachForDiscussion({ file, authToken: 't', uploader: off })).toEqual({ kind: 'unavailable' });
+    expect(off).toHaveBeenCalledTimes(1);
+    expect(await attachForDiscussion({ file, authToken: 't', uploader: with_({ ok: false, reason: 'server_mismatch', documentId: 'd' }) })).toEqual({ kind: 'unavailable' });
+    expect(PAPERCLIP_UNAVAILABLE_MESSAGE).toBe("Attaching files to chat isn't available yet. To import a statement, use Upload.");
   });
 
   it('other failures → agreed plain-language labels, never raw codes; cancel → no chip', async () => {
@@ -54,19 +58,25 @@ describe('PrimeChatV2 paperclip wiring (static)', () => {
   const src = fs.readFileSync(path.resolve(__dirname, '../../../pages/PrimeChatV2/PrimeChatV2.tsx'), 'utf8');
   const cb = src.slice(src.indexOf('const processFile = useCallback'), src.indexOf('}, [userId, session, sendMessage]);'));
 
-  it('PDF/images try attach-for-discussion first and send the documentId to chat', () => {
+  it('PDF/images try attach-for-discussion and send the documentId to chat', () => {
     expect(cb).toMatch(/await attachForDiscussion\(\{ file, authToken \}\)/);
     expect(cb).toMatch(/sendMessage\(`I've attached \$\{file\.name\}[^`]*`, \{ documentIds: \[attached\.documentId\] \}\)/);
-    // attached → returns before the import pipeline
-    const attachedIdx = cb.indexOf('if (attached.kind === "attached")');
-    const importIdx = cb.indexOf('await runSmartImportPipeline(');
-    expect(attachedIdx).toBeGreaterThan(0);
-    expect(importIdx).toBeGreaterThan(attachedIdx);
-    expect(cb.slice(attachedIdx, importIdx)).toMatch(/return;[\s\S]*if \(attached\.kind === "failed"\)[\s\S]*return;/);
   });
 
-  it('spreadsheets keep the existing import path', () => {
-    expect(cb.indexOf('isSpreadsheetFile(file.name)')).toBeLessThan(cb.indexOf('attachForDiscussion'));
-    expect(cb).toMatch(/handleSpreadsheetUpload\(file, userId, authToken\)/);
+  // Owner decision 2026-11-27 ("Honest message"): the paperclip NEVER imports.
+  it('unavailable (feature off / server mismatch) → the owner message near the composer, nothing sent to Prime', () => {
+    const block = cb.slice(cb.indexOf('if (attached.kind === "unavailable")'));
+    expect(block).toMatch(/^if \(attached\.kind === "unavailable"\) \{\s*setUploadMessages\(prev => prev\.filter\(m => m\.id !== msgId\)\);\s*toast\(PAPERCLIP_UNAVAILABLE_MESSAGE\);\s*return;/);
+  });
+
+  it('spreadsheets get the same message and never reach an import', () => {
+    expect(cb).toMatch(/if \(isSpreadsheetFile\(file\.name\)\) \{\s*toast\(PAPERCLIP_UNAVAILABLE_MESSAGE\);\s*return;\s*\}/);
+  });
+
+  it('no import path is left in the paperclip handler (or the page)', () => {
+    expect(cb).not.toMatch(/runSmartImportPipeline|handleSpreadsheetUpload|process-spreadsheet|approve-import|commit-import/);
+    expect(src).not.toMatch(/runSmartImportPipeline\(|process-spreadsheet|function handleSpreadsheetUpload/);
+    // Prime is never told an upload happened ("I just uploaded …, summarize it")
+    expect(src).not.toMatch(/I just uploaded/);
   });
 });

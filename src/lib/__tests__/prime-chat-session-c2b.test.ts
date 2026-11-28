@@ -185,7 +185,9 @@ describe('wiring', () => {
   it('PrimeChatV2 verifies ownership BEFORE switching, persists the selection, and sends nothing', () => {
     const start = v2.indexOf('const [requestedSessionId, setRequestedSessionId] = useAtom(primeRequestedSessionIdAtom);');
     expect(start).toBeGreaterThan(0);
-    const block = v2.slice(start, v2.indexOf('// ── Process file through the import pipeline ──', start));
+    const end = v2.indexOf('// ── Paperclip: attach a file for DISCUSSION only ──', start);
+    expect(end).toBeGreaterThan(start); // the block must end where the paperclip handler begins
+    const block = v2.slice(start, end);
     // T-H2: the shared check (user AND Prime employee) replaced verifyOwnedPrimeSession here.
     const verify = block.indexOf("verifyOwnedSession(getSupabase(), userId, target, 'prime-boss')");
     expect(verify).toBeGreaterThan(0);

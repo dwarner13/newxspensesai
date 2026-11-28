@@ -21,8 +21,8 @@ import { buildTagReviewPath } from "@/lib/tagReview";
 import { getSupabase } from "@/lib/supabase";
 import { useUnifiedChatEngine } from "@/hooks/useUnifiedChatEngine";
 import { TypingMessage } from "@/components/chat/TypingMessage";
-import { runSmartImportPipeline } from "@/lib/smartImport/runSmartImportPipeline";
-import { attachForDiscussion } from "@/lib/chatDocuments/attachForDiscussion";
+import { attachForDiscussion, PAPERCLIP_UNAVAILABLE_MESSAGE } from "@/lib/chatDocuments/attachForDiscussion";
+import toast from "react-hot-toast";
 import {
   usePrimeBriefingData,
   buildSummaryText,
@@ -62,63 +62,8 @@ function isSpreadsheetFile(name: string): boolean {
   return ["xlsx", "xls", "csv"].includes(ext);
 }
 
-async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      resolve(result.includes(",") ? result.split(",")[1] : result);
-    };
-    reader.onerror = () => reject(new Error("Failed to read file"));
-    reader.readAsDataURL(file);
-  });
-}
-
-async function handleSpreadsheetUpload(
-  file: File,
-  userId: string,
-  authToken?: string,
-): Promise<{ success: boolean; import_id?: string; byte_message?: string; transaction_count?: number; error?: string }> {
-  const base64 = await fileToBase64(file);
-  // process-spreadsheet verifies the Supabase JWT (P0-C2a); x-user-id is only a must-match hint.
-  const response = await fetch("/.netlify/functions/process-spreadsheet", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-user-id": userId,
-      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-    },
-    body: JSON.stringify({ file_base64: base64, filename: file.name }),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Spreadsheet import failed");
-
-  if (data.import_id) {
-    const authHeaders: Record<string, string> = {
-      "Content-Type": "application/json",
-      "x-user-id": userId,
-    };
-    if (authToken) authHeaders["Authorization"] = `Bearer ${authToken}`;
-
-    await fetch("/.netlify/functions/approve-import", {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({ importId: data.import_id }),
-    });
-
-    const commitRes = await fetch("/.netlify/functions/commit-import", {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({ importId: data.import_id }),
-    });
-    const commitData = await commitRes.json();
-    if (commitData.committed) {
-      data.transaction_count = commitData.committed;
-    }
-  }
-
-  return data;
-}
+// The paperclip's spreadsheet import helper was removed on the owner's "Honest message" decision
+// (2026-11-27): the paperclip never imports. Statement imports are on the Upload page.
 
 interface PrimeChatV2ContentProps {
   onClose?: () => void;
@@ -655,69 +600,47 @@ export function PrimeChatV2Content({ onClose }: PrimeChatV2ContentProps) {
     setLastSession(null);
   }, [userId]);
 
-  // ── Process file through the import pipeline ──
+  // ── Paperclip: attach a file for DISCUSSION only ──
+  // Owner decision 2026-11-27 ("Honest message", via Prime HQ): the paperclip NEVER imports. Until
+  // chat documents are switched on (Gate A), it shows PAPERCLIP_UNAVAILABLE_MESSAGE near the composer
+  // (not as an agent message) and sends nothing to Prime. Spreadsheets are treated the same.
+  // Statement imports happen only on the Upload page.
   const processFile = useCallback(async (file: File) => {
     if (!userId) return;
     const msgId = `upload-${Date.now()}`;
     const authToken = session?.access_token;
+
+    if (isSpreadsheetFile(file.name)) {
+      toast(PAPERCLIP_UNAVAILABLE_MESSAGE);
+      return;
+    }
 
     // Show progress message
     setUploadMessages(prev => [...prev, { id: msgId, text: `Byte is processing ${file.name}...`, type: "info" }]);
     setBriefingCollapsed(true);
 
     try {
-      if (isSpreadsheetFile(file.name)) {
-        // Spreadsheet path: process-spreadsheet -> approve -> commit
-        const result = await handleSpreadsheetUpload(file, userId, authToken);
-        const successMsg = result.byte_message
-          || `Imported ${result.transaction_count ?? 0} transactions from ${file.name}`;
+      // Attachments C2: PDFs/images are attached for DISCUSSION (chat document, never imported).
+      const attached = await attachForDiscussion({ file, authToken });
+      if (attached.kind === "attached") {
         setUploadMessages(prev =>
-          prev.map(m => m.id === msgId ? { ...m, text: successMsg, type: "success" as const } : m)
+          prev.map(m => m.id === msgId ? { ...m, text: `Attached ${file.name} - ready to discuss.`, type: "success" as const } : m)
+        );
+        await sendMessage(`I've attached ${file.name}. Please read it and tell me what's in it.`, { documentIds: [attached.documentId] });
+        return;
+      }
+      if (attached.kind === "unavailable") {
+        setUploadMessages(prev => prev.filter(m => m.id !== msgId));
+        toast(PAPERCLIP_UNAVAILABLE_MESSAGE);
+        return;
+      }
+      if (attached.label) {
+        setUploadMessages(prev =>
+          prev.map(m => m.id === msgId ? { ...m, text: `${file.name}: ${attached.label}`, type: "error" as const } : m)
         );
       } else {
-        // Attachments C2: PDFs/images are attached for DISCUSSION (chat document, never imported).
-        // Until the owner activates chat documents on the server, this falls back to the existing
-        // import path below, so behaviour is unchanged.
-        const attached = await attachForDiscussion({ file, authToken });
-        if (attached.kind === "attached") {
-          setUploadMessages(prev =>
-            prev.map(m => m.id === msgId ? { ...m, text: `Attached ${file.name} - ready to discuss.`, type: "success" as const } : m)
-          );
-          await sendMessage(`I've attached ${file.name}. Please read it and tell me what's in it.`, { documentIds: [attached.documentId] });
-          return;
-        }
-        if (attached.kind === "failed") {
-          if (attached.label) {
-            setUploadMessages(prev =>
-              prev.map(m => m.id === msgId ? { ...m, text: `${file.name}: ${attached.label}`, type: "error" as const } : m)
-            );
-          } else {
-            setUploadMessages(prev => prev.filter(m => m.id !== msgId));
-          }
-          return;
-        }
-        // PDF/image path: full smart import pipeline (uploads to Supabase storage via smart-import-init)
-        const result = await runSmartImportPipeline({
-          userId,
-          source: "chat",
-          file,
-          fileName: file.name,
-          mimeType: file.type,
-          fileSize: file.size,
-          lastModified: file.lastModified || 0,
-          authToken,
-        });
-        const txCount = result.transactionCount ?? result.stats?.transactionCount ?? 0;
-        const successMsg = txCount > 0
-          ? `Processed ${file.name} - ${txCount} transactions imported.`
-          : `Processed ${file.name}. Byte is extracting transactions - this may take a moment.`;
-        setUploadMessages(prev =>
-          prev.map(m => m.id === msgId ? { ...m, text: successMsg, type: "success" as const } : m)
-        );
+        setUploadMessages(prev => prev.filter(m => m.id !== msgId));
       }
-
-      // Ask Prime to summarize the upload
-      await sendMessage(`I just uploaded ${file.name}, summarize it`);
     } catch (err: any) {
       const errorMsg = err?.message || "Upload failed. Please try again.";
       setUploadMessages(prev =>
