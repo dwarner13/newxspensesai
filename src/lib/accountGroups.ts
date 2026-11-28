@@ -40,7 +40,8 @@ export function detectIssuer(imp: ImportLike): string {
   if (/CANADIAN TIRE|TRIANGLE/.test(raw)) return 'Canadian Tire';
   if (/MBNA/.test(raw)) return 'MBNA';
   if (/CAPITAL ONE/.test(raw)) return 'Capital One';
-  return 'BMO'; // default for current corpus (unchanged existing behaviour)
+  // Owner 2026-11-28: an unidentified institution stays Unknown until verified; never assumed to be BMO.
+  return 'Unknown';
 }
 
 export function detectType(imp: ImportLike): AccountType {
