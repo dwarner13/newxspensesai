@@ -17,7 +17,8 @@ describe('registry matches how the code reads every flag (drift guard)', () => {
     '--', 'netlify/functions', 'src', ':!**/__tests__/**', ':!**/*.test.ts'], { encoding: 'utf8' });
   const inCode = new Map<string, Set<string>>();
   for (const m of out.matchAll(/\.([A-Z0-9_]+)\s*(?:===|!==)\s*['"]([A-Za-z0-9]+)['"]/g)) {
-    if (m[1] === 'NODE_ENV') continue;
+    // not on/off flags: runtime-mode strings set by the platform
+    if (m[1] === 'NODE_ENV' || m[1] === 'CONTEXT') continue;
     if (!inCode.has(m[1])) inCode.set(m[1], new Set());
     inCode.get(m[1])!.add(m[2]);
   }
