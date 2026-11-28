@@ -275,6 +275,36 @@ describe('commit-import — ownership', () => {
       expect(c.filters, `${c.table} ${c.op}`).toContainEqual(['user_id', USER_A]);
     }
   });
+
+  // Owner 2026-11-27 (no silent page truncation), AI Architecture HQ condition: an import whose
+  // statement was not read to the last page can NEVER reach committed, even when its totals match.
+  it('a statement whose pages were not all read is held (parsed_unreconciled) and nothing is committed', async () => {
+    const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+    doc.extracted_data = { pageCoverage: { pagesTotal: 14, pagesRead: 10, truncated: true, earlyStopped: false, earlyStopReason: null, incomplete: true, reason: 'page_cap' } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode).toBe(422);
+    expect(r.json.error).toBe('pages_not_read');
+    expect(r.json.message).toBe("Pages 11–14 of this statement weren't read, so it wasn't imported. Upload those pages, or review it before importing.");
+    expect(db.transactions).toHaveLength(0);
+    expect(db.imports.find((i) => i.id === IMP_A)?.status).toBe('parsed_unreconciled');
+  });
+
+  it('complete coverage (every page read) commits as before', async () => {
+    const doc = db.user_documents.find((d) => d.id === DOC_A)!;
+    doc.extracted_data = { pageCoverage: { pagesTotal: 3, pagesRead: 3, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: 'all_pages_read' } };
+    const r = await invoke(commit.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { importId: IMP_A });
+    expect(r.statusCode, r.body.slice(0, 400)).toBe(200);
+    expect(db.transactions.length).toBeGreaterThan(0);
+  });
+
+  it('pageCoverageHold wording per reason', () => {
+    expect(commit.pageCoverageHold(null)).toBeNull();
+    expect(commit.pageCoverageHold({ pageCoverage: { incomplete: false } })).toBeNull();
+    expect(commit.pageCoverageHold({ pageCoverage: { incomplete: true, reason: 'early_stop', pagesRead: 3, pagesTotal: 4 } })?.message)
+      .toBe("Page 4 of this statement wasn't read, so it wasn't imported. Upload that page, or review it before importing.");
+    expect(commit.pageCoverageHold({ pageCoverage: { incomplete: true, reason: 'pages_failed', pagesRead: 11, pagesTotal: 12 } })?.message)
+      .toBe("Only 11 of 12 pages of this statement could be read, so it wasn't imported. Upload a clearer copy, or review it before importing.");
+  });
 });
 
 describe('commit-import — batch keeps the verified identity', () => {
