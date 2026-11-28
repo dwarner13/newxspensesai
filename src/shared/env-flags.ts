@@ -56,6 +56,7 @@ export const FLAG_REGISTRY: readonly FlagSpec[] = Object.freeze([
   on('ENABLE_PDF_EMBEDDED_TEXT', 'server', 'extraction', ['1', 'true']),
   on('ENABLE_PRIME_KERNEL', 'server', 'feature', ['true']),
   on('FIELD_ENCRYPTION', 'server', 'security', ['true']),
+  on('IMPORT_TEXT_CORRECTIONS_LIMITED', 'server', 'security', ['1'], 'E5 plan 10.8 Q3 (owner decision pending): when on, rows the customer corrected from the statement text may make a statement LIMITED instead of held. Default OFF; exact 1.'),
   on('IMPORT_SAME_SOURCE_APPROVAL_TEST', 'server', 'security', ['1'], 'Owner 2026-11-28: same-source reconciliation is for CONTROLLED TESTING only until the production policy is approved. Default OFF; exact 1; never set in production or staging config. Since E4 is required (owner), same-source text can never reach ready, so this flag is effectively inert.'),
   on('KNOWLEDGE_PACKS', 'server', 'feature', ['true']),
   on('MAINTENANCE_MODE', 'server', 'runtime', ['true']),

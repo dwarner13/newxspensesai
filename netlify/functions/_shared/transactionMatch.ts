@@ -41,7 +41,30 @@ export type TransactionMatchEvidence = {
    */
   status: 'pass' | 'fail' | 'unavailable';
   unavailableReason: 'rows_from_text' | 'no_candidate_lines' | 'no_rows' | null;
+  /** E5 Tier A (plan 10, 10.7, 10.8): suggestions from the independent text when E4 fails; never applied here. */
+  suggestions?: RereadSuggestion[];
 };
+
+/**
+ * E5 Tier A suggestion (free, deterministic, from the independent statement text only):
+ *   - 'correction': a disputed row whose date + description are on exactly ONE unclaimed line with another amount
+ *     or direction (the line's direction must itself be proven: marker / running balance / convention);
+ *   - 'missing_row': an unclaimed transaction line that no row claims and no disputed row could be.
+ * Never from labelled balance / total / interest / summary lines (Arch A2). Ambiguity → no suggestion.
+ * Accepting one is a customer resolution (text_only): it never makes a row 'matched' (Prime / Arch, plan 10.7-10.8).
+ */
+export type RereadSuggestion = {
+  id: string;
+  kind: 'correction' | 'missing_row';
+  /** The current row this corrects (rowMatchKey), or null for a missing row. */
+  rowKey: string | null;
+  date: string;
+  description: string;
+  amount: number;
+  type: 'Purchase' | 'Credit' | 'Payment';
+};
+const MAX_SUGGESTIONS = 20;
+const NON_TRANSACTION_LINE = /\b(BALANCE|TOTAL|SUBTOTAL|INTEREST\s+(CHARGED|RATE|PAID\s+TO\s+DATE)|MINIMUM\s+PAYMENT|CREDIT\s+LIMIT|AVAILABLE\s+CREDIT|PAYMENT\s+DUE|STATEMENT\s+PERIOD|SUMMARY)\b/i;
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const MONTH_WORDS = new Set(['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'SEPT', 'OCT', 'NOV', 'DEC', 'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY']);
@@ -264,11 +287,72 @@ export function matchTransactions(input: {
     if (e.direction === 'confirmed') { matched += 1; matchedKeys.push(rowMatchKey(input.rows[i])); } else directionUnconfirmed += 1;
   });
   const unmatched = rows.length - matched - directionUnconfirmed;
+  const pass = matched === rows.length;
+
+  // E5 Tier A: only when E4 failed; from unclaimed independent lines; one unambiguous candidate per suggestion.
+  const suggestions: RereadSuggestion[] = [];
+  if (!pass) {
+    const claimed = new Set<number>();
+    rows.forEach((_, i) => { if (rowLine[i] !== -1 && edges[i].find((x) => x.line === rowLine[i])?.direction === 'confirmed') claimed.add(rowLine[i]); });
+    const lineDirection = (l: SourceLine, a: { cents: number; marker: Marker }): 'in' | 'out' | null => {
+      const byBalance = l.balanceMove && l.balanceMove.cents === a.cents ? (input.accountClass === 'owed' ? (l.balanceMove.up ? 'out' : 'in') : (l.balanceMove.up ? 'in' : 'out')) : null;
+      return markerDirection(a.marker, input.accountClass) ?? byBalance ?? (a.marker === null ? unmarkedMeans : null);
+    };
+    const usable = lines.map((l, j) => ({ l, j })).filter(({ l, j }) => !claimed.has(j) && !NON_TRANSACTION_LINE.test(l.text));
+    const typeFor = (dir: 'in' | 'out'): RereadSuggestion['type'] => (dir === 'out' ? 'Purchase' : input.accountClass === 'owed' ? 'Payment' : 'Credit');
+    const yearOf = (iso: unknown) => /^(\d{4})-/.exec(String(iso ?? ''))?.[1] ?? null;
+    const usedLines = new Set<number>();
+    rows.forEach((r, i) => {
+      const confirmed = rowLine[i] !== -1 && edges[i].find((x) => x.line === rowLine[i])?.direction === 'confirmed';
+      if (confirmed || !r.md || r.sig.length === 0) return;
+      const need = Math.max(1, Math.ceil(r.sig.length / 2));
+      const cands = usable.filter(({ l }) => l.dates.has(r.md!) && r.sig.filter((w) => hayFor(l).includes(w)).length >= need);
+      if (cands.length !== 1) return; // ambiguous or none → no suggestion
+      const { l, j } = cands[0];
+      const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
+      if (txAmounts.length !== 1) return;
+      const dir = lineDirection(l, txAmounts[0]);
+      if (!dir) return;
+      const amount = (dir === 'out' ? -1 : 1) * txAmounts[0].cents / 100;
+      const date = String(input.rows[i].date ?? '');
+      const description = String(input.rows[i].merchant ?? input.rows[i].description ?? '');
+      usedLines.add(j);
+      suggestions.push({ id: '', kind: 'correction', rowKey: rowMatchKey(input.rows[i]), date, description, amount, type: typeFor(dir) });
+    });
+    const year = yearOf(input.rows.find((r) => yearOf(r.date))?.date);
+    for (const { l, j } of usable) {
+      if (usedLines.has(j) || !year || l.ownWords === 0) continue;
+      const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
+      if (txAmounts.length !== 1 || l.dates.size !== 1) continue;
+      const dir = lineDirection(l, txAmounts[0]);
+      if (!dir) continue;
+      const [m, d] = [...l.dates][0].split('-').map(Number);
+      const description = l.text.replace(AMOUNT_RE, ' ').replace(/(?<!\d)\d{4}-\d{1,2}-\d{1,2}(?!\d)|(?<![\d,.])\d{1,2}[/.]\d{1,2}(?:[/.]\d{2,4})?/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (!description) continue;
+      suggestions.push({ id: '', kind: 'missing_row', rowKey: null, date: `${year}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`, description, amount: (dir === 'out' ? -1 : 1) * txAmounts[0].cents / 100, type: typeFor(dir) });
+    }
+  }
+  const sealedSuggestions = suggestions.slice(0, MAX_SUGGESTIONS).map((x) => ({ ...x, id: sha(`${TRANSACTION_MATCH_VERSION}|${x.kind}|${x.rowKey}|${x.date}|${x.description}|${x.amount}|${x.type}`).slice(0, 32) }));
   return {
     version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource,
-    rows: rows.length, matched, directionUnconfirmed, unmatched, matchedKeys: matchedKeys.sort(), pass: matched === rows.length,
-    status: matched === rows.length ? 'pass' : 'fail', unavailableReason: null,
+    rows: rows.length, matched, directionUnconfirmed, unmatched, matchedKeys: matchedKeys.sort(), pass,
+    status: pass ? 'pass' : 'fail', unavailableReason: null,
+    ...(sealedSuggestions.length ? { suggestions: sealedSuggestions } : {}),
   };
+}
+
+/** Which CURRENT rows are not covered by the matched multiset (for the gate's text_only decision). */
+export function unmatchedCurrentRows(evidence: unknown, currentRows: readonly MatchableRow[]): number[] {
+  const e = evidence as Partial<TransactionMatchEvidence> | null | undefined;
+  const pool = new Map<string, number>();
+  for (const k of (Array.isArray(e?.matchedKeys) ? e!.matchedKeys : [])) pool.set(k, (pool.get(k) || 0) + 1);
+  const out: number[] = [];
+  currentRows.forEach((r, i) => {
+    const k = rowMatchKey(r);
+    const n = pool.get(k) || 0;
+    if (n === 0) out.push(i); else pool.set(k, n - 1);
+  });
+  return out;
 }
 
 /**

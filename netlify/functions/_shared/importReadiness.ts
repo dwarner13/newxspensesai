@@ -10,7 +10,7 @@ import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from '
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
 import { readFlag } from '../../../src/shared/env-flags';
-import { transactionMatchHolds, type MatchableRow } from './transactionMatch.js';
+import { transactionMatchHolds, unmatchedCurrentRows, type MatchableRow } from './transactionMatch.js';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -428,6 +428,7 @@ export function evaluateReadinessFromInputs(input: {
   const textChannel = (input.extractedData as { docSeal?: { textChannel?: unknown } } | null | undefined)?.docSeal?.textChannel ?? null;
   let e4Status: 'pass' | 'fail' | 'unavailable' | 'missing' | null = null;
   let unavailableLimited = false;
+  let correctionsLimited = false;
   const currency = seal !== 'ok' || coverage ? null : currencyHold(cur);
   const readIncomplete = input.stagedFetch ? !(input.stagedFetch.complete && !input.stagedFetch.truncated) : false;
   if (seal !== 'ok') {
@@ -464,7 +465,22 @@ export function evaluateReadinessFromInputs(input: {
     // transaction evidence never counts as a pass (held as well).
     if (state === 'ready') {
       e4Status = textIndependent ? transactionMatchHolds(sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable';
-      if (e4Status === 'fail') { state = 'held'; held = { code: 'rows_not_found_in_statement_text', details: null }; }
+      if (e4Status === 'fail') {
+        // E5 (plan 10.7-10.8): rows the CUSTOMER corrected / added from the statement text have one reading only
+        // (text_only). They are never 'matched'. When they are the only unmatched rows → held
+        // rows_corrected_from_text (joint default), or LIMITED only if the owner turns the Q3 variant on.
+        const current = input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow & { correctedFrom?: unknown });
+        const unmatchedIdx = unmatchedCurrentRows(sbd.transactionMatch, current);
+        const onlyCorrections = unmatchedIdx.length > 0 && unmatchedIdx.every((i) => Boolean(current[i]?.correctedFrom));
+        if (onlyCorrections && readFlag('IMPORT_TEXT_CORRECTIONS_LIMITED') && verification === 'independent' && textIndependent && Boolean(cov) && !coverage) {
+          state = 'limited'; reason = 'transactions_resolved_by_customer'; held = { code: 'transactions_resolved_by_customer', details: { corrected: unmatchedIdx.length } };
+          correctionsLimited = true;
+        } else if (onlyCorrections) {
+          state = 'held'; held = { code: 'rows_corrected_from_text', details: { corrected: unmatchedIdx.length } };
+        } else {
+          state = 'held'; held = { code: 'rows_not_found_in_statement_text', details: null };
+        }
+      }
       else if (e4Status === 'missing') { state = 'held'; held = { code: 'transaction_check_not_recorded', details: null }; }
       else if (e4Status === 'unavailable') {
         // Owner decision "INDEPENDENT EVIDENCE": LIMITED (never ready / verified) ONLY with independently
@@ -494,7 +510,11 @@ export function evaluateReadinessFromInputs(input: {
   const requiredConfirmations: string[] = [];
   let limitedEvidence: LimitedEvidence | null = null;
   if (state === 'limited') {
-    if (unavailableLimited) {
+    if (correctionsLimited) {
+      limitedApproval = 'limited';
+      requiredConfirmations.push('transactions_reviewed', 'corrections_confirmed');
+      if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed');
+    } else if (unavailableLimited) {
       limitedApproval = 'limited';
       requiredConfirmations.push('transactions_reviewed', 'limited_verification_confirmed');
       if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed');

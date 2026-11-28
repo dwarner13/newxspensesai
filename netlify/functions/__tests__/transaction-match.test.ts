@@ -188,4 +188,44 @@ describe('E4: transaction-level verification', () => {
       expect(deposit(swapped, text)!.status).toBe('fail');
     });
   });
+
+  // E5 Tier A (plan 10 / 10.7 / 10.8): deterministic suggestions from the independent text only.
+  describe('E5 Tier A suggestions', () => {
+    const NL = String.fromCharCode(10);
+    const TXT = ['Balance forward 1,000.00', '2031-05-03 SYNTHETIC HARDWARE DEPOT 88.40 911.60', '2031-05-04 SYNTHETIC PHARMACY 12.99 898.61', '2031-05-07 SYNTHETIC EMPLOYER PAYROLL 2,100.00 2,998.61', 'Closing balance 2,998.61'].join(NL);
+    const good = [
+      { date: '2031-05-03', merchant: 'Synthetic Hardware Depot', amount: -88.4, type: 'Purchase' },
+      { date: '2031-05-04', merchant: 'Synthetic Pharmacy', amount: -12.99, type: 'Purchase' },
+      { date: '2031-05-07', merchant: 'Synthetic Employer Payroll', amount: 2100, type: 'Credit' },
+    ];
+    it('a misread amount → ONE correction suggestion with the statement\'s value; nothing is applied', () => {
+      const misread = [{ ...good[0], amount: -84.4 }, good[1], good[2]];
+      const e = deposit(misread, TXT)!;
+      expect(e.status).toBe('fail');
+      expect(e.suggestions).toHaveLength(1);
+      expect(e.suggestions![0]).toMatchObject({ kind: 'correction', amount: -88.4, type: 'Purchase', rowKey: rowMatchKey(misread[0]) });
+      expect(e.suggestions![0].id).toMatch(/^[0-9a-f]{32}$/);
+      expect(misread[0].amount).toBe(-84.4); // the rows themselves are untouched
+    });
+    it('a missed row (with E4 failing on another row) → a missing_row suggestion (date, description, amount, direction from the balance)', () => {
+      // E4 checks rows against lines; a missed row alone is caught by the printed totals, not by E4.
+      const e = deposit([{ ...good[0], amount: -84.4 }, good[2]], TXT)!;
+      expect(e.status).toBe('fail');
+      const m = e.suggestions!.find((x) => x.kind === 'missing_row')!;
+      expect(m).toMatchObject({ date: '2031-05-04', amount: -12.99, type: 'Purchase' });
+      expect(m.description).toMatch(/SYNTHETIC PHARMACY/);
+    });
+    it('never from balance / total / summary lines, and nothing when E4 passes', () => {
+      expect(deposit(good, TXT)!.suggestions).toBeUndefined();
+      const e = deposit([{ ...good[0], amount: -84.4 }, good[1]], TXT + NL + '2031-05-31 TOTAL DEPOSITS 2,100.00')!;
+      expect(e.status).toBe('fail');
+      expect((e.suggestions || []).length).toBeGreaterThan(0);
+      expect(e.suggestions!.every((x) => !/TOTAL|BALANCE/.test(x.description))).toBe(true);
+    });
+    it('ambiguous (two candidate lines for one disputed row) → no correction suggestion', () => {
+      const two = ['Balance forward 1,000.00', '2031-05-03 SYNTHETIC HARDWARE DEPOT 88.40 911.60', '2031-05-03 SYNTHETIC HARDWARE DEPOT 7.10 904.50'].join(NL);
+      const e = deposit([{ ...good[0], amount: -50 }], two)!;
+      expect((e.suggestions || []).filter((x) => x.kind === 'correction')).toHaveLength(0);
+    });
+  });
 });
