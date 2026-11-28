@@ -51,7 +51,11 @@ const TOL = 0.05;
 const near = (a: number, b: number) => Math.abs(a - b) <= TOL;
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
-const OWED_CUES = /\b(credit limit|minimum payment|balance owing|amount owing|payment due date|available credit|new balance|line of credit|previous balance owing|closing balance owing)\b/i;
+// Prime HQ P5 follow-up (2026-11-28): only STRONG cues make an account 'owed'. "New balance" is printed by
+// some deposit statements too. A deposit account wrongly treated as owed would be oriented 'swapped' by its
+// own (deposit) arithmetic, and rows with EVERY direction inverted would then reconcile. A weak cue never
+// decides on its own: it counts only alongside a strong cue (which already decides), so it is not listed.
+const OWED_CUES = /\b(credit limit|minimum payment|balance owing|amount owing|payment due date|available credit|line of credit|previous balance owing|closing balance owing)\b/i;
 
 export function detectAccountClass(statementText: string | null | undefined, accountName?: unknown): AccountClass {
   const text = String(statementText || '');

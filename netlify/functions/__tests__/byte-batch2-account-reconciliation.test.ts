@@ -144,3 +144,20 @@ describe('the OCR ";" correction does not create false printed-total matches (ow
     expect(decision.state).toBe('failed');
   });
 });
+
+describe('Prime HQ P5 follow-up: a deposit statement printing "New balance" is never treated as owed', () => {
+  const text = ['Coastline Savings Bank', 'Everyday Chequing', 'Previous balance 900.00', 'Total withdrawals 300.00', 'Total deposits 200.00', 'New balance 800.00'].join('\n');
+  const printed = { openingBalance: 900, closingBalance: 800, totalDeducted: 300, totalAdded: 200 };
+
+  it('"New balance" alone does not make an account owed', () => {
+    expect(detectAccountClass(text)).toBe('deposit');
+    expect(detectAccountClass('New balance 800.00\nMinimum payment due 25.00')).toBe('owed'); // with a strong cue
+  });
+
+  it('rows with EVERY direction inverted are never reconciled', () => {
+    const basis = buildReconciliationBasis(printed, printed, text);
+    expect(basis).toMatchObject({ accountClass: 'deposit', totalsOrientation: 'as_named' });
+    expect(decideReconciliation(printed, basis, 200, 300).state).toBe('failed'); // inverted
+    expect(decideReconciliation(printed, basis, 300, 200).state).toBe('reconciled'); // correct
+  });
+});
