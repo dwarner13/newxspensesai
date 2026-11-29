@@ -22,11 +22,18 @@ export interface CorrectionPanelProps {
   onChoose: (suggestionId: string, decision: "accept" | "keep") => void;
 }
 
-/** The two lines of a suggestion, from served values only; null if it can't be worded. */
-export function suggestionLines(s: RereadSuggestion, money: (n: number) => string): { title: string; sub: string } | null {
+/**
+ * The lines of a suggestion, from served values only; null if it can't be worded. An ACCEPTED amount
+ * can arrive without Byte's earlier value (the row now carries the statement's amount; Attachments
+ * HQ): it is still shown, decided, without the "Byte read" line. An undecided one without it changed
+ * underneath (stale), so it is hidden until the next served state.
+ */
+export function suggestionLines(s: RereadSuggestion, money: (n: number) => string): { title: string; sub: string | null } | null {
   if (s.kind === "amount") {
-    if (typeof s.statementValue !== "number" || typeof s.byteValue !== "number") return null;
-    return { title: CORRECTION_TEXT.amountTitle(money(s.statementValue)), sub: CORRECTION_TEXT.amountByte(money(s.byteValue)) };
+    if (typeof s.statementValue !== "number") return null;
+    const title = CORRECTION_TEXT.amountTitle(money(s.statementValue));
+    if (typeof s.byteValue === "number") return { title, sub: CORRECTION_TEXT.amountByte(money(s.byteValue)) };
+    return s.decision === "accept" ? { title, sub: null } : null;
   }
   if (s.kind === "missing_row") {
     const amount = typeof s.row?.amount === "number" ? s.row.amount : s.statementValue;
@@ -48,7 +55,7 @@ export function CorrectionPanel({ suggestions, money, busy, onChoose }: Correcti
       {shown.map(({ s, lines }) => (
         <div key={s.id} style={{ borderTop: `1px solid ${T.border}`, padding: "10px 12px" }}>
           <div style={{ fontSize: 14, color: T.text, overflowWrap: "anywhere" }}>{lines!.title}</div>
-          <div style={{ fontSize: 13, color: T.dim, marginTop: 2, overflowWrap: "anywhere" }}>{lines!.sub}</div>
+          {lines!.sub && <div style={{ fontSize: 13, color: T.dim, marginTop: 2, overflowWrap: "anywhere" }}>{lines!.sub}</div>}
           {s.decision ? (
             <div role="status" style={{ fontSize: 13, color: T.muted, marginTop: 6 }}>
               {s.decision === "accept" ? CORRECTION_TEXT.accepted : CORRECTION_TEXT.kept}

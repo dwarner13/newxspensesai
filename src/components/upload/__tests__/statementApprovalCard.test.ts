@@ -123,7 +123,11 @@ describe('approval card wording', () => {
       .toEqual({ title: 'The statement shows $88.40 here', sub: 'Byte read $84.80' });
     expect(suggestionLines({ ...base, kind: 'missing_row', statementValue: 88.4, byteValue: null }, money))
       .toEqual({ title: "The statement shows a transaction Byte didn't read", sub: 'Oct 14 \u00b7 COSTCO WHOLESALE #59 \u00b7 $88.40' });
+    // undecided without Byte's value: changed underneath (stale) -> hidden until the next served state
     expect(suggestionLines({ ...base, kind: 'amount', statementValue: 88.4, byteValue: null }, money)).toBeNull();
+    // accepted without Byte's value: still shown, decided, approved wording only
+    expect(suggestionLines({ ...base, decision: 'accept', kind: 'amount', statementValue: 88.4, byteValue: null, row: { date: null, description: '', amount: null } }, money))
+      .toEqual({ title: 'The statement shows $88.40 here', sub: null });
     expect(CORRECTION_TEXT.heading(1)).toBe('Byte noticed 1 difference with the statement text');
     expect(CORRECTION_TEXT.heading(3)).toBe('Byte noticed 3 differences with the statement text');
     for (const v of Object.values(CORRECTION_TEXT)) expect(containsBannedVerificationWord(typeof v === 'function' ? v(2 as never) : v)).toBe(false);
