@@ -95,6 +95,7 @@ describe('verification wording (§16A + plan §4)', () => {
       mapping: { method: 'model', columns: [{ role: 'date', header: 'Posted Date' }, { role: 'description', header: 'Payee' }, { role: 'amount', header: 'Amount' }] },
       direction: { method: 'convention', convention: 'all_out' },
       excludedTotals: [{ sheet: 'Oct', row: 41, date: '2026-10-31', amount: 1234.5, description: 'Total' }],
+      counts: { rowsParsed: 1 },
     };
     expect(spreadsheetConfirmationDetail('mapping_confirmed', sheet, money)).toEqual(['Columns: Date \u2190 \u201cPosted Date\u201d, Description \u2190 \u201cPayee\u201d, Amount \u2190 \u201cAmount\u201d']);
     // no served example rows -> unconfirmable (Prime HQ: shown with the customer's own rows)
@@ -108,6 +109,13 @@ describe('verification wording (§16A + plan §4)', () => {
     expect(spreadsheetConfirmationDetail('mapping_confirmed', null, money)).toBeNull();
     const withExamples = { ...sheet, examples: [{ date: 'Oct 2', description: 'COFFEE', amount: -4.5, direction: 'out' as const }] };
     expect(spreadsheetConfirmationDetail('direction_confirmed', withExamples, money)).toEqual(['Byte treated every amount as money out, for example:', 'Oct 2 \u00b7 COFFEE \u00b7 $4.50 out']);
+    // Prime HQ: at least min(3, rows parsed) examples; missing counts -> unconfirmable
+    const ex = (n: number) => Array.from({ length: n }, (_, i) => ({ date: `Oct ${i + 1}`, description: 'X', amount: -1, direction: 'out' as const }));
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, counts: { rowsParsed: 50 }, examples: ex(1) }, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, counts: { rowsParsed: 50 }, examples: ex(2) }, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, counts: { rowsParsed: 50 }, examples: ex(3) }, money)).toHaveLength(4);
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, counts: { rowsParsed: 2 }, examples: ex(2) }, money)).toHaveLength(3);
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, counts: null, examples: ex(3) }, money)).toBeNull();
     for (const c of ['mapping_confirmed', 'direction_confirmed', 'excluded_rows_confirmed']) {
       for (const l of spreadsheetConfirmationDetail(c, withExamples, money) ?? []) expect(containsBannedVerificationWord(l)).toBe(false);
     }

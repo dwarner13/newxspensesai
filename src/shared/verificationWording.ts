@@ -196,6 +196,7 @@ type SpreadsheetDetailInput = {
   direction: { method: string; convention?: string };
   excludedTotals: Array<{ sheet: string; row: number; date: string | null; amount: number | null; description: string }>;
   examples?: Array<{ date: string | null; description: string; amount: number | null; direction: 'in' | 'out' }>;
+  counts?: unknown;
 };
 
 /**
@@ -219,8 +220,11 @@ export function spreadsheetConfirmationDetail(
     if (c !== 'all_out' && c !== 'all_in') return null;
     // Prime HQ (agreed Q2 rule): the convention is shown WITH the customer's own rows; without served
     // example rows it can't be checked, so it stays unconfirmable.
+    // Prime HQ: at least min(3, rows parsed) examples; missing counts -> unconfirmable.
+    const rowsParsed = (sheet.counts as { rowsParsed?: unknown } | null | undefined)?.rowsParsed;
+    if (typeof rowsParsed !== 'number' || !Number.isInteger(rowsParsed) || rowsParsed <= 0) return null;
     const examples = (sheet.examples ?? []).filter(e => typeof e.amount === 'number' && (e.direction === 'in' || e.direction === 'out')).slice(0, 3);
-    if (examples.length === 0) return null;
+    if (examples.length < Math.min(3, rowsParsed)) return null;
     return [
       c === 'all_out' ? 'Byte treated every amount as money out, for example:' : 'Byte treated every amount as money in, for example:',
       ...examples.map(e => [e.date, e.description || null, `${money(Math.abs(e.amount as number))} ${e.direction}`].filter(Boolean).join(' \u00b7 ')),
