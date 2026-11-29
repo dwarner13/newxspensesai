@@ -42,7 +42,8 @@ describe('S7 — no customer is categorized by another customer\'s rules', () =>
 });
 
 describe('S7 — Attachments HQ condition: generic expense spreadsheets classify and map exactly as before', () => {
-  const src = read('process-spreadsheet.ts');
+  // The classification prompt now lives in the one shared spreadsheet reader (same text, same pins).
+  const src = read('_shared/spreadsheetImport.ts');
   it('the four document types and the expense_report label are unchanged', () => {
     expect(src).toContain('   - "income_report" (e.g. FreshBooks Payments Collected, invoice summaries, revenue reports)');
     expect(src).toContain('   - "expense_report" (e.g. business expense spreadsheets, category breakdowns, receipt logs)');

@@ -17,7 +17,7 @@ console.log('[smart-import-sync] MODULE LOADED', new Date().toISOString());
  * - smart-import-init.ts: Creates doc record, returns signed URL
  * - smart-import-finalize.ts: Routes by file type, triggers OCR/parse (async)
  * - smart-import-ocr.ts: Runs OCR, calls normalize-transactions (async)
- * - smart-import-parse-csv.ts: Parses CSV, calls normalize-transactions (async)
+ * - smart-import-parse-csv.ts: reads the stored CSV through the shared spreadsheet reader (section 9; signed)
  * - normalize-transactions.ts: Extracts transactions, saves to staging, sets status='parsed'
  * - commit-import.ts: Moves from staging to final table, categorizes with Tag
  */
