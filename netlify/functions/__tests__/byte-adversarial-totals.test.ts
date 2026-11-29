@@ -7,16 +7,18 @@
  * the rows), the reconciliation basis is built, and decideReconciliation decides as the commit gate does.
  * Each case records which check caught it, or that NONE did.
  *
- * KNOWN GAPS, asserted on purpose so the report stays honest: totals cannot see A1, A3, A5, A7 or A8
- * (A4 is now caught by the statement-period check, the first E4 check).
- * Today they reconcile as 'independent'. That is the evidence that transaction-level evidence (E4, Step 6)
- * must be required before any of them can be caught. When E4 lands, these expectations change to 'held'.
+ * E4 (owner: required for full verification) now runs after the totals and period checks, exactly as the gate
+ * does: every row must be found one-to-one on its own line of the statement text (date + amount + direction +
+ * description). The former KNOWN GAPS (A1, A3, A5, A7, A8: totals alone could not see them) are all held by it.
+ * Owner requirement: zero false verifications; all eight cases are held, the correct extraction is verified.
+ * The statement prints a running balance per row, as real statements do (it is E4's direction evidence).
  * Synthetic data only.
  */
 import { describe, it, expect } from 'vitest';
 import { readPrintedTotalsUniversal } from '../_shared/universalTotalsReader';
 import { buildReconciliationBasis, decideReconciliation } from '../_shared/accountReconciliation';
 import { checkRowsWithinPeriod, readPrintedPeriodFromText } from '../_shared/statementPeriodCheck';
+import { matchTransactions } from '../_shared/transactionMatch';
 
 type Row = { date: string; merchant: string; amount: number };
 const TRUTH: Row[] = [
@@ -41,7 +43,10 @@ const money = (n: number) => n.toLocaleString('en-CA', { minimumFractionDigits: 
 const STATEMENT = (newBalanceWording = false) => [
   'Coastline Savings Bank', 'Everyday Chequing', 'Statement period 2026-03-01 to 2026-03-31',
   `Opening balance ${money(OPEN)}`, `Total withdrawals ${money(OUT)}`, `Total deposits ${money(IN)}`, `${newBalanceWording ? 'New balance' : 'Closing balance'} ${money(CLOSE)}`,
-  ...TRUTH.map((r) => `${r.date} ${r.merchant} ${money(Math.abs(r.amount))}`),
+  ...(() => {
+    let bal = OPEN;
+    return TRUTH.map((r) => { bal = Math.round((bal + r.amount) * 100) / 100; return `${r.date} ${r.merchant} ${money(Math.abs(r.amount))} ${money(bal)}`; });
+  })(),
 ].join('\n');
 
 /** The production decision for a set of extracted rows against the statement's own text. */
@@ -53,7 +58,10 @@ function decide(text: string, rows: Row[]) {
   if (d.state !== 'reconciled') return d.state;
   // Step 6 (E4), first check, exactly as the gate runs it after a reconciled decision.
   const period = checkRowsWithinPeriod(readPrintedPeriodFromText(text), rows.map((r) => r.date));
-  return period.status === 'rows_outside_period' ? 'held_period' : 'independent';
+  if (period.status === 'rows_outside_period') return 'held_period';
+  // E4, required for full verification (owner): one-to-one against the statement's own text.
+  const e4 = matchTransactions({ rows: rows.map((r) => ({ ...r, type: r.amount < 0 ? 'Purchase' : 'Credit' })), statementText: text, rowsSource: 'claude_vision', accountClass: 'deposit' });
+  return e4.status === 'pass' ? 'independent' : e4.status === 'fail' ? 'held_e4' : 'e4_unavailable';
 }
 
 const replace = (i: number, r: Partial<Row>) => TRUTH.map((t, k) => (k === i ? { ...t, ...r } : t));
@@ -92,38 +100,61 @@ describe('caught by the statement-period check (Step 6, first E4 check)', () => 
   it('A4 a row dated outside the statement period → held (rows_outside_period)', () => {
     expect(decide(STATEMENT(), replace(10, { date: '2026-04-09' }))).toBe('held_period');
   });
-  it('within the 3-day grace is not a hold (transaction vs posting dates)', () => {
-    expect(decide(STATEMENT(), replace(10, { date: '2026-04-02' }))).toBe('independent');
+  it('within the 3-day grace the PERIOD check does not hold; E4 then holds a row whose date is not the one printed on its line', () => {
+    const rows = replace(10, { date: '2026-04-02' });
+    expect(checkRowsWithinPeriod(readPrintedPeriodFromText(STATEMENT()), rows.map((r) => r.date)).status).not.toBe('rows_outside_period');
+    expect(decide(STATEMENT(), rows)).toBe('held_e4');
+    // A card layout printing BOTH the transaction and the posting date still matches (E4 reads every date on a line).
+    const twoDates = STATEMENT().replace('2026-03-25 KESTREL OUTFITTERS', '2026-03-25 2026-04-02 KESTREL OUTFITTERS');
+    expect(decide(twoDates, rows)).toBe('independent');
   });
 });
 
-describe('KNOWN GAPS: totals alone cannot see these (each needs further E4 transaction-level evidence)', () => {
-  it('A1 compensating drop + duplicate: drop one $50.00 debit, duplicate another $50.00 debit → still independent', () => {
+describe('caught by E4 (formerly KNOWN GAPS: totals alone could not see these)', () => {
+  it('A1 compensating drop + duplicate: drop one $50.00 debit, duplicate another $50.00 debit → held by E4', () => {
     const rows = [...TRUTH.filter((r) => r.merchant !== 'LANTERN BOOKS'), TRUTH[0]];
-    expect(decide(STATEMENT(), rows)).toBe('independent');
+    expect(decide(STATEMENT(), rows)).toBe('held_e4');
   });
 
-  it('A3 amount transposition between two rows in the same direction (12.34 ↔ 43.21) → still independent', () => {
+  it('A3 amount transposition between two rows in the same direction (12.34 ↔ 43.21) → held by E4', () => {
     const rows = TRUTH.map((r) => (r.amount === -12.34 ? { ...r, amount: -43.21 } : r.amount === -43.21 ? { ...r, amount: -12.34 } : r));
-    expect(decide(STATEMENT(), rows)).toBe('independent');
+    expect(decide(STATEMENT(), rows)).toBe('held_e4');
   });
 
   it('(moved) A4 is now CAUGHT by the statement-period check: see "caught by the period check"', () => {
     expect(true).toBe(true);
   });
 
-  it('A5 two $10.00 rows read as one $20.00 row → still independent', () => {
+  it('A5 two $10.00 rows read as one $20.00 row → held by E4', () => {
     const rows = [...TRUTH.filter((r) => r.amount !== -10), { date: '2026-03-10', merchant: 'ORCHARD MARKET', amount: -20 }];
-    expect(decide(STATEMENT(), rows)).toBe('independent');
+    expect(decide(STATEMENT(), rows)).toBe('held_e4');
   });
 
-  it('A7 amounts right, merchants swapped between two rows → still independent (affects categorization only)', () => {
+  it('A7 amounts right, merchants swapped between two rows → held by E4 (the description must be on the same line)', () => {
     const rows = TRUTH.map((r, i) => (i === 1 ? { ...r, merchant: TRUTH[2].merchant } : i === 2 ? { ...r, merchant: TRUTH[1].merchant } : r));
-    expect(decide(STATEMENT(), rows)).toBe('independent');
+    expect(decide(STATEMENT(), rows)).toBe('held_e4');
   });
 
-  it('A8 one amount misread (1,070.12 → 1,007.12) PLUS another row off by the same +63.00 → still independent', () => {
+  it('A8 one amount misread (1,070.12 → 1,007.12) PLUS another row off by the same +63.00 → held by E4', () => {
     const rows = TRUTH.map((r) => (r.amount === -1070.12 ? { ...r, amount: -1007.12 } : r.amount === -100 ? { ...r, amount: -163 } : r));
-    expect(decide(STATEMENT(), rows)).toBe('independent');
+    expect(decide(STATEMENT(), rows)).toBe('held_e4');
+  });
+});
+
+describe('owner: all eight adversarial cases (A1-A8) → never verified', () => {
+  it('A1-A8 are each held (totals, period or E4); the correct extraction alone is verified', () => {
+    const cases: Record<string, Row[]> = {
+      A1: [...TRUTH.filter((r) => r.merchant !== 'LANTERN BOOKS'), TRUTH[0]],
+      A2: TRUTH.filter((r) => !(r.merchant === 'HEARTH UTILITIES' || r.merchant === 'E-TRANSFER RECEIVED')),
+      A3: TRUTH.map((r) => (r.amount === -12.34 ? { ...r, amount: -43.21 } : r.amount === -43.21 ? { ...r, amount: -12.34 } : r)),
+      A4: replace(10, { date: '2026-04-09' }),
+      A5: [...TRUTH.filter((r) => r.amount !== -10), { date: '2026-03-10', merchant: 'ORCHARD MARKET', amount: -20 }],
+      A6: TRUTH.map((r) => ({ ...r, amount: -r.amount })),
+      A7: TRUTH.map((r, i) => (i === 1 ? { ...r, merchant: TRUTH[2].merchant } : i === 2 ? { ...r, merchant: TRUTH[1].merchant } : r)),
+      A8: TRUTH.map((r) => (r.amount === -1070.12 ? { ...r, amount: -1007.12 } : r.amount === -100 ? { ...r, amount: -163 } : r)),
+    };
+    const outcome = Object.fromEntries(Object.entries(cases).map(([k, rows]) => [k, decide(STATEMENT(k === 'A6'), rows)]));
+    for (const [k, v] of Object.entries(outcome)) expect(v, k).not.toBe('independent');
+    expect(decide(STATEMENT(), TRUTH)).toBe('independent');
   });
 });
