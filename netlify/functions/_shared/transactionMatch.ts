@@ -323,14 +323,33 @@ export function matchTransactions(input: {
   if (!textLines.length) return unavailable('no_candidate_lines');
   // Option B on the text paths (digital text AND spatial rows): on a two-date statement only the transaction-date
   // position of each line counts; never "either date", never chosen by matches against Claude's rows.
-  const allLines = String(input.statementText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const firstCandidate = Math.min(...textLines.map((l) => l.index));
-  const ordered = textLines.map((l) => (l.dateInherited ? [] : orderedLineDates(l.text)));
-  const layout = statementDateLayout(allLines.slice(0, firstCandidate), ordered.map((d) => d.length));
+  const { layout, ordered } = textDateLayout(input.statementText, textLines);
   const lines = layout.columns === 2
     ? textLines.map((l, i) => ({ ...l, dates: layout.transactionIndex !== null && ordered[i].length >= 2 ? ordered[i][layout.transactionIndex] : new Set<string>() }))
     : textLines;
-  return { ...matchOnLines(input, lines, undefined), dateBasis: layout.columns === 2 && layout.transactionIndex === null ? 'unknown' : layout.basis };
+  return { ...matchOnLines(input, lines, undefined), dateBasis: basisOf(layout) };
+}
+
+function textDateLayout(statementText: string, textLines: SourceLine[]) {
+  const allLines = String(statementText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const firstCandidate = Math.min(...textLines.map((l) => l.index));
+  const ordered = textLines.map((l) => (l.dateInherited ? [] : orderedLineDates(l.text)));
+  return { layout: statementDateLayout(allLines.slice(0, firstCandidate), ordered.map((d) => d.length)), ordered };
+}
+const basisOf = (layout: ReturnType<typeof statementDateLayout>): DateBasis => (layout.columns === 2 && layout.transactionIndex === null ? 'unknown' : layout.basis);
+
+/**
+ * The statement's date basis from its OWN text only (the same decision E4 records). normalize stores it on the
+ * staged rows as a DISPLAY copy; the sealed transactionMatch.dateBasis on the import stays the only authority.
+ */
+export function statementDateBasis(statementText: string): DateBasis {
+  const textLines = sourceLines(statementText);
+  const scan = readScan(statementText);
+  if (scan.blockLayout && textLines.length < scan.blocks / 2) {
+    return scan.dateColumns === 2 ? (scan.transactionDateColumn === null ? 'unknown' : 'transaction') : scan.singleDateBasis;
+  }
+  if (!textLines.length) return 'unknown';
+  return basisOf(textDateLayout(statementText, textLines).layout);
 }
 
 /** Scan candidates as source lines with the TRANSACTION-date column only (Option B; never chosen by matches). */

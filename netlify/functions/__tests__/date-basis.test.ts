@@ -3,8 +3,11 @@
  * When both transaction and posting dates are printed, E4 requires the TRANSACTION date; the column is identified
  * from the statement's own header, never by which column matches Claude's rows. Synthetic data only.
  */
+import * as fs from 'fs';
+import * as path from 'path';
 import { describe, expect, it } from 'vitest';
-import { matchTransactions, statementDateLayout } from '../_shared/transactionMatch';
+import { matchTransactions, statementDateBasis, statementDateLayout } from '../_shared/transactionMatch';
+import { renderStatementBreakdownMarkdown } from '../_lib/renderStatementBreakdown';
 
 const NL = String.fromCharCode(10);
 const CARD = [
@@ -87,5 +90,50 @@ describe('Option B on the digital text path', () => {
     expect(statementDateLayout(['TRANS POSTED DESCRIPTION'], [2, 2, 2])).toEqual({ columns: 2, transactionIndex: 0, basis: 'transaction' });
     expect(statementDateLayout(['Transaction details  Amount'], [1, 1, 1])).toEqual({ columns: 1, transactionIndex: null, basis: 'unknown' });
     expect(statementDateLayout(['Description'], [2, 2, 2, 2])).toEqual({ columns: 2, transactionIndex: null, basis: 'unknown' });
+  });
+  it('statementDateBasis (the staged display copy) equals the basis E4 seals, for every layout above', () => {
+    const texts = [card(), card('Posted date  Trans date  Description  Amount', 'pt'), card('Description  Amount'),
+      [...header('Posting date  Description  Amount'), ...CARD.map((c) => `${c.p} ${c.d} ${c.a}`)].join(NL)];
+    for (const t of texts) expect(statementDateBasis(t)).toBe(e4(rows(), t).dateBasis);
+  });
+});
+
+describe('posting-date provenance guards (Prime HQ + Arch HQ)', () => {
+  const ROOT = path.resolve(__dirname, '..', '..', '..');
+  const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return /node_modules|__tests__|_legacy/.test(p) ? [] : walk(p);
+    return /\.(ts|tsx)$/.test(e.name) ? [p] : [];
+  });
+  it('no reader prefers transaction_date over date (so writing it can never change a figure); one reviewed exception', () => {
+    // renderStatementBreakdown reads activity_date || transaction_date || date; it is safe ONLY because commit writes
+    // transaction_date equal to date (tested in c1c-sync-commit "ONLY equal to date" and the render test below).
+    // visionStatementParser normalises the MODEL's reply fields (tx = the model's JSON), not committed rows.
+    const ALLOWED = new Set([
+      path.join('netlify', 'functions', '_lib', 'renderStatementBreakdown.ts'),
+      path.join('netlify', 'functions', '_shared', 'visionStatementParser.ts'),
+    ]);
+    const offenders: string[] = [];
+    for (const f of [...walk(path.join(ROOT, 'netlify', 'functions')), ...walk(path.join(ROOT, 'src'))]) {
+      const rel = path.relative(ROOT, f);
+      const src = fs.readFileSync(f, 'utf8');
+      for (const line of src.split(/\r?\n/)) {
+        if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue; // comments
+        const i = line.search(/\btransaction_date\b\s*(\|\||\?\?)/);
+        // a property read of `date` AFTER transaction_date in the same fallback chain
+        if (i >= 0 && /(\?\.|\.)date\b(?!_)/.test(line.slice(i + 'transaction_date'.length)) && !ALLOWED.has(rel)) offenders.push(`${rel}: ${line.trim().slice(0, 120)}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+  it('the statement breakdown renders identically with transaction_date written equal to date', () => {
+    const tx = [{ date: '2031-03-01', posted_at: '2031-03-01T00:00:00.000Z', merchant: 'NORTHWIND GROCERS', amount: -49.79 }, { date: '2031-03-05', posted_at: '2031-03-05T00:00:00.000Z', merchant: 'REFUND PINECREST', amount: 25.1 }];
+    const base = renderStatementBreakdownMarkdown({ transactions: tx });
+    expect(renderStatementBreakdownMarkdown({ transactions: tx.map((t) => ({ ...t, transaction_date: t.date })) })).toBe(base);
+  });
+  it('AR-SCHEMA: public.transactions has transaction_date (commit writes it for the transaction basis)', () => {
+    const schema = JSON.parse(fs.readFileSync(path.join(ROOT, 'src', 'shared', '__tests__', 'fixtures', 'live-schema.json'), 'utf8')) as Record<string, unknown>;
+    expect(JSON.stringify(schema.transactions)).toContain('"transaction_date"');
+    expect(fs.readFileSync(path.join(ROOT, 'netlify', 'functions', 'commit-import.ts'), 'utf8')).toMatch(/sealedDateBasis === 'transaction' \? \{ transaction_date: dateOnly \}/);
   });
 });

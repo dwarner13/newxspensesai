@@ -1342,6 +1342,9 @@ export const handler: Handler = async (event, context) => {
     // P4: a LIMITED statement (owner section 3 evidence + the customer's acknowledgement) that passed the approval
     // check below. Only then does the legacy gate's 'no_statement_totals' hold not apply; every other hold does.
     let limitedApproved = false;
+    // Owner "FINAL DATE CORRECTION": the printed date the rows were verified against, from the SEALED E4 record
+    // (read by the readiness evaluation below; never from the staged rows).
+    let sealedDateBasis: 'transaction' | 'posted' | 'unknown' | null = null;
     // Owner GO "SHARED IMPORT APPROVAL" (design §8.4 / §8.10): commit only what the customer approved.
     // The evaluation runs on the SAME staged-row read that is transformed and inserted below (one read),
     // with the document's page coverage and the import's evidence read fresh. A statement the gate would
@@ -1368,6 +1371,7 @@ export const handler: Handler = async (event, context) => {
         extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText,
         documentId: documentId ? String(documentId) : null, stagedFetch, stagedTotals,
       });
+      sealedDateBasis = readiness.evidence.dateBasis ?? null;
       if (readiness.reason === 'read_incomplete') {
         return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'read_incomplete', importId, readiness }) };
       }
@@ -1475,6 +1479,11 @@ export const handler: Handler = async (event, context) => {
           // date is kept for backward compat with legacy queries in this file.
           posted_at: postedAt,
           date: dateOnly,
+          // Owner "FINAL DATE CORRECTION": provenance ADDED, never substituted. Only when the sealed E4 record says
+          // the rows carry the TRANSACTION date, and only EQUAL to `date` (every reader that falls back to it, incl.
+          // renderStatementBreakdown's activity_date || transaction_date || date, sees the same value). Posting-only
+          // or unknown → left null. posted_at / date are unchanged for every kind.
+          ...(sealedDateBasis === 'transaction' ? { transaction_date: dateOnly } : {}),
           merchant_name: merchantName, // field read by TransactionRow for committed rows
           merchant: merchantName,      // kept for legacy breakdown queries
           description: tx.description || tx.memo || merchantName || 'Transaction',

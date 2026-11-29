@@ -11,7 +11,7 @@ import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis, detectAccountClass } from './_shared/accountReconciliation.js';
-import { matchTransactions } from './_shared/transactionMatch.js';
+import { matchTransactions, statementDateBasis } from './_shared/transactionMatch.js';
 import { readPrintedTotalsWithScan } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
 import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
@@ -1745,6 +1745,9 @@ async function processNormalizationInBackground(
     // this batch only - the first occurrence keeps the original hash, so
     // single-instance rows hash exactly as before (backward compatible).
     const seenHashInputs = new Map<string, number>();
+    // Owner "FINAL DATE CORRECTION": which printed date the rows carry, as a DISPLAY copy on each staged row (the
+    // sealed transactionMatch.dateBasis on the import is the only authority; this copy is never read for decisions).
+    const stagedDateBasis = statementDateBasis(guardedOcrInputText);
     const stagingRows = normalizedTransactions.map(tx => {
       const isInvoice = tx.kind === 'invoice';
       const baseHashInput = isInvoice
@@ -1780,6 +1783,7 @@ async function processNormalizationInBackground(
         user_id: userIdText,
         data_json: {
           date: tx.date,
+          dateBasis: stagedDateBasis,
           posted_at: tx.date ? new Date(tx.date).toISOString() : new Date().toISOString(),
           merchant: tx.merchant,
           description: description,

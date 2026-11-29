@@ -330,6 +330,8 @@ export type ImportReadiness = {
     }> | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' | 'missing' } | null;
+    /** The printed date the rows were checked against, from the SEALED E4 record only (null when not sealed). */
+    dateBasis?: 'transaction' | 'posted' | 'unknown' | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -650,6 +652,10 @@ export function evaluateReadinessFromInputs(input: {
     evidence.transactionMatch = tm && seal === 'ok'
       ? { rows: Number(tm.rows) || 0, matched: Number(tm.matched) || 0, current: textIndependent ? transactionMatchHolds(tm, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable' as const }
       : null;
+    // Owner "FINAL DATE CORRECTION": which printed date the rows carry, ONLY from the sealed E4 record (never from the
+    // staged rows' display copy). 'posted' → the card and Byte say "Posting date"; 'unknown' → no claim.
+    const basis = (sbd.transactionMatch as { dateBasis?: unknown } | undefined)?.dateBasis;
+    evidence.dateBasis = seal === 'ok' && (basis === 'transaction' || basis === 'posted' || basis === 'unknown') ? basis : null;
   }
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
