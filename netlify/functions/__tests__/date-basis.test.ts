@@ -60,6 +60,29 @@ describe('Option B on the digital text path', () => {
     expect(m.dateBasis).toBe('unknown');
     expect(m.status).not.toBe('unavailable');
   });
+  // Arch HQ (172ba178 review): prose above the table must never decide the column.
+  const PROSE = 'Interest is charged from the posting date of each purchase until paid in full.';
+  const withProse = (h: string, order: 'tp' | 'pt' = 'tp') => card(h, order).replace('SYNTH REWARDS MASTERCARD', `SYNTH REWARDS MASTERCARD${NL}${PROSE}`);
+  it('disclaimer prose saying "posting date" above a TRANS … POSTED header + Claude posting dates → FAIL', () => {
+    const m = e4(rows((c) => c.piso), withProse('TRANS  POSTED  DESCRIPTION  AMOUNT'));
+    expect(m.status).toBe('fail');
+    expect(found(m)).toBe(0);
+  });
+  it('the same prose + correct transaction dates → found (the header, not the prose, fixes the column)', () => {
+    const m = e4(rows(), withProse('TRANS  POSTED  DESCRIPTION  AMOUNT'));
+    expect(found(m)).toBe(CARD.length);
+    expect(m.dateBasis).toBe('transaction');
+  });
+  it('prose only, no column header, two dates per line → transaction column unknown → held', () => {
+    const m = e4(rows(), withProse('Your purchases this month are listed below.'));
+    expect(m.status).toBe('fail');
+    expect(found(m)).toBe(0);
+    expect(m.dateBasis).toBe('unknown');
+  });
+  it('a header split over two adjacent lines ("TRANS POSTED" / "DATE DATE DESCRIPTION AMOUNT") still fixes the order', () => {
+    expect(statementDateLayout(['TRANS  POSTED', 'DATE  DATE  DESCRIPTION  AMOUNT'], [2, 2, 2]).transactionIndex).toBe(0);
+    expect(statementDateLayout([PROSE, 'POSTED  TRANS', 'DATE  DATE  DESCRIPTION'], [2, 2, 2]).transactionIndex).toBe(1);
+  });
   it('the layout is decided from header labels and date counts only (no rows are passed in)', () => {
     expect(statementDateLayout(['TRANS POSTED DESCRIPTION'], [2, 2, 2])).toEqual({ columns: 2, transactionIndex: 0, basis: 'transaction' });
     expect(statementDateLayout(['Transaction details  Amount'], [1, 1, 1])).toEqual({ columns: 1, transactionIndex: null, basis: 'unknown' });

@@ -175,11 +175,39 @@ export type DateBasis = 'transaction' | 'posted' | 'unknown';
  *   - one date column: matched as today; its basis is 'posted' when the header labels it as the posting date only,
  *     'transaction' when labelled as the transaction date, otherwise 'unknown'.
  */
+const COLUMN_HEADER_WORDS = new Set([
+  'date', 'dates', 'trans', 'transaction', 'posted', 'posting', 'post', 'description', 'details', 'particulars', 'reference', 'ref',
+  'debit', 'debits', 'credit', 'credits', 'withdrawals', 'withdrawal', 'deposits', 'deposit', 'amount', 'balance', 'running',
+  'charges', 'payments', 'activity', 'merchant', 'value', 'cad', 'usd',
+]);
+/**
+ * Arch HQ (172ba178 review): only a TABLE HEADER line counts — its words are column-header words (at least two, and
+ * at least 75 % of its words). Prose above the table ("Interest is charged from the posting date …") never does.
+ */
+function headerWordHits(line: string): number {
+  const ws = line.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const hits = ws.filter((w) => COLUMN_HEADER_WORDS.has(w)).length;
+  return ws.length > 0 && hits / ws.length >= 0.75 ? hits : 0;
+}
+
 export function statementDateLayout(headerLines: readonly string[], dateCountsPerLine: readonly number[]): { columns: 1 | 2; transactionIndex: 0 | 1 | null; basis: DateBasis } {
   const TX = /\btrans(?:action)?\.?\s*date\b|\btrans\b/i;
   const POST = /\bpost(?:ed|ing)?\.?\s*date\b|\bposted\b|\bposting\b/i;
-  const pos = (re: RegExp) => { for (let i = 0; i < headerLines.length; i++) { const m = re.exec(headerLines[i]); if (m) return i * 100000 + (m.index ?? 0); } return -1; };
-  const tx = pos(TX); const post = pos(POST);
+  // Candidate headers: a RUN of consecutive lines made of column-header words (one line, a header split over two
+  // lines, or one word per line as spatial rows print it), with at least two header words in total. Prose breaks a
+  // run. The first run carrying BOTH labels fixes the order; otherwise the labels found in runs decide the basis.
+  const candidates: string[] = [];
+  for (let i = 0; i < headerLines.length; i++) {
+    if (!headerWordHits(headerLines[i])) continue;
+    let j = i; let hits = 0;
+    while (j < headerLines.length && j - i < 8 && headerWordHits(headerLines[j])) { hits += headerWordHits(headerLines[j]); j++; }
+    if (hits >= 2) candidates.push(headerLines.slice(i, j).join(' '));
+    i = j - 1;
+  }
+  let tx = -1; let post = -1;
+  const both = candidates.find((c) => TX.test(c) && POST.test(c));
+  if (both) { tx = TX.exec(both)!.index; post = POST.exec(both)!.index; }
+  else { tx = candidates.some((c) => TX.test(c)) ? 0 : -1; post = candidates.some((c) => POST.test(c)) ? 0 : -1; if (tx >= 0 && post >= 0) { tx = -1; post = -1; } }
   const two = dateCountsPerLine.length >= 3 && dateCountsPerLine.filter((n) => n >= 2).length / dateCountsPerLine.length >= 0.9;
   if ((tx >= 0 && post >= 0) || two) {
     return { columns: 2, transactionIndex: tx >= 0 && post >= 0 ? (tx < post ? 0 : 1) : null, basis: tx >= 0 && post >= 0 ? 'transaction' : 'unknown' };
