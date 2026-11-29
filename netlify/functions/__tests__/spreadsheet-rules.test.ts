@@ -137,6 +137,10 @@ describe('spreadsheet rules (S1–S8, C3, C4)', () => {
     expect(s.rows[0][5]).toBe('1500');
     expect(s.rows[1][4]).toBe('(6.50)');
     expect(s.rows[0][0]).toBe('2031-04-01');
+    // Arch: more than 10 integer digits is never an amount, even with '.00'.
+    const big = maskedSamples([['A'], ['4520123412341234.00'], ['1,234,567,890.12']], 0);
+    expect(big.rows[0][0]).toBe('<number 18>');
+    expect(big.rows[1][0]).toBe('1,234,567,890.12');
   });
 
   it('a DATED purchase whose description contains "total" (TOTAL WINE & MORE) is a transaction, not a summary row', () => {

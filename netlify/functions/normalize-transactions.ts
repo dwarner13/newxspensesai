@@ -1134,6 +1134,9 @@ async function processNormalizationInBackground(
       rereadRestage = options?.callerVia === 'job_token' && (resetSbd.reread as { pending?: unknown } | undefined)?.pending === true;
       if (rereadRestage) {
         delete resetSbd.customerApproval;
+        // Plan 10.9 (Arch HQ addition 1): the fresh run discards the earlier suggestions' decisions; the earlier
+        // transactionMatch (with its suggestions) is an evidence key and is reset below.
+        delete resetSbd.rereadDecisions;
         resetSbd.reread = { pending: false, restagedAt: new Date().toISOString() };
       }
       for (const k of EVIDENCE_SBD_KEYS) delete resetSbd[k];

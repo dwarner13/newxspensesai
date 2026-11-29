@@ -1286,6 +1286,14 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect((await call({ importId: IMP_A, suggestionId: sug.id, decision: 'accept', evaluationId: after.evaluationId })).statusCode).toBe(409);
     });
 
+    it('readiness serves the suggestions for the panel (sealed values; decision from the SIGNED record)', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      expect(c.evidence.rereadSuggestions).toEqual([{ id: tm.suggestions![0].id, kind: 'amount', statementValue: -13.5, byteValue: -12.5, row: { date: '2026-10-01', description: 'Merchant s-a1', amount: -12.5 }, decision: null }]);
+      await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'keep', evaluationId: c.evaluationId });
+      expect((await current()).evidence.rereadSuggestions![0].decision).toBe('keep');
+    });
+
     it('stale evaluation, unknown id, job token, no JWT → refused; nothing changes', async () => {
       const tm = await setMisread();
       const c = await current();
@@ -1896,6 +1904,69 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
     expect(ocrDispatches()).toHaveLength(1);
   });
 
+  // Plan 10.9 (owner GO; Prime HQ + Arch HQ additions): recovery for statements held by E4.
+  it('10.9: a VALID-seal re-read is allowed ONLY for rows_not_found / rows_corrected; refused for ready / other holds', async () => {
+    const p = await policy();
+    const base = { importStatus: 'parsed', sbd: {}, isChatDocument: false, documentSealValid: true, originalWithinRetention: true, rereadsRecorded: [] };
+    expect(p.rereadOffer({ ...base, heldCode: 'rows_not_found_in_statement_text' })).toMatchObject({ allowed: true, action: 'reread', rereadsRemaining: 3 });
+    expect(p.rereadOffer({ ...base, heldCode: 'rows_corrected_from_text' })).toMatchObject({ allowed: true, action: 'reread' });
+    for (const code of [null, 'pages_not_read', 'currency_not_supported', 'transaction_check_unavailable', 'reconciliation_failed'])
+      expect(p.rereadOffer({ ...base, heldCode: code }), String(code)).toMatchObject({ allowed: false, reason: 'not_needed', action: 'none' });
+    expect(p.rereadOffer({ ...base, importStatus: 'committed', heldCode: 'rows_not_found_in_statement_text' }).reason).toBe('committed');
+    expect(p.rereadOffer({ ...base, importStatus: 'normalizing', heldCode: 'rows_not_found_in_statement_text' }).reason).toBe('in_progress');
+    expect(p.rereadOffer({ ...base, heldCode: 'rows_not_found_in_statement_text', originalWithinRetention: false })).toMatchObject({ allowed: false, action: 'upload_again' });
+    const recent = new Date().toISOString();
+    expect(p.rereadOffer({ ...base, heldCode: 'rows_not_found_in_statement_text', rereadsRecorded: [recent, recent, recent] })).toMatchObject({ allowed: false, action: 'retry', rereadsRemaining: 0 });
+    expect(p.rereadOffer({ ...base, heldCode: 'rows_not_found_in_statement_text', rereadsRecorded: [recent] }).rereadsRemaining).toBe(2);
+  });
+
+  it('10.9: import-readiness OFFERS exactly what reread-statement ACCEPTS, for each hold (Arch addition 5)', async () => {
+    const NL = String.fromCharCode(10);
+    const rf = await import('../import-readiness');
+    const setups: Array<[string, () => Promise<void>]> = [
+      ['rows_not_found (E4 fail, valid seal)', async () => {
+        const rows = db.transactions_staging.filter((r) => r.import_id === IMP_A).map((r) => r.data_json);
+        const tm = tmLib.matchTransactions({ rows, statementText: ['2026-10-01 MERCHANT S-A1 13.50', '2026-10-01 MERCHANT S-A2 300.00 CR'].join(NL), rowsSource: 'claude_vision', accountClass: 'deposit' });
+        imp().statement_breakdown_json = { ...JSON.parse(JSON.stringify(READY)), transactionMatch: tm };
+        await sealAsServer(IMP_A);
+      }],
+      ['ready (valid seal)', async () => { imp().statement_breakdown_json = JSON.parse(JSON.stringify(READY)); await sealAsServer(IMP_A); }],
+      ['unsigned', async () => { unsignedWithinRetention(); }],
+      ['pages_not_read (valid seal)', async () => {
+        const part = { pagesTotal: 3, pagesRead: 2, truncated: true, earlyStopped: false, earlyStopReason: null, incomplete: true, reason: 'page_cap' };
+        doc().extracted_data = { pageCoverage: part, docSeal: workerSeal(DOC_A, USER_A, '', part) };
+        imp().statement_breakdown_json = JSON.parse(JSON.stringify(READY)); await sealAsServer(IMP_A);
+      }],
+    ];
+    for (const [name, setup] of setups) {
+      seed();
+      doc().created_at = new Date(Date.now() - 3600 * 1000).toISOString();
+      storageFiles = [String(doc().storage_path)];
+      await setup();
+      const res = await rf.handler({ httpMethod: 'GET', headers: userA, queryStringParameters: { importId: IMP_A } } as never, {} as never) as { body: string };
+      const item = JSON.parse(res.body).item ?? JSON.parse(res.body);
+      const offered = item.reread?.action === 'reread';
+      const accepted = (await invoke((await reread).handler, userA, { importId: IMP_A })).statusCode === 202;
+      expect(accepted, name).toBe(offered);
+    }
+  });
+
+  it('10.9: the fresh run discards the earlier decisions and approval; a row still unmatched returns to rows_not_found with an action', async () => {
+    const src = (await import('fs')).readFileSync((await import('path')).resolve(__dirname, '../normalize-transactions.ts'), 'utf8');
+    expect(src).toMatch(/if \(rereadRestage\) \{\s*delete resetSbd\.customerApproval;[\s\S]{0,400}delete resetSbd\.rereadDecisions;/);
+    const p = await policy();
+    // After a fresh run whose rows still do not match, the hold is rows_not_found again and the offer is real (or retry / upload_again).
+    expect(p.rereadOffer({ importStatus: 'parsed', sbd: {}, isChatDocument: false, documentSealValid: true, heldCode: 'rows_not_found_in_statement_text', originalWithinRetention: true, rereadsRecorded: [new Date().toISOString()] }).action).toBe('reread');
+  });
+
+  it('10.9: hold sentences carry the SERVER action (reread / retry tomorrow / upload_again), never a guess', async () => {
+    const { holdSentence } = await import('../../../src/shared/importHoldSentences');
+    expect(holdSentence('rows_corrected_from_text', { corrected: 2 }, { rereadAction: 'reread' })).toMatchObject({ action: 'reread', actionLabel: 'Re-read statement' });
+    expect(holdSentence('rows_corrected_from_text', { corrected: 2 }, { rereadAction: 'retry' }).sentence).toMatch(/again tomorrow/);
+    expect(holdSentence('rows_not_found_in_statement_text', null, { rereadAction: 'upload_again' }).action).toBe('upload_again');
+    expect(holdSentence('rows_corrected_from_text', { corrected: 1 }, { rereadAction: 'reread' }).sentence).toBe("You changed 1 transaction from the statement text. Byte needs to confirm it with another reading before it's added.");
+  });
+
   it('past the retention window → "upload again", and the original is not touched (no storage call, no read)', async () => {
     unsignedWithinRetention();
     doc().created_at = new Date(Date.now() - 73 * 3600 * 1000).toISOString();
@@ -1947,7 +2018,8 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
     const r = await invoke((await reread).handler, userA, { importId: IMP_A });
     expect(r.statusCode).toBe(429);
     expect(r.json).toMatchObject({ error: 'reread_limit', limit: 3 });
-    expect(String(r.json.message)).toMatch(/re-read 3 times today/);
+    expect(String(r.json.message)).toMatch(/again tomorrow/);
+    expect(r.json.rereadsRemaining).toBe(0);
     expect(ocrDispatches()).toHaveLength(0);
   });
 
@@ -1955,7 +2027,8 @@ describe('reread-statement: customer-initiated fresh read of an unsigned stateme
     const p = await policy();
     const base = { alreadyProcessed: true, hasUsableCachedEvidence: true };
     expect(p.skipAsAlreadyProcessed({ ...base, customerReread: true, documentSealValid: false })).toBe(false); // fresh read
-    expect(p.skipAsAlreadyProcessed({ ...base, customerReread: true, documentSealValid: true })).toBe(true);
+    // Plan 10.9: a customer re-read token exists only after rereadOffer allowed it, so it always reads fresh.
+    expect(p.skipAsAlreadyProcessed({ ...base, customerReread: true, documentSealValid: true })).toBe(false);
     expect(p.skipAsAlreadyProcessed({ ...base, customerReread: false, documentSealValid: false })).toBe(true); // never automatic
     expect(p.isCustomerReread({ src: 'reread-statement' }, true)).toBe(true);
     expect(p.isCustomerReread({ src: 'reread-statement' }, false)).toBe(false);

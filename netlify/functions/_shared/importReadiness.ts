@@ -320,6 +320,14 @@ export type ImportReadiness = {
       examples: Array<{ date: string | null; description: string; amount: number; direction: 'in' | 'out' }>;
       counts: unknown;
     } | null;
+    /**
+     * E5 Tier A suggestions for the correction panel (UI/UX), from the SEALED E4 record and the SIGNED decision
+     * record only; descriptions masked like the spreadsheet detail. Accept / Keep sends only the id.
+     */
+    rereadSuggestions?: Array<{
+      id: string; kind: 'amount' | 'missing_row'; statementValue: number; byteValue: number | null;
+      row: { date: string | null; description: string; amount: number | null }; decision: 'accept' | 'keep' | null;
+    }> | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' | 'missing' } | null;
   };
@@ -599,6 +607,25 @@ export function evaluateReadinessFromInputs(input: {
     if (!limitedApproval) state = 'held';
   }
   evidence.limitedEvidence = limitedEvidence;
+  {
+    const sugs = ((sbd.transactionMatch as { suggestions?: unknown } | undefined)?.suggestions);
+    if (seal === 'ok' && Array.isArray(sugs) && sugs.length) {
+      const decided = new Map(verifiedRereadDecisions(sbd.rereadDecisions, input.importId, input.userId).map((d) => [d.suggestionId, d.decision]));
+      const byKey = new Map(input.stagedRows.map((r) => [rowMatchKey((r?.data_json || {}) as MatchableRow), (r?.data_json || {}) as Record<string, unknown>]));
+      evidence.rereadSuggestions = (sugs as Array<Record<string, unknown>>).map((x) => {
+        const current = typeof x.rowKey === 'string' ? byKey.get(x.rowKey) : undefined;
+        const missing = x.kind === 'missing_row';
+        return {
+          id: String(x.id), kind: missing ? 'missing_row' as const : 'amount' as const,
+          statementValue: Number(x.amount), byteValue: missing ? null : (current ? Number(current.amount) : null),
+          row: missing
+            ? { date: typeof x.date === 'string' ? x.date : null, description: cardText(x.description), amount: Number(x.amount) }
+            : { date: current && typeof current.date === 'string' ? current.date : (typeof x.date === 'string' ? x.date : null), description: cardText(current?.description ?? current?.merchant ?? x.description), amount: current ? Number(current.amount) : null },
+          decision: (decided.get(String(x.id)) as 'accept' | 'keep' | undefined) ?? null,
+        };
+      });
+    } else evidence.rereadSuggestions = null;
+  }
   if (seal === 'ok' && sbd.spreadsheetEvidence && (sbd.spreadsheetEvidence as { kind?: unknown }).kind === 'spreadsheet') {
     const se = sbd.spreadsheetEvidence as {
       mapping?: { method?: string; headers?: Record<string, string> } | null; direction?: { method?: string; convention?: string };
@@ -737,6 +764,9 @@ export type ReadinessInputs = {
   extractedData: unknown;
   /** The document's upload time (for the 72 h re-read window); optional for older callers. */
   documentCreatedAt?: string | null;
+  /** The document's metadata (re-read attempts) and whether it is a chat document (plan 10.9 offer). */
+  documentMetadata?: Record<string, unknown> | null;
+  isChatDocument?: boolean;
   stagedRows: StagedRow[];
   /** Read completeness of the staged rows (paged; Prime HQ P5 note 3). */
   stagedFetch: StagedFetch;
@@ -807,17 +837,21 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
   if (!imp) return { ok: false, error: 'not_found' };
   let extractedData: unknown = null;
   let documentCreatedAt: string | null = null;
+  let documentMetadata: Record<string, unknown> | null = null;
+  let isChatDocument = false;
   if (imp.document_id) {
     const { data: doc, error: docErr } = await sb.from('user_documents')
-      .select('extracted_data, created_at').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle();
+      .select('*').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle(); // purpose / metadata only when present (AR-SCHEMA)
     if (docErr) return { ok: false, error: 'read_failed' };
     extractedData = await loadDocumentEvidence(sb, String(imp.document_id), userId, doc?.extracted_data ?? null);
     documentCreatedAt = typeof doc?.created_at === 'string' ? doc.created_at : null;
+    documentMetadata = doc?.metadata && typeof doc.metadata === 'object' ? (doc.metadata as Record<string, unknown>) : null;
+    isChatDocument = (doc as { purpose?: unknown } | null)?.purpose === 'chat_document';
   }
   const staged = await readStagedRows(sb, importId, userId);
   if (!staged.ok) return { ok: false, error: 'read_failed' };
   const stagedTotals = await stagedTotalsFor(staged.rows, staged.fetch);
-  return { ok: true, inputs: { importRow: imp, extractedData, documentCreatedAt, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
+  return { ok: true, inputs: { importRow: imp, extractedData, documentCreatedAt, documentMetadata, isChatDocument, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
 }
 
 // ── Server-signed verification evidence (owner decision 3, option B; design §8.11-2) ───────────────────
