@@ -237,6 +237,14 @@ describe('spatial rows: provenance and trust (owner: outside the allowlist until
       expect(independentTextChannel(DOC, USER, asStored(oldSeal))).toBe('google_vision_ocr');
       // a tampered reconstruction version breaks the seal → not independent
       expect(independentTextChannel(DOC, USER, asStored({ ...rowsSeal, readingVersion: 'spatial-rows/v0' }))).toBeNull();
+      // Arch HQ pin: only the MEASURED version is trusted. A validly signed v2, or no version at all → not independent.
+      const v2Seal = signDocumentEvidence(DOC, USER, 'text', cov, 'run-3', SPATIAL_ROWS_TEXT_CHANNEL, 'spatial-rows/v2')!;
+      expect(documentSealValid(DOC, USER, asStored(v2Seal))).toBe(true);
+      expect(independentTextChannel(DOC, USER, asStored(v2Seal))).toBeNull();
+      const noVersion = signDocumentEvidence(DOC, USER, 'text', cov, 'run-4', SPATIAL_ROWS_TEXT_CHANNEL)!;
+      expect(documentSealValid(DOC, USER, asStored(noVersion))).toBe(true);
+      expect(independentTextChannel(DOC, USER, asStored(noVersion))).toBeNull();
+      expect(SPATIAL_ROWS_VERSION).toBe('spatial-rows/v1'); // a bump here needs its own measured run and decision
     } finally {
       if (prev === undefined) delete process.env.INTERNAL_JOB_SIGNING_SECRET; else process.env.INTERNAL_JOB_SIGNING_SECRET = prev;
     }
