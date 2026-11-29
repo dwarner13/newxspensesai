@@ -8,13 +8,15 @@ import { Reveal } from "../PrimeChatV2/Reveal";
 import { useTypewriter } from "../PrimeChatV2/useTypewriter";
 import { useAuth } from "@/contexts/AuthContext";
 import { getSupabase } from "@/lib/supabase";
-import { runSmartImportPipeline } from "@/lib/smartImport/runSmartImportPipeline";
+import { runSmartImportPipeline, uploadStoredOriginal } from "@/lib/smartImport/runSmartImportPipeline";
 import { AgentFloatingBubble } from "@/components/ui/AgentFloatingBubble";
 import StatementProcessingOverlay, { StatementImportResult } from "@/components/upload/StatementProcessingOverlay";
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
 import JSZip from "jszip";
 import { UploadPrivacyNotice } from "./UploadPrivacyNotice";
 import { ByteChatPanel, BYTE_TEAL } from "./ByteChatPanel";
+import { ImportApprovalCard } from "@/components/upload/StatementApprovalCard";
+import { listWaiting, type ReadinessItem } from "@/lib/importApproval";
 import { countUploads, byteStatusLine, tagStatusLine, primeStatusLine, batchSummaryFrom, type BatchSummary, type CategorizationOutcome } from "./uploadStatus";
 import { fetchFinancialSummary, allTimeRange } from "@/lib/financialSummary";
 import { blocksReupload, liveImport, type ImportForDuplicateCheck } from "./duplicateRelease";
@@ -123,24 +125,6 @@ async function checkDuplicateHash(hash: string, userId: string): Promise<Duplica
 // file_hash is stored by the server (smart-import-finalize, owner-scoped SHA-256 of the stored bytes;
 // Attachments HQ c51f4935). The browser no longer updates user_documents (least privilege).
 
-async function getCommittedTxCount(importId: string, userId: string): Promise<number> {
-  const supabase = getSupabase();
-  if (!supabase || !importId) return 0;
-  const { count } = await supabase
-    .from('transactions')
-    .select('*', { count: 'exact', head: true })
-    .eq('import_id', importId)
-    .eq('user_id', userId);
-  return count || 0;
-}
-
-async function getImportStatus(importId: string, userId: string): Promise<string | null> {
-  const supabase = getSupabase();
-  if (!supabase || !importId) return null;
-  const { data } = await supabase.from('imports').select('status').eq('id', importId).eq('user_id', userId).maybeSingle();
-  return data?.status ?? null;
-}
-
 const T = { bg: "#0b1220", surface: "#111a2e", border: "#1e2d4a", text: "#f0f4ff", muted: "#dde4f0", dim: "#b8c4d8", accent: "#c8a64e", green: "#34d399", cyan: "#22d3ee", red: "#f87171", amber: "#fbbf24" };
 const ACCEPT = ".pdf,.csv,.jpg,.jpeg,.png,.webp,.xlsx,.xls,.zip,image/*";
 
@@ -173,21 +157,13 @@ function isSpreadsheetFile(name: string): boolean {
   return ["xlsx", "xls", "csv"].includes(ext);
 }
 
-async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      // Strip "data:...;base64," prefix
-      resolve(result.includes(",") ? result.split(",")[1] : result);
-    };
-    reader.onerror = () => reject(new Error("Failed to read file"));
-    reader.readAsDataURL(file);
+async function handleSpreadsheetUpload(file: File, userId: string, authToken?: string): Promise<{ success: boolean; import_id?: string; reused?: boolean; byte_message?: string; transaction_count?: number; error?: string }> {
+  // Joint review C1 (Attachments HQ 9c9c18d0 / baac89a1): the file is first stored through the normal
+  // signed upload; process-spreadsheet then reads the STORED original (it refuses file bytes).
+  const { documentId } = await uploadStoredOriginal({
+    userId, file, fileName: file.name, mimeType: file.type || "application/octet-stream",
+    fileSize: file.size, lastModified: file.lastModified, source: "upload", authToken,
   });
-}
-
-async function handleSpreadsheetUpload(file: File, userId: string, authToken?: string, fileHash?: string): Promise<{ success: boolean; import_id?: string; byte_message?: string; transaction_count?: number; error?: string }> {
-  const base64 = await fileToBase64(file);
   // process-spreadsheet verifies the Supabase JWT (P0-C2a); x-user-id is only a must-match hint.
   const response = await fetch("/.netlify/functions/process-spreadsheet", {
     method: "POST",
@@ -196,76 +172,30 @@ async function handleSpreadsheetUpload(file: File, userId: string, authToken?: s
       "x-user-id": userId,
       ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
     },
-    body: JSON.stringify({ file_base64: base64, filename: file.name, file_hash: fileHash }),
+    body: JSON.stringify({ document_id: documentId }),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "Spreadsheet import failed");
 
-  // Auto-approve and auto-commit so transactions flow through the full pipeline
-  // (approve sets approved_at, commit moves staging -> transactions + runs Tag)
-  if (data.import_id) {
-    const authHeaders: Record<string, string> = {
-      "Content-Type": "application/json",
-      "x-user-id": userId,
-    };
-    if (authToken) authHeaders["Authorization"] = `Bearer ${authToken}`;
-
-    // Approve
-    await fetch("/.netlify/functions/approve-import", {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({ importId: data.import_id }),
-    });
-
-    // Commit (moves staging -> transactions, triggers Tag categorization)
-    const commitRes = await fetch("/.netlify/functions/commit-import", {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({ importId: data.import_id }),
-    });
-    const commitData = await commitRes.json();
-    if (commitData.committed) {
-      data.transaction_count = commitData.committed;
-    }
-
-    // Apply category rules to newly committed transactions (awaited so we can see results)
-    console.log('[UploadV2] Calling apply-category-rules', { import_id: data.import_id });
-    try {
-      const rulesRes = await fetch('/.netlify/functions/apply-category-rules', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ import_id: data.import_id, limit: 500 }),
-      });
-      const rulesData = await rulesRes.json().catch(() => ({}));
-      if (!rulesRes.ok) {
-        console.error('[UploadV2] apply-category-rules failed', { status: rulesRes.status, body: rulesData });
-      } else {
-        console.log('[UploadV2] apply-category-rules result', rulesData);
-      }
-    } catch (err) {
-      console.error('[UploadV2] apply-category-rules threw', err);
-    }
-
-    // Fix3: Correct known-expense merchants falsely set as income by delta cascade
-    // Fire-and-forget — runs after commit so type corrections apply immediately
-    fetch('/.netlify/functions/tag-categorize-committed', {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({ limit: 500 }),
-    }).then(r => r.json()).then(d => {
-      console.log('[UploadV2] tag-categorize-committed result', d);
-    }).catch(err => {
-      console.error('[UploadV2] tag-categorize-committed error', err);
-    });
-    // set-import-issuer is retired (410, Attachments HQ ba746a78, owner GO); its result was never used.
-  }
-
+  // Shared import approval (owner GO 2026-11-28): the browser never approves or commits. The
+  // statement waits on its approval card like every other upload; commit-import then runs Tag.
   return data;
 }
 
-type QueueStatus = "queued" | "processing" | "categorizing" | "complete" | "held" | "failed";
+type QueueStatus = "queued" | "processing" | "categorizing" | "awaiting" | "complete" | "held" | "failed";
 /** categorization: server outcome of the import-scoped category step (owner "UPLOAD CENTRE STATUS", uploadStatus.ts). */
-interface QueueItem { id: string; file: File; status: QueueStatus; txCount?: number; error?: string; progress?: number; stepText?: string; importId?: string; categorization?: CategorizationOutcome; }
+/** Per statement of an item after its approval card: imported, how many rows, and how Tag finished. */
+type Approval = { imported: boolean; count: number | null; tag?: 'finished' | 'continuing' };
+interface QueueItem { id: string; file: File; status: QueueStatus; txCount?: number; error?: string; progress?: number; stepText?: string; importId?: string; categorization?: CategorizationOutcome;
+  /** Every statement the pipeline produced for this file (multi-account files give several). */
+  importIds?: string[]; approvals?: Record<string, Approval>; }
+
+/** Tag's outcome for an item once all its statements are imported (plan §8.12). */
+function categorizationFromApprovals(ids: readonly string[], a: Record<string, Approval>): CategorizationOutcome {
+  if (ids.some(id => !a[id]?.tag)) return 'pending';
+  if (ids.some(id => a[id]?.tag === 'continuing')) return 'continuing';
+  return 'ran';
+}
 
 // Pipeline stage labels that advance during processing. Same five stages as the
 // (now-demoted) StatementProcessingOverlay, shown inline on each queue row.
@@ -277,19 +207,8 @@ const PIPELINE_STEPS = [
   "Writing to database\u2026",
 ];
 
-/**
- * Server outcome of the import-scoped category step for one statement (Tag HQ, 2026-11-27):
- * failed = the call was not 200 with ok === true (or threw, or had no import id); nothing = the
- * import committed with zero transactions; otherwise the rules ran on committed transactions.
- * Zero transactions on an import that is not committed is a failure, not "nothing".
- */
-/** Longest wait for the delayed second category pass before saying categorization can't be confirmed. */
+/** Longest wait for any delayed category pass before saying categorization can't be confirmed. */
 const SECOND_PASS_WAIT_MS = 30000;
-
-function categorizationOutcome(rulesOk: boolean, txCount: number, importStatus: string | null): CategorizationOutcome {
-  if (txCount === 0) return importStatus === 'committed' ? 'nothing' : 'failed';
-  return rulesOk ? 'ran' : 'failed';
-}
 
 export default function UploadPageV2() {
   const navigate = useNavigate();
@@ -500,103 +419,8 @@ export default function UploadPageV2() {
     });
   }, []);
 
-  const processNext = useCallback(async () => {
-    if (processingRef.current || !userId) return;
-    const current = queue.find(q => q.status === "queued");
-    if (!current) {
-      // Check if everything is done
-      if (queue.length > 0 && queue.every(q => q.status === "complete" || q.status === "held" || q.status === "failed")) {
-        setAllDone(true); setHistoryRefreshKey(k => k + 1);
-      }
-      return;
-    }
-
-    processingRef.current = true;
-    updateItem(current.id, { status: "processing" });
-
-    try {
-      // ── Duplicate file check ──
-      const fileHash = await computeFileHash(current.file);
-      const dupeResult = await checkDuplicateHash(fileHash, userId);
-      if (dupeResult.isDuplicate) {
-        if (dupeResult.isOrphaned) {
-          setRecoveryDialog({ orphanedDocId: dupeResult.docId, fileName: current.file.name, queueItemId: current.id, file: current.file, fileHash, importId: dupeResult.importId, importStatus: dupeResult.importStatus });
-          updateItem(current.id, { status: "failed", error: "Incomplete upload found" });
-          processingRef.current = false;
-          return;
-        }
-        const msg = dupeResult.status === 'purged'
-          ? `Source document was purged but transactions remain: ${current.file.name}`
-          : `This file has already been uploaded: ${current.file.name}.`;
-        toast.error(msg);
-        updateItem(current.id, { status: "failed", error: "Duplicate file" });
-        processingRef.current = false;
-        return;
-      }
-
-      let importIdForSweep = '';
-      if (isSpreadsheetFile(current.file.name)) {
-        // ── XLSX/CSV path - use dedicated spreadsheet processor ──
-        const xlResult = await handleSpreadsheetUpload(current.file, userId, session?.access_token, fileHash);
-        importIdForSweep = xlResult.import_id || '';
-      } else {
-        // ── PDF/image path - use existing OCR pipeline ──
-        const result = await runSmartImportPipeline({
-          userId, file: current.file, fileName: current.file.name,
-          mimeType: current.file.type || "application/octet-stream",
-          fileSize: current.file.size, source: "upload", authToken: session?.access_token,
-        });
-        importIdForSweep = result?.importId || '';
-      }
-
-
-      updateItem(current.id, { status: "categorizing" });
-      await new Promise(r => setTimeout(r, 1500));
-      // Query the real committed count from transactions table.
-      // Retry if 0 — commit may still be writing rows.
-      let txCount = await getCommittedTxCount(importIdForSweep, userId);
-      if (txCount === 0 && importIdForSweep) {
-        for (let retry = 0; retry < 5 && txCount === 0; retry++) {
-          await new Promise(r => setTimeout(r, 2000));
-          txCount = await getCommittedTxCount(importIdForSweep, userId);
-          console.log(`[UploadV2] txCount retry ${retry + 1}: ${txCount}`);
-        }
-      }
-      const importStatusPN = importIdForSweep ? await getImportStatus(importIdForSweep, userId) : null;
-      const isHeldPN = importStatusPN === 'parsed_unreconciled';
-      console.log('[UploadV2] [DIAG] Marking complete (processNext):', { itemId: current.id, importIdForSweep, importIdType: typeof importIdForSweep, importIdLen: (importIdForSweep || '').length, txCount, importStatus: importStatusPN });
-      updateItem(current.id, { status: isHeldPN ? "held" : "complete", txCount, importId: importIdForSweep || undefined });
-
-      // Trigger post-import fixup (filename, committed_at, Tag sweep, auto-commit)
-      if (session?.access_token) {
-        try {
-          await fetch('/.netlify/functions/fix-post-import', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-            body: JSON.stringify({ importId: importIdForSweep || undefined }),
-          });
-        } catch { /* silent */ }
-      }
-      // Trigger Tag background sweep
-      if (importIdForSweep && session?.access_token) {
-        try {
-          const sweepRes = await fetch('/.netlify/functions/tag-background-sweep', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-            body: JSON.stringify({ importId: importIdForSweep }),
-          });
-          if (sweepRes.ok) {
-            const sweepData = await sweepRes.json();
-            if (sweepData.confident_count > 0) setSweepSuggestion(sweepData);
-          }
-        } catch { /* silent */ }
-      }
-    } catch (err: unknown) {
-      updateItem(current.id, { status: "failed", error: err instanceof Error ? err.message : "Processing failed" });
-    } finally {
-      processingRef.current = false;
-    }
-  }, [queue, userId, session, updateItem]);
+  // The older single-item processNext path (unused; it called fix-post-import, which auto-commits)
+  // is removed: every upload goes through processAll and ends at the approval card.
 
   // Auto-process: after each item completes, start next
   const processAll = useCallback(async () => {
@@ -646,6 +470,14 @@ export default function UploadPageV2() {
         const dupeResult = await checkDuplicateHash(fileHash, userId);
         if (dupeResult.isDuplicate) {
           clearInterval(progressInterval);
+          if (dupeResult.importId && (dupeResult.importStatus === 'parsed' || dupeResult.importStatus === 'parsed_unreconciled')) {
+            // Already read and waiting for the customer: show its approval card instead of re-reading it.
+            toast("This statement is already waiting for you below.");
+            updateItem(next.id, { status: "awaiting", progress: 100, importId: dupeResult.importId, importIds: [dupeResult.importId], approvals: {} });
+            processingRef.current = false;
+            await processNextInQueue();
+            return;
+          }
           if (dupeResult.isOrphaned) {
             setRecoveryDialog({ orphanedDocId: dupeResult.docId, fileName: next.file.name, queueItemId: next.id, file: next.file, fileHash, importId: dupeResult.importId, importStatus: dupeResult.importStatus });
             updateItem(next.id, { status: "failed", error: "Incomplete upload found" });
@@ -662,15 +494,13 @@ export default function UploadPageV2() {
           return;
         }
 
-        let importId = '';
+        let importIds: string[] = [];
         let pipelineError: unknown = null;
-        const uploadStartedAt = new Date().toISOString();
 
         if (isSpreadsheetFile(next.file.name)) {
           try {
-            const xlResult = await handleSpreadsheetUpload(next.file, userId, session?.access_token, fileHash);
-            console.log('[UploadV2] pipeline result:', JSON.stringify(xlResult));
-            importId = xlResult.import_id || '';
+            const xlResult = await handleSpreadsheetUpload(next.file, userId, session?.access_token);
+            if (xlResult.import_id) importIds = [String(xlResult.import_id)];
           } catch (err) {
             console.error('[UploadV2] spreadsheet pipeline threw:', err);
             pipelineError = err;
@@ -678,146 +508,24 @@ export default function UploadPageV2() {
         } else {
           try {
             const result = await runSmartImportPipeline({ userId, file: next.file, fileName: next.file.name, mimeType: next.file.type || "application/octet-stream", fileSize: next.file.size, source: "upload", authToken: session?.access_token });
-            console.log('[UploadV2] pipeline result:', JSON.stringify(result));
-            importId = String(
-              (result as any)?.importId ||
-              (result as any)?.import_id ||
-              (result as any)?.importIds?.[0] ||
-              ''
-            );
+            const r = result as { importId?: string; import_id?: string; importIds?: string[] };
+            importIds = (Array.isArray(r.importIds) && r.importIds.length > 0 ? r.importIds : [r.importId || r.import_id || ''])
+              .map(String).filter(Boolean);
           } catch (err) {
             console.error('[UploadV2] runSmartImportPipeline threw:', err);
             pipelineError = err;
           }
         }
-        console.log('[UploadV2] resolved importId:', importId, 'pipelineError:', !!pipelineError);
-
 
         clearInterval(progressInterval);
-        updateItem(next.id, { status: "categorizing", progress: 90, stepText: PIPELINE_STEPS[4] });
-
-        // ── Poll imports table for the real committed import_id ──
-        // Replaces fixed 5s sleep. Polls every 3s up to 10 attempts (30s max),
-        // waiting for a row with status='committed' created after uploadStartedAt.
-        if (!importId && session?.access_token) {
-          const sb = getSupabase();
-          if (sb) {
-            for (let attempt = 1; attempt <= 10; attempt++) {
-              await new Promise(r => setTimeout(r, 3000));
-              const { data: rows, error: pollErr } = await sb
-                .from('imports')
-                .select('id, status, created_at')
-                .eq('user_id', userId)
-                .eq('status', 'committed')
-                .gte('created_at', uploadStartedAt)
-                .order('created_at', { ascending: false })
-                .limit(1);
-              console.log('[UploadV2] poll imports attempt', attempt, { rows, pollErr });
-              if (rows && rows.length > 0) {
-                importId = rows[0].id;
-                console.log('[UploadV2] resolved importId via poll:', importId);
-                break;
-              }
-            }
-            if (!importId) console.warn('[UploadV2] poll timed out - no committed import found after 30s');
-          }
-        }
-
-        // ── Apply category rules to all uncategorized transactions ──
-        // ALWAYS runs, even if pipeline threw - general cleanup mode will still
-        // catch rows that landed in the transactions table from a partial commit.
-        console.log('[UploadV2] apply-category-rules gate:', { hasToken: !!session?.access_token, importId, pipelineError: !!pipelineError });
-        // Server confirmation (Tag HQ): only an import-scoped call that returns 200 with ok === true counts.
-        let rulesOk = false;
-        if (session?.access_token) {
-          const rulesBody: Record<string, unknown> = { limit: 500 };
-          if (importId) rulesBody.import_id = importId;
-          console.log('[UploadV2] Calling apply-category-rules', rulesBody);
-          try {
-            const rulesRes = await fetch('/.netlify/functions/apply-category-rules', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-user-id': userId,
-                Authorization: `Bearer ${session.access_token}`,
-              },
-              body: JSON.stringify(rulesBody),
-            });
-            const rulesData = await rulesRes.json().catch(() => ({}));
-            if (!rulesRes.ok) {
-              console.error('[UploadV2] apply-category-rules failed', { status: rulesRes.status, body: rulesData });
-            } else {
-              console.log('[UploadV2] apply-category-rules result', rulesData);
-              rulesOk = !!importId && (rulesData as { ok?: unknown }).ok === true;
-            }
-          } catch (err) {
-            console.error('[UploadV2] apply-category-rules threw', err);
-          }
-
-          // -- Delayed second pass ------------------------------------------
-          // smart-import-sync AI sweep runs fire-and-forget inside the pipeline
-          // and may overwrite our categories AFTER the first apply-category-rules
-          // call. Wait 10s then re-run so hardcoded rules always win.
-          const secondPass = new Promise<boolean>(resolve => setTimeout(async () => {
-            if (!session?.access_token) { resolve(false); return; }
-            let ok2 = false;
-            try {
-              const rulesBody2: Record<string, unknown> = { limit: 500 };
-              if (importId) rulesBody2.import_id = importId;
-              console.log('[UploadV2] apply-category-rules second pass', rulesBody2);
-              const res2 = await fetch('/.netlify/functions/apply-category-rules', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'x-user-id': userId,
-                  Authorization: `Bearer ${session.access_token}`,
-                },
-                body: JSON.stringify(rulesBody2),
-              });
-              const data2 = await res2.json().catch(() => ({}));
-              console.log('[UploadV2] apply-category-rules second pass result', data2);
-              ok2 = !!importId && res2.ok && (data2 as { ok?: unknown }).ok === true;
-            } catch (err2) {
-              console.error('[UploadV2] apply-category-rules second pass threw', err2);
-            }
-            resolve(ok2);
-          }, 10000));
-          if (importId) secondPassRef.current.set(importId, secondPass);
-        } else {
-          console.warn('[UploadV2] Skipping apply-category-rules - missing token');
-        }
-
-        await new Promise(r => setTimeout(r, 800));
+        // Shared import approval (owner GO 2026-11-28; plan §8.5): processing ends here. Nothing is in the
+        // ledger until the customer approves on the statement's card; commit-import then hands it to Tag.
         if (pipelineError) {
           updateItem(next.id, { status: "failed", error: pipelineError instanceof Error ? pipelineError.message : "Pipeline failed" });
+        } else if (importIds.length === 0) {
+          updateItem(next.id, { status: "failed", error: "No statement was found in this file" });
         } else {
-          // Query the real committed count from transactions table.
-          // Retry up to 5 times (every 2s) if count is 0 — the commit step
-          // may still be writing rows asynchronously.
-          console.log('[UploadV2] querying txCount for importId:', importId);
-          let txCount = importId ? await getCommittedTxCount(importId, userId) : 0;
-          if (txCount === 0 && importId) {
-            for (let retry = 0; retry < 5 && txCount === 0; retry++) {
-              await new Promise(r => setTimeout(r, 2000));
-              txCount = await getCommittedTxCount(importId, userId);
-              console.log(`[UploadV2] txCount retry ${retry + 1}: ${txCount}`);
-            }
-          }
-          const importStatusPA = importId ? await getImportStatus(importId, userId) : null;
-          const isHeldPA = importStatusPA === 'parsed_unreconciled';
-          console.log('[UploadV2] [DIAG] Marking complete (processAll):', { itemId: next.id, importId, importIdType: typeof importId, importIdLen: (importId || '').length, txCount, importStatus: importStatusPA });
-          updateItem(next.id, {
-            status: isHeldPA ? "held" : "complete", txCount, progress: 100, importId: importId || undefined,
-            categorization: categorizationOutcome(rulesOk, txCount, importStatusPA),
-          });
-
-          // Flip overlay to Tag summary phase
-          setOverlayImportId(importId || null);
-          setOverlayImportResult({
-            transactionCount: txCount,
-            importId: importId || undefined,
-            status: importStatusPA ?? undefined,
-          });
+          updateItem(next.id, { status: "awaiting", progress: 100, stepText: undefined, importId: importIds[0], importIds, approvals: {} });
         }
       } catch (err: unknown) {
         clearInterval(progressInterval);
@@ -854,42 +562,16 @@ export default function UploadPageV2() {
           'Content-Type': 'application/json',
           ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
         },
-        body: JSON.stringify({ userId, docIds: [orphanedDocId], waitForOcrMs: 60000, pollForOcrMs: 500, autoCommit: true }),
+        // Resume processes only; it never commits (shared import approval, plan §8.5 C3).
+        body: JSON.stringify({ userId, docIds: [orphanedDocId], waitForOcrMs: 60000, pollForOcrMs: 500 }),
       });
       if (!syncRes.ok) throw new Error(`Sync failed: ${await syncRes.text()}`);
       const syncData = await syncRes.json();
-      const importId = syncData?.importIds?.[0] || syncData?.importId || '';
-      updateItem(queueItemId, { status: "categorizing", progress: 85, stepText: "Categorizing\u2026" });
-
-      // Apply category rules (server confirmation: 200 with ok === true, import-scoped)
-      let rulesOk = false;
-      if (importId && session?.access_token) {
-        try {
-          const rulesRes = await fetch('/.netlify/functions/apply-category-rules', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-user-id': userId, Authorization: `Bearer ${session.access_token}` },
-            body: JSON.stringify({ import_id: importId, limit: 500 }),
-          });
-          const rulesData = await rulesRes.json().catch(() => ({}));
-          rulesOk = rulesRes.ok && (rulesData as { ok?: unknown }).ok === true;
-        } catch { /* rulesOk stays false: shown as not categorized */ }
-      }
-
-      await new Promise(r => setTimeout(r, 1000));
-      let txCount = importId ? await getCommittedTxCount(importId, userId) : 0;
-      if (txCount === 0 && importId) {
-        for (let retry = 0; retry < 5 && txCount === 0; retry++) {
-          await new Promise(r => setTimeout(r, 2000));
-          txCount = await getCommittedTxCount(importId, userId);
-        }
-      }
-      const latestImportStatus = importId ? await getImportStatus(importId, userId) : null;
-      const isHeld = latestImportStatus === 'parsed_unreconciled';
-      updateItem(queueItemId, {
-        status: isHeld ? "held" : "complete", txCount, progress: 100, importId: importId || undefined,
-        categorization: categorizationOutcome(rulesOk, txCount, latestImportStatus),
-      });
-      toast.success(isHeld ? 'Import resumed — needs review' : `Import resumed — ${txCount} transactions`);
+      const ids: string[] = (Array.isArray(syncData?.importIds) && syncData.importIds.length > 0 ? syncData.importIds : [syncData?.importId || ''])
+        .map(String).filter(Boolean);
+      if (ids.length === 0) throw new Error("No statement was found in this file");
+      updateItem(queueItemId, { status: "awaiting", progress: 100, stepText: undefined, importId: ids[0], importIds: ids, approvals: {} });
+      toast("Byte finished reading it. It's waiting for you below.");
       setHistoryRefreshKey(k => k + 1);
     } catch (err: unknown) {
       updateItem(queueItemId, { status: "failed", error: err instanceof Error ? err.message : "Resume failed" });
@@ -942,12 +624,47 @@ export default function UploadPageV2() {
   // the batch's committed imports (Prime HQ: one read per batch after commit, never polled). Tag's
   // review count and Prime's readiness come from this server read only.
   const [batchSummary, setBatchSummary] = useState<BatchSummary>({ state: 'none' });
+
+  // Approval card results for a queue item's statements (shared import approval).
+  const onCardImported = useCallback((itemId: string, importId: string, count: number | null) => {
+    setQueue(prev => prev.map(q => {
+      if (q.id !== itemId) return q;
+      const approvals = { ...(q.approvals || {}), [importId]: { ...(q.approvals?.[importId] || { imported: false, count: null }), imported: true, count } };
+      const ids = q.importIds && q.importIds.length > 0 ? q.importIds : [importId];
+      if (!ids.every(id => approvals[id]?.imported)) return { ...q, approvals };
+      return { ...q, approvals, status: "complete", txCount: ids.reduce((n, id) => n + (approvals[id]?.count ?? 0), 0), categorization: categorizationFromApprovals(ids, approvals) };
+    }));
+    setHistoryRefreshKey(k => k + 1);
+  }, []);
+  const onCardTag = useCallback((itemId: string, importId: string, finished: boolean) => {
+    setQueue(prev => prev.map(q => {
+      if (q.id !== itemId) return q;
+      const approvals = { ...(q.approvals || {}), [importId]: { ...(q.approvals?.[importId] || { imported: true, count: null }), tag: finished ? 'finished' as const : 'continuing' as const } };
+      const ids = q.importIds && q.importIds.length > 0 ? q.importIds : [importId];
+      return q.status === "complete" ? { ...q, approvals, categorization: categorizationFromApprovals(ids, approvals) } : { ...q, approvals };
+    }));
+  }, []);
+
+  // Statements waiting for the customer from earlier visits (after a reload the queue is empty).
+  const [waiting, setWaiting] = useState<ReadinessItem[]>([]);
+  useEffect(() => {
+    const token = session?.access_token;
+    if (!token) return;
+    let cancelled = false;
+    void listWaiting(token).then(r => { if (!cancelled && r.kind === 'ok') setWaiting(r.items); });
+    return () => { cancelled = true; };
+  }, [session?.access_token, historyRefreshKey]);
+  const queuedImportIds = new Set(queue.flatMap(q => q.importIds || (q.importId ? [q.importId] : [])));
+  const earlierWaiting = waiting.filter(w => !queuedImportIds.has(w.importId));
   const batchKeyRef = useRef<string>('');
-  const batchFinished = queue.length > 0 && queue.every(q => q.status === "complete" || q.status === "held" || q.status === "failed");
+  const batchFinished = queue.length > 0
+    && queue.every(q => q.status === "complete" || q.status === "held" || q.status === "failed")
+    && queue.every(q => q.categorization !== 'pending');
   // Every committed statement with transactions in this batch (Prime's readiness is about its data).
   const batchImportKey = queue
-    .filter(q => q.status === "complete" && q.importId && (q.txCount ?? 0) > 0)
-    .map(q => q.importId as string).sort().join(',');
+    .filter(q => q.status === "complete" && (q.txCount ?? 0) > 0)
+    .flatMap(q => q.importIds && q.importIds.length > 0 ? q.importIds : (q.importId ? [q.importId] : []))
+    .sort().join(',');
   useEffect(() => {
     if (!batchFinished) { batchKeyRef.current = ''; setBatchSummary({ state: 'none' }); return; }
     if (!batchImportKey) { batchKeyRef.current = ''; setBatchSummary({ state: 'empty' }); return; }
@@ -1209,7 +926,8 @@ export default function UploadPageV2() {
         {/* Queue list */}
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {queue.map((item, idx) => (
-            <div key={item.id} style={{
+            <div key={item.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{
               background: T.surface, border: `1px solid ${T.border}`, borderRadius: 14,
               padding: "14px 18px", display: "flex", alignItems: "center", gap: 14,
               transition: "all 0.2s",
@@ -1232,7 +950,8 @@ export default function UploadPageV2() {
                   {(item.file.size / 1024).toFixed(0)} KB
                   {item.status === "queued" && ` \u2022 #${queue.filter(q => q.status === "queued").indexOf(item) + 1} in queue`}
                   {item.status === "held" && <span style={{ color: T.amber }}>{` \u2022 \u26A0 Needs review \u2014 doesn\u2019t match bank totals`}</span>}
-                  {item.status === "complete" && ` \u2022 ${item.txCount || 0} transactions extracted`}
+                  {item.status === "awaiting" && ` \u2022 Waiting for you`}
+                  {item.status === "complete" && ` \u2022 ${item.txCount || 0} transactions added`}
                   {item.status === "failed" && ` \u2022 ${item.error || "Failed"}`}
                 </div>
                 {item.status === "processing" && (
@@ -1284,6 +1003,18 @@ export default function UploadPageV2() {
               }} style={{ fontSize: 11, fontWeight: 600, color: T.green, background: "none", border: "none", cursor: "pointer" }}>View {"\u2192"}</button>}
               {item.status === "failed" && <button onClick={() => retryItem(item.id)} style={{ fontSize: 11, fontWeight: 600, color: T.accent, background: "none", border: "none", cursor: "pointer" }}>Retry</button>}
             </div>
+            {(item.status === "awaiting" || item.status === "complete") && (item.importIds || []).map(importId => (
+              <ImportApprovalCard
+                key={importId}
+                importId={importId}
+                title={item.file.name}
+                reviewHref={`/dashboard/review?import_id=${importId}`}
+                onUploadAgain={() => fileRef.current?.click()}
+                onImported={(id, count) => onCardImported(item.id, id, count)}
+                onTagSettled={(id, finished) => onCardTag(item.id, id, finished)}
+              />
+            ))}
+            </div>
           ))}
         </div>
 
@@ -1307,7 +1038,7 @@ export default function UploadPageV2() {
         )}
 
         {/* Completion summary */}
-        {allDone && (stats.complete > 0 || stats.held > 0) && (
+        {allDone && queue.every(q => q.status !== "awaiting") && (stats.complete > 0 || stats.held > 0) && (
           <Reveal delay={0}>
             <div style={{ marginTop: 24, padding: "24px", borderRadius: 18, background: hasHeld ? `${T.amber}06` : `${T.green}06`, border: `1px solid ${hasHeld ? T.amber : T.green}18` }}>
               <div style={{ fontSize: 16, fontWeight: 800, color: hasHeld ? T.amber : T.green, marginBottom: 8 }}>{hasHeld ? `\u26A0 ${stats.held} statement${stats.held !== 1 ? "s" : ""} need${stats.held === 1 ? "s" : ""} review` : "\u2705 All Done!"}</div>
@@ -1341,6 +1072,22 @@ export default function UploadPageV2() {
             </div>
           </Reveal>
         )}
+      {/* Statements waiting for the customer from earlier visits (shared import approval). */}
+      {earlierWaiting.length > 0 && (
+        <section aria-label="Waiting for your approval" style={{ marginTop: 28, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: T.text }}>Waiting for your approval</div>
+          {earlierWaiting.map(w => (
+            <ImportApprovalCard
+              key={w.importId}
+              importId={w.importId}
+              title="Uploaded statement"
+              reviewHref={`/dashboard/review?import_id=${w.importId}`}
+              onUploadAgain={() => fileRef.current?.click()}
+              onImported={() => setHistoryRefreshKey(k => k + 1)}
+            />
+          ))}
+        </section>
+      )}
       {/* Statement History */}
       <StatementHistory key={historyRefreshKey} />
       </>)}

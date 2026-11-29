@@ -25,6 +25,10 @@ import { ThinkingIndicator } from "@/components/chat/ThinkingIndicator";
 import { isUnsavedReply } from "@/lib/employeeChat";
 import { CHAT_VISUALS, chatTextSize } from "@/lib/chatVisualStandards";
 import { PrimeChatInput } from "../PrimeChatV2/PrimeChatInput";
+import { useNavigate } from "react-router-dom";
+import { runSmartImportPipeline } from "@/lib/smartImport/runSmartImportPipeline";
+import { ImportApprovalCard } from "@/components/upload/StatementApprovalCard";
+import { UPLOAD_PRIVACY_SUMMARY } from "./UploadPrivacyNotice";
 
 export const BYTE_TEAL = "#2dd4bf";
 const T = { bg: "#080f1e", surface: "#0f1729", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd" };
@@ -65,10 +69,54 @@ export const BYTE_STARTER_QUESTIONS = [
   "Which statements are waiting for me?",
 ] as const;
 
-interface Props { onClose: () => void; }
+/** Approved Byte Chat V2 attach chooser (mockup): importing and document discussion are separate. */
+export const ATTACH_TEXT = {
+  title: "What should Byte do with this file?",
+  importTitle: "Import this statement",
+  importBody: "Byte reads it and prepares the transactions. Nothing is added to your account until you approve it.",
+  askTitle: "Just ask about this document · not available yet",
+  askBody: "Asking about a document without importing it comes later. Its transactions will never be imported.",
+  continue: "Continue",
+  cancel: "Cancel",
+  reading: "Byte is reading this statement…",
+  failed: "Byte couldn't read this file. Try again, or upload it from the Upload page.",
+  openWorkspace: "Open full workspace",
+} as const;
 
-export function ByteChatPanel({ onClose }: Props) {
-  const { userId } = useAuth();
+type ChatStatement = { key: string; fileName: string; status: "reading" | "ready" | "failed"; importIds?: string[] };
+
+interface Props {
+  /** Panel: closes it. Workspace: not used (the page stays). */
+  onClose?: () => void;
+  /** 'panel' (Upload Centre side panel) or 'workspace' (full-screen Byte page); one shared conversation. */
+  mode?: "panel" | "workspace";
+}
+
+export function ByteChatPanel({ onClose, mode = "panel" }: Props) {
+  const workspace = mode === "workspace";
+  const navigate = useNavigate();
+  const { userId, session } = useAuth();
+  // Approved V2: a statement attached in Byte chat goes through the SAME upload pipeline as the Upload
+  // Centre and ends at its approval card here. Document discussion stays gated (not offered).
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [statements, setStatements] = useState<ChatStatement[]>([]);
+  const importFile = async (file: File) => {
+    setPendingFile(null);
+    if (!userId) return;
+    const key = `${Date.now()}-${file.name}`;
+    setStatements(prev => [...prev, { key, fileName: file.name, status: "reading" }]);
+    try {
+      const result = await runSmartImportPipeline({
+        userId, file, fileName: file.name, mimeType: file.type || "application/octet-stream", fileSize: file.size,
+        source: "chat", authToken: session?.access_token,
+      });
+      const r = result as { importId?: string; import_id?: string; importIds?: string[] };
+      const ids = (Array.isArray(r.importIds) && r.importIds.length > 0 ? r.importIds : [r.importId || r.import_id || ""]).map(String).filter(Boolean);
+      setStatements(prev => prev.map(st => st.key === key ? (ids.length > 0 ? { ...st, status: "ready", importIds: ids } : { ...st, status: "failed" }) : st));
+    } catch {
+      setStatements(prev => prev.map(st => st.key === key ? { ...st, status: "failed" } : st));
+    }
+  };
   const { messages, sendMessage, isStreaming, sessionId, history, openConversation, startNewConversation } =
     useEmployeeChat("byte-docs", { employeeSlug: "byte-docs" });
   const [open, setOpen] = useState(false);
@@ -81,8 +129,8 @@ export function ByteChatPanel({ onClose }: Props) {
     window.addEventListener("resize", h);
     return () => window.removeEventListener("resize", h);
   }, []);
-  useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [messages.length, isStreaming]);
-  const handleClose = () => { setOpen(false); setTimeout(onClose, 300); };
+  useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [messages.length, isStreaming, statements.length, pendingFile]);
+  const handleClose = () => { setOpen(false); setTimeout(() => onClose?.(), 300); };
   // Owner "BYTE DESIGN V2 APPROVAL" 2026-11-28: the shared standard for every AI employee,
   // 17 px desktop / 16 px mobile (16 also avoids iOS zoom).
   const textPx = chatTextSize(isMobile);
@@ -92,13 +140,21 @@ export function ByteChatPanel({ onClose }: Props) {
 
   return (
     <>
-      {!isMobile && (
+      {!isMobile && !workspace && (
         <div onClick={handleClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", opacity: open ? 1 : 0, transition: "opacity 0.3s", zIndex: 998, backdropFilter: "blur(4px)" }} />
       )}
       <div
-        role="dialog"
+        role={workspace ? "region" : "dialog"}
         aria-label="Byte"
-        style={{
+        style={workspace ? {
+          // Full-screen workspace: the page's main area; full screen on iPhone (dvh follows the keyboard).
+          position: "relative", width: "100%", maxWidth: isMobile ? "100%" : 900, margin: "0 auto",
+          height: isMobile ? "100dvh" : "calc(100dvh - 120px)", minHeight: 480,
+          paddingTop: isMobile ? "env(safe-area-inset-top)" : 0,
+          border: isMobile ? "none" : `1px solid ${BYTE_TEAL}33`, borderRadius: isMobile ? 0 : 18,
+          background: T.bg, display: "flex", flexDirection: "column", overflow: "hidden",
+          fontFamily: "'Plus Jakarta Sans',-apple-system,sans-serif",
+        } : {
           position: "fixed", top: 0, bottom: 0, right: 0, left: isMobile ? 0 : "auto",
           width: isMobile ? "100%" : 520,
           // iPhone: full screen; dvh follows the keyboard, safe areas clear the notch and home bar.
@@ -119,11 +175,20 @@ export function ByteChatPanel({ onClose }: Props) {
             name="Byte"
             subtitle={isMobile ? undefined : "Statements and documents"}
           />
+          {!workspace && !isMobile && (
+            <button
+              type="button"
+              title={ATTACH_TEXT.openWorkspace}
+              aria-label={ATTACH_TEXT.openWorkspace}
+              onClick={() => { onClose?.(); navigate("/dashboard/smart-import-ai"); }}
+              style={{ width: 38, height: 38, borderRadius: 10, border: `1px solid ${T.border}`, background: "transparent", color: T.dim, cursor: "pointer", flexShrink: 0, fontSize: 15 }}
+            >⤢</button>
+          )}
           <ConversationControls
             employeeName="Byte" accent={BYTE_TEAL} isMobile={isMobile}
             items={history.items} loading={history.loading} currentId={sessionId}
             onLoad={history.load} onOpen={openConversation} onNew={startNewConversation}
-            onClose={handleClose}
+            onClose={workspace ? undefined : handleClose}
           />
         </div>
 
@@ -167,12 +232,41 @@ export function ByteChatPanel({ onClose }: Props) {
               </div>
             </div>
           ))}
+          {statements.map(st => (
+            <div key={st.key} style={{ display: "flex", flexDirection: "column", gap: 8, paddingLeft: isMobile ? 0 : CHAT_VISUALS.messageAvatar + 10 }}>
+              {st.status === "reading" && <ThinkingIndicator color={BYTE_TEAL} label={ATTACH_TEXT.reading} />}
+              {st.status === "failed" && <div role="alert" style={{ fontSize: 14, color: "#fbbf24" }}>{st.fileName}: {ATTACH_TEXT.failed}</div>}
+              {st.status === "ready" && (st.importIds || []).map(id => (
+                <ImportApprovalCard key={id} importId={id} title={st.fileName} reviewHref={`/dashboard/review?import_id=${id}`} />
+              ))}
+            </div>
+          ))}
           {isStreaming && lastIsUser && (
             <div style={{ paddingLeft: CHAT_VISUALS.messageAvatar + 10 }}>
               <ThinkingIndicator color={BYTE_TEAL} label="Byte is thinking…" />
             </div>
           )}
         </div>
+
+        {pendingFile && (
+          <div role="dialog" aria-label={ATTACH_TEXT.title} style={{ borderTop: `1px solid ${T.border}`, padding: "14px 16px", background: T.surface }}>
+            <div style={{ fontSize: 15, fontWeight: 700, color: T.text }}>{ATTACH_TEXT.title}</div>
+            <div style={{ fontSize: 12.5, color: T.dim, marginTop: 2 }}>{pendingFile.name}</div>
+            <div style={{ border: `1px solid ${BYTE_TEAL}`, background: `${BYTE_TEAL}1f`, borderRadius: 12, padding: 12, marginTop: 10 }}>
+              <div style={{ fontSize: 14.5, fontWeight: 700, color: T.text }}>{ATTACH_TEXT.importTitle}</div>
+              <div style={{ fontSize: 13, color: T.muted }}>{ATTACH_TEXT.importBody}</div>
+            </div>
+            <div aria-disabled="true" style={{ border: `1px solid ${T.border}`, borderRadius: 12, padding: 12, marginTop: 8, opacity: 0.55 }}>
+              <div style={{ fontSize: 14.5, fontWeight: 700, color: T.text }}>{ATTACH_TEXT.askTitle}</div>
+              <div style={{ fontSize: 13, color: T.muted }}>{ATTACH_TEXT.askBody}</div>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+              <button type="button" onClick={() => { void importFile(pendingFile); }} style={{ fontSize: 14, fontWeight: 700, padding: "9px 16px", minHeight: 44, borderRadius: 10, border: "none", background: BYTE_TEAL, color: "#04201c", cursor: "pointer", fontFamily: "inherit" }}>{ATTACH_TEXT.continue}</button>
+              <button type="button" onClick={() => setPendingFile(null)} style={{ fontSize: 14, fontWeight: 700, padding: "9px 16px", minHeight: 44, borderRadius: 10, border: `1px solid ${T.border}`, background: "transparent", color: T.text, cursor: "pointer", fontFamily: "inherit" }}>{ATTACH_TEXT.cancel}</button>
+            </div>
+            <div style={{ fontSize: 12, color: T.dim, marginTop: 10, lineHeight: 1.5 }}>{UPLOAD_PRIVACY_SUMMARY}</div>
+          </div>
+        )}
 
         <div style={{ padding: isMobile ? "8px 10px" : "10px 16px 14px", paddingBottom: isMobile ? "calc(8px + env(safe-area-inset-bottom))" : 14, borderTop: `1px solid ${T.border}`, flexShrink: 0 }}>
           <PrimeChatInput
@@ -182,7 +276,8 @@ export function ByteChatPanel({ onClose }: Props) {
             placeholder="Ask Byte about your statements…"
             ariaLabel="Message Byte"
             accent={[BYTE_TEAL, "#0d9488"]}
-            showAttachment={false}
+            showAttachment
+            onFileSelected={(file) => setPendingFile(file)}
           />
         </div>
       </div>

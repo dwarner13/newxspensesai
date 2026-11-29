@@ -39,8 +39,24 @@ describe('Byte chat panel', () => {
     expect(panel).toMatch(/\{chatMsgs\.length === 0 && !isStreaming && \(/);
     expect(panel).toMatch(/onClick=\{\(\) => \{ void sendMessage\(q\); \}\}/);
   });
-  it('has no attachment control or processing claims yet (await approval and evidence)', () => {
-    expect(panel).toMatch(/showAttachment=\{false\}/);
+  it('attaching imports through the shared pipeline only; document discussion stays gated (owner 2026-11-28)', async () => {
+    const { ATTACH_TEXT } = await import('../ByteChatPanel');
+    expect(panel).toMatch(/showAttachment\s+onFileSelected=\{\(file\) => setPendingFile\(file\)\}/);
+    expect(panel).toMatch(/await runSmartImportPipeline\(\{/);
+    expect(panel).toMatch(/source: "chat"/);
+    expect(panel).not.toMatch(/uploadChatDocument|chat_document/);
+    expect(panel).toMatch(/<div aria-disabled="true"/);
+    expect(ATTACH_TEXT.askTitle).toMatch(/not available yet/);
+    expect(ATTACH_TEXT.importBody).toMatch(/Nothing is added to your account until you approve it\./);
+    expect(panel).toMatch(/<ImportApprovalCard key=\{id\} importId=\{id\}/);
+  });
+  it('the full-screen workspace and the panel are one component and one conversation', () => {
+    const ws = read('src/pages/dashboard/SmartImportChatPage.tsx');
+    expect(ws).toMatch(/<ByteChatPanel mode="workspace" \/>/);
+    expect(ws).not.toMatch(/useUnifiedChatLauncher|openChat\(/);
+    expect((panel.match(/useEmployeeChat\("byte-docs"/g) || []).length).toBe(1);
+  });
+  it('makes no processing claims', () => {
     expect(panel).not.toMatch(/PII|Secured|SOC|encrypt|redact|guarantee/i);
   });
   it('is full screen on iPhone with safe areas', () => {

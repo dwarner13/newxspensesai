@@ -8,6 +8,7 @@
 
 // ====== PRIME CHAT UI ======
 
+import { approveStatement, commitApproved, getReadiness } from '@/lib/importApproval';
 import React, { useState, useRef, useEffect, useMemo, useCallback, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Loader2, Send, User, ArrowRight, X, Upload, TrendingUp, MessageCircle, UploadCloud, Maximize2, Minimize2, Receipt, Tags } from 'lucide-react';
@@ -4289,45 +4290,23 @@ export default function UnifiedAssistantChat({
     if (!userId || !batchKey || uniqueImportIds.length === 0) return;
     setApprovingBatchKey(batchKey);
     try {
+      // Shared import approval (owner GO 2026-11-28): each statement is approved for exactly its current
+      // server evaluation (approve-statement), then committed; commit-import runs Tag itself. Only a
+      // customer action reaches here (the approve button or the customer's typed confirmation).
       const authHeaders = await buildAuthHeaders();
-      const approveResponse = await fetch('/.netlify/functions/approve-import', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ importIds: uniqueImportIds }),
-      });
-      const approvePayload = await approveResponse.json().catch(() => ({} as any));
-      if (!approveResponse.ok || approvePayload?.ok === false) {
-        throw new Error(String(approvePayload?.error || approvePayload?.message || 'Batch approval failed'));
-      }
-
-      const response = await fetch('/.netlify/functions/commit-import', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ importIds: uniqueImportIds }),
-      });
-      const payload = await response.json().catch(() => ({} as any));
-      const committedRows = Array.isArray(payload?.committed) ? payload.committed : [];
-      const committedCount = committedRows.reduce((sum: number, row: any) => sum + Number(row?.transactionCount || 0), 0);
-      if (!response.ok || payload?.ok === false) {
-        throw new Error(String(payload?.error || payload?.message || 'Batch commit failed'));
-      }
-
-      // Apply category rules - general cleanup mode (no importId to bypass mismatch)
-      console.log('[UnifiedChat] Calling apply-category-rules (general cleanup)');
-      try {
-        const rulesRes = await fetch('/.netlify/functions/apply-category-rules', {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({ limit: 500 }),
-        });
-        const rulesData = await rulesRes.json().catch(() => ({}));
-        if (!rulesRes.ok) {
-          console.error('[UnifiedChat] apply-category-rules failed', { status: rulesRes.status, body: rulesData });
-        } else {
-          console.log('[UnifiedChat] apply-category-rules result', rulesData);
-        }
-      } catch (err) {
-        console.error('[UnifiedChat] apply-category-rules threw', err);
+      const token = String((authHeaders as Record<string, string>).Authorization || '').replace(/^Bearer\s+/i, '');
+      if (!token) throw new Error('Not signed in');
+      let committedCount = 0;
+      for (const importId of uniqueImportIds) {
+        const read = await getReadiness(importId, token);
+        if (read.kind !== 'ok') throw new Error("Couldn't check this statement right now");
+        if (read.item.readiness.state !== 'ready') throw new Error(read.item.hold?.sentence || 'This statement still needs your review');
+        const approval = await approveStatement({ importId, evaluationId: read.item.readiness.evaluationId, rowsFingerprint: read.item.readiness.rowsFingerprint }, token);
+        if (approval.kind === 'already_committed') continue;
+        if (approval.kind !== 'approved') throw new Error(approval.kind === 'stale' ? 'This statement changed since you opened it' : "This statement couldn't be approved");
+        const commit = await commitApproved(importId, token);
+        if (commit.kind === 'committed') committedCount += commit.insertedCount ?? 0;
+        else if (commit.kind !== 'already_committed') throw new Error("This statement couldn't be imported");
       }
 
       setInjectedMessages((prev) => [
