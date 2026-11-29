@@ -16,10 +16,7 @@ import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
-import { documentSealValid, evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
-import { rereadOffer } from './_shared/rereadPolicy.js';
-import { holdSentence } from '../../src/shared/importHoldSentences';
-import { isOriginalWithinRetention } from '../../src/shared/document-access';
+import { readinessView } from './_shared/readinessView.js';
 
 const headers = {
   'Content-Type': 'application/json',
@@ -31,21 +28,6 @@ const reply = (statusCode: number, body: Record<string, unknown>) => ({ statusCo
 const ID = /^[0-9a-f-]{8,64}$/i;
 const MAX_LIST = 20;
 
-const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
-function statementLabels(inputs: { importRow: { filename?: string | null; issuer?: string | null; created_at?: string | null; statement_breakdown_json: unknown } }) {
-  const sbd = (inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>;
-  const meta = (sbd.statement_meta && typeof sbd.statement_meta === 'object' ? sbd.statement_meta : {}) as Record<string, unknown>;
-  const start = str(meta.period_start);
-  const end = str(meta.period_end);
-  return {
-    fileName: str(inputs.importRow.filename),
-    institution: str(inputs.importRow.issuer) ?? str(meta.issuer),
-    accountLast4: str(meta.account_last4),
-    period: start || end ? { start, end } : null,
-    uploadedAt: str(inputs.importRow.created_at),
-  };
-}
-
 export const handler: Handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 200, headers, body: '' };
   if (event.httpMethod !== 'GET') return reply(405, { ok: false, error: 'method_not_allowed' });
@@ -56,41 +38,8 @@ export const handler: Handler = async (event) => {
   const userId = String(auth.userId);
   const sb = admin();
 
-  const evaluateOne = async (importId: string) => {
-    const loaded = await loadReadinessInputs(sb, importId, userId);
-    if (!loaded.ok) return { importId, error: loaded.error };
-    const inputs = await refreshSealIfRowsChanged(sb, loaded.inputs, importId, userId);
-    const readiness = evaluateReadinessFromInputs({
-      extractedData: inputs.extractedData, sbd: inputs.importRow.statement_breakdown_json, stagedRows: inputs.stagedRows, importId, userId,
-      documentId: inputs.importRow.document_id, stagedFetch: inputs.stagedFetch, stagedTotals: inputs.stagedTotals,
-    });
-    const approval = ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).customerApproval as { evaluationId?: string } | undefined;
-    const originalWithinRetention = isOriginalWithinRetention(inputs.documentCreatedAt ?? null);
-    // Plan 10.9 (Arch HQ addition 5): the SAME decision reread-statement uses to accept.
-    const offer = rereadOffer({
-      importStatus: inputs.importRow.status, sbd: inputs.importRow.statement_breakdown_json, isChatDocument: Boolean(inputs.isChatDocument),
-      documentSealValid: documentSealValid(inputs.importRow.document_id, userId, inputs.extractedData), heldCode: readiness.evidence.held?.code ?? null,
-      originalWithinRetention, rereadsRecorded: inputs.documentMetadata?.rereads,
-    });
-    return {
-      importId,
-      status: inputs.importRow.status,
-      readiness,
-      // Approved for THIS evaluation (the card then only needs to commit); never shown as approved otherwise.
-      approvedCurrent: Boolean(approval && approval.evaluationId === readiness.evaluationId),
-      // After commit: Byte's notice and Tag's categorization status (the card continues Tag while it is
-      // pending / incomplete / timeout; 'finished' only when Tag answered ok && complete).
-      postCommit: ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).postCommit ?? null,
-      // Whether the stored original can still be re-read (72 h); the card's sentence and ONE action come from
-      // the shared holdSentence (plan 8.16), never decided by the card.
-      originalWithinRetention,
-      // Card titles (UI/UX): from the server only, never parsed in the browser (same sources as byte_import_status).
-      ...statementLabels(inputs),
-      hold: readiness.evidence.held ? holdSentence(readiness.evidence.held.code, readiness.evidence.held.details as Record<string, unknown> | null, { originalWithinRetention, rereadAction: offer.action }) : null,
-      reread: { action: offer.action, allowed: offer.allowed, reason: offer.reason },
-      rereadsRemaining: offer.rereadsRemaining,
-    };
-  };
+  // The ONE served view (shared with Byte's status reporting): behaviour identical to before the extraction.
+  const evaluateOne = (importId: string) => readinessView(sb, importId, userId);
 
   const one = String(event.queryStringParameters?.importId || '').trim();
   if (one) {

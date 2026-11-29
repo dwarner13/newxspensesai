@@ -1501,6 +1501,17 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(view((await commitWithBasis('transaction')).rows)).toEqual(base);
   });
 
+  it('readinessView (shared with Byte) returns EXACTLY the item import-readiness serves to the card', async () => {
+    await setReady();
+    const rf = await import('../import-readiness');
+    const { readinessView } = await import('../_shared/readinessView');
+    const res = await rf.handler({ httpMethod: 'GET', headers: userA, queryStringParameters: { importId: IMP_A } } as never, {} as never) as { body: string };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+    const view = await readinessView(fakeClient as any, IMP_A, USER_A);
+    expect(JSON.parse(JSON.stringify(view))).toEqual(JSON.parse(res.body).item);
+    expect((view as { readiness: { evidence: { dateBasis?: unknown } } }).readiness.evidence).toHaveProperty('dateBasis');
+  });
+
   // Owner "SHARED IMPORT APPROVAL FOLLOW-UP": after a successful customer commit, Byte's notice + Tag, once.
   it('an approved commit triggers Tag for THIS import with the customer JWT and logs Byte\'s notice once; a retry does not repeat them', async () => {
     await setReady();
