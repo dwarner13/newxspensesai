@@ -151,7 +151,9 @@ export function renderStatementBreakdownMarkdown(
     for (let idx = 0; idx < txRows.length; idx += 1) {
       const tx = txRows[idx];
       const activityDate = normalizeDate(tx.activity_date || tx.transaction_date || tx.date) || 'UNKNOWN-DATE';
-      const postedDate = normalizeDate(tx.posted_date || tx.posting_date || tx.posted_at);
+      // Only an explicitly PRINTED posting date is shown as "(posted …)". posted_at is every committed row's
+      // primary date (commit-import writes it equal to `date`), not a posting date, so it is never labelled one.
+      const postedDate = normalizeDate(tx.posted_date || tx.posting_date);
       const merchant = pickFirstString(tx, ['merchant', 'description', 'payee', 'memo']) || 'UNKNOWN-MERCHANT';
       const amount = pickFirstNumber(tx, ['amount', 'signed_amount']) || 0;
       const category = String(tx.category || '').trim();
