@@ -55,7 +55,7 @@ describe('approval card wording', () => {
     expect(card).toMatch(/const confirmable = required\.every\(c => labelFor\(c\)\);/);
   });
   it('the limited-verification acknowledgement is its own checkbox, worded from the shared vocabulary', () => {
-    expect(card).toMatch(/const labelFor = \(code: string\): string \| undefined => CONFIRMATION_LABELS\[code\];/);
+    expect(card).toMatch(/CONFIRMATIONS_NEEDING_DETAIL\.includes\(code\) \? undefined : CONFIRMATION_LABELS\[code\]/);
     expect(CONFIRMATION_LABELS.limited_verification_confirmed).toBe(LIMITED_VERIFICATION_ACK);
   });
   it('a failed transaction check is never limited: it is held, with no Approve (owner via Prime HQ)', () => {

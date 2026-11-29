@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   VERIFICATION_PHRASES, LIMITED_VERIFICATION, APPROVE_ACTION, VERIFICATION_FOOTER,
   containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS,
+  CONFIRMATIONS_NEEDING_DETAIL,
   type ServerReadinessState, type ServerVerification,
 } from '../verificationWording';
 
@@ -93,7 +94,11 @@ describe('verification wording (§16A + plan §4)', () => {
       transactions_reviewed: "I've looked over these transactions",
       limited_verification_confirmed: "I understand Byte couldn't check each transaction against independent statement evidence, so this statement's checks are limited",
       currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
+      mapping_confirmed: "I've checked the columns Byte matched in this file",
+      direction_confirmed: "I've checked which amounts are money in and which are money out",
+      excluded_rows_confirmed: "I've checked the rows Byte left out as totals or summaries",
     });
+    expect([...CONFIRMATIONS_NEEDING_DETAIL].sort()).toEqual(['direction_confirmed', 'excluded_rows_confirmed', 'mapping_confirmed']);
     for (const l of Object.values(CONFIRMATION_LABELS)) expect(containsBannedVerificationWord(l)).toBe(false);
   });
   it('currency says whether it was read or assumed (owner 2026-11-28)', () => {

@@ -171,4 +171,17 @@ export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
   limited_verification_confirmed: LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement,
   // Owner-approved 2026-11-28.
   currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
+  // Spreadsheets (section 9, Attachments HQ 9c9c18d0). UI/UX proposals, awaiting the owner.
+  mapping_confirmed: "I've checked the columns Byte matched in this file",
+  direction_confirmed: "I've checked which amounts are money in and which are money out",
+  excluded_rows_confirmed: "I've checked the rows Byte left out as totals or summaries",
 };
+
+/**
+ * Confirmations about something the customer must be SHOWN first (the matched columns, the money in / out
+ * convention, the rows left out). Until the card renders that served detail, these codes can't be
+ * confirmed, so the card offers no Approve (fails closed): a customer never ticks what they can't see.
+ */
+export const CONFIRMATIONS_NEEDING_DETAIL: readonly string[] = Object.freeze([
+  'mapping_confirmed', 'direction_confirmed', 'excluded_rows_confirmed',
+]);

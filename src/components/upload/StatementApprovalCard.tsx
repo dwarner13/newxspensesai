@@ -19,7 +19,7 @@ import {
   MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
-  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS,
+  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS, CONFIRMATIONS_NEEDING_DETAIL,
   APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
 } from "@/shared/verificationWording";
 // Checkbox wording for the server's required confirmations: the single source in verificationWording
@@ -230,7 +230,10 @@ export function StatementApprovalCard({
   const required = readiness.requiredConfirmations ?? [];
   // Checkbox wording: the shared confirmation labels, plus the limited-verification acknowledgement
   // from the shared verification vocabulary (owner 2026-11-28, agreed with Prime HQ).
-  const labelFor = (code: string): string | undefined => CONFIRMATION_LABELS[code];
+  // A confirmation about detail the card doesn't show yet (spreadsheet columns, direction, rows left out)
+  // can't be ticked, so it offers no Approve (fails closed) until that served detail is rendered.
+  const labelFor = (code: string): string | undefined =>
+    CONFIRMATIONS_NEEDING_DETAIL.includes(code) ? undefined : CONFIRMATION_LABELS[code];
   const confirmable = required.every(c => labelFor(c));
   const allConfirmed = required.every(c => confirmed[c] === true);
   const canApprove = !held && !imported && serverAllows && (!limited || (required.length > 0 && confirmable && allConfirmed)) && (phase === "idle");
