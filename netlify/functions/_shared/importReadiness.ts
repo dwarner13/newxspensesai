@@ -577,6 +577,9 @@ export function evaluateReadinessFromInputs(input: {
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
     la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence, e4: e4Status, tc: textChannel,
+    // Arch HQ: a decision recorded after an approval voids it (only a VALID signed record counts).
+    rd: verifiedRereadDecisions(sbd.rereadDecisions, input.importId, input.userId).length
+      ? (sbd.rereadDecisions as { sig?: unknown }).sig ?? null : null,
     run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,

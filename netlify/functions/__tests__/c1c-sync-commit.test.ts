@@ -1298,6 +1298,14 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect(db.transactions_staging.find((x) => x.id === 's-a1')!.data_json.amount).toBe(-12.5);
     });
 
+    it('a decision recorded (even Keep, rows unchanged) changes the evaluation, so an earlier approval no longer applies (Arch)', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'keep', evaluationId: c.evaluationId });
+      expect(db.transactions_staging.find((x) => x.id === 's-a1')!.data_json.amount).toBe(-12.5);
+      expect((await current()).evaluationId).not.toBe(c.evaluationId);
+    });
+
     it('keep → recorded; the statement returns through the normal gate (still rows_not_found, the row untouched)', async () => {
       const tm = await setMisread();
       const c = await current();
