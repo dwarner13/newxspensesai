@@ -2034,6 +2034,8 @@ async function processNormalizationInBackground(
         statementText: guardedOcrInputText,
         rowsSource: rowsSourceFromViaMethod(viaMethod),
         accountClass: detectAccountClass(guardedOcrInputText),
+        // The channel signed in the document seal (a tampered value breaks the seal → held at the gate).
+        textChannel: typeof doc?.extracted_data?.docSeal?.textChannel === 'string' ? doc.extracted_data.docSeal.textChannel : null,
       });
       if (tm) {
         const { data: tmRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();

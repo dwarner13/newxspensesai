@@ -18,7 +18,8 @@
  * against the matched keys, so an edited row loses its match.
  */
 import { createHash } from 'crypto';
-import { chooseDateColumn, readScan, type ScanReading } from './scanLayout.js';
+import { chooseDateColumn, readScan, scanDateLine, type ScanReading } from './scanLayout.js';
+import { SPATIAL_ROWS_CHANNEL } from './spatialRows.js';
 
 export const TRANSACTION_MATCH_VERSION = 'transaction-match/v1';
 export const INDEPENDENT_ROW_SOURCES = new Set(['claude_vision', 'openai_vision']);
@@ -214,6 +215,8 @@ export function matchTransactions(input: {
   statementText: string;
   rowsSource: string;
   accountClass: 'deposit' | 'owed';
+  /** The signed channel of the statement text, when known (spatial rows: one date column per statement). */
+  textChannel?: string | null;
 }): TransactionMatchEvidence {
   const unavailable = (why: TransactionMatchEvidence['unavailableReason']): TransactionMatchEvidence => ({
     version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource, rows: input.rows.length,
@@ -238,6 +241,21 @@ export function matchTransactions(input: {
     };
   }
   if (!textLines.length) return unavailable('no_candidate_lines');
+  // Spatial rows (owner GO "BYTE SPATIAL OCR VERIFICATION"; joint Q4a): when the reconstructed rows carry two date
+  // columns (transaction + posted), Claude's date is matched against ONE column for the whole statement, never
+  // "either date" per row. A row whose date count differs from the statement's gives no candidate.
+  if (input.textChannel === SPATIAL_ROWS_CHANNEL) {
+    const leading = textLines.map((l) => {
+      const ws = l.text.split(/\s+/);
+      for (let k = Math.min(8, ws.length); k >= 1; k--) { const d = scanDateLine(ws.slice(0, k).join(' ')); if (d) return d; }
+      return null;
+    });
+    const two = leading.filter((d) => d?.length === 2).length;
+    if (textLines.length >= 3 && two / textLines.length >= 0.9) {
+      const perColumn = [0, 1].map((c) => matchOnLines(input, textLines.map((l, i) => ({ ...l, dates: leading[i]?.length === 2 ? leading[i]![c] : new Set<string>() })), undefined));
+      return perColumn[chooseDateColumn(perColumn.map((r) => r.matched))];
+    }
+  }
   return matchOnLines(input, textLines, undefined);
 }
 
