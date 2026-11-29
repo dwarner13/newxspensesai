@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   VERIFICATION_PHRASES, LIMITED_VERIFICATION, APPROVE_ACTION, VERIFICATION_FOOTER,
   containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS,
-  CONFIRMATIONS_NEEDING_DETAIL,
+  CONFIRMATIONS_NEEDING_DETAIL, spreadsheetConfirmationDetail,
   type ServerReadinessState, type ServerVerification,
 } from '../verificationWording';
 
@@ -88,6 +88,27 @@ describe('verification wording (§16A + plan §4)', () => {
   });
   it('the evidence-unavailable acknowledgement has no banned word', () => {
     expect(containsBannedVerificationWord(LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement)).toBe(false);
+  });
+  it('spreadsheet confirmations show only served detail; anything missing stays unconfirmable', () => {
+    const money = (n: number) => `$${n.toFixed(2)}`;
+    const sheet = {
+      mapping: { method: 'model', columns: [{ role: 'date', header: 'Posted Date' }, { role: 'description', header: 'Payee' }, { role: 'amount', header: 'Amount' }] },
+      direction: { method: 'convention', convention: 'all_out' },
+      excludedTotals: [{ sheet: 'Oct', row: 41, date: '2026-10-31', amount: 1234.5, description: 'Total' }],
+    };
+    expect(spreadsheetConfirmationDetail('mapping_confirmed', sheet, money)).toEqual(['Columns: Date \u2190 \u201cPosted Date\u201d, Description \u2190 \u201cPayee\u201d, Amount \u2190 \u201cAmount\u201d']);
+    expect(spreadsheetConfirmationDetail('direction_confirmed', sheet, money)).toEqual(['Byte treated every amount as money out']);
+    expect(spreadsheetConfirmationDetail('excluded_rows_confirmed', sheet, money)).toEqual(['Byte left out 1 row that looks like totals:', 'row 41 \u00b7 2026-10-31 \u00b7 Total \u00b7 $1234.50']);
+    expect(spreadsheetConfirmationDetail('mapping_confirmed', { ...sheet, mapping: null }, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('mapping_confirmed', { ...sheet, mapping: { method: 'model', columns: [{ role: 'mystery', header: 'X' }] } }, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, direction: { method: 'convention' } }, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('excluded_rows_confirmed', { ...sheet, excludedTotals: [] }, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('mapping_confirmed', null, money)).toBeNull();
+    const withExamples = { ...sheet, examples: [{ date: 'Oct 2', description: 'COFFEE', amount: -4.5, direction: 'out' as const }] };
+    expect(spreadsheetConfirmationDetail('direction_confirmed', withExamples, money)).toEqual(['Byte treated every amount as money out', 'Oct 2 \u00b7 COFFEE \u00b7 $4.50 out']);
+    for (const c of ['mapping_confirmed', 'direction_confirmed', 'excluded_rows_confirmed']) {
+      for (const l of spreadsheetConfirmationDetail(c, withExamples, money) ?? []) expect(containsBannedVerificationWord(l)).toBe(false);
+    }
   });
   it('confirmation labels: one source, keyed by the server codes', () => {
     expect(CONFIRMATION_LABELS).toEqual({

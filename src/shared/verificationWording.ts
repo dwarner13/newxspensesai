@@ -185,3 +185,57 @@ export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
 export const CONFIRMATIONS_NEEDING_DETAIL: readonly string[] = Object.freeze([
   'mapping_confirmed', 'direction_confirmed', 'excluded_rows_confirmed',
 ]);
+
+const COLUMN_ROLE_NAMES: Readonly<Record<string, string>> = {
+  date: 'Date', description: 'Description', amount: 'Amount', debit: 'Money out', credit: 'Money in',
+  type: 'Type', balance: 'Balance', currency: 'Currency', category: 'Category', subcategory: 'Subcategory',
+};
+
+type SpreadsheetDetailInput = {
+  mapping: { method: string; columns: Array<{ role: string; header: string }> } | null;
+  direction: { method: string; convention?: string };
+  excludedTotals: Array<{ sheet: string; row: number; date: string | null; amount: number | null; description: string }>;
+  examples?: Array<{ date: string | null; description: string; amount: number | null; direction: 'in' | 'out' }>;
+};
+
+/**
+ * What a spreadsheet confirmation is about, from served detail only. Returns the lines shown beside its
+ * checkbox, or null when the detail isn't served or can't be worded, so the confirmation stays
+ * unconfirmable (a customer never ticks what they can't see).
+ */
+export function spreadsheetConfirmationDetail(
+  code: string,
+  sheet: SpreadsheetDetailInput | null | undefined,
+  money: (amount: number) => string,
+): string[] | null {
+  if (!sheet) return null;
+  if (code === 'mapping_confirmed') {
+    const cols = sheet.mapping?.columns ?? [];
+    if (cols.length === 0 || cols.some(c => !COLUMN_ROLE_NAMES[c.role] || !c.header)) return null;
+    return ['Columns: ' + cols.map(c => `${COLUMN_ROLE_NAMES[c.role]} \u2190 \u201c${c.header}\u201d`).join(', ')];
+  }
+  if (code === 'direction_confirmed') {
+    const c = sheet.direction?.convention;
+    if (c !== 'all_out' && c !== 'all_in') return null;
+    const lines = [c === 'all_out' ? 'Byte treated every amount as money out' : 'Byte treated every amount as money in'];
+    for (const e of (sheet.examples ?? []).slice(0, 3)) {
+      if (typeof e.amount !== 'number') continue;
+      lines.push([e.date, e.description, `${money(Math.abs(e.amount))} ${e.direction === 'in' ? 'in' : 'out'}`].filter(Boolean).join(' \u00b7 '));
+    }
+    return lines;
+  }
+  if (code === 'excluded_rows_confirmed') {
+    const rows = sheet.excludedTotals ?? [];
+    if (rows.length === 0) return null;
+    const multiSheet = new Set(rows.map(r => r.sheet)).size > 1;
+    return [
+      `Byte left out ${rows.length} row${rows.length === 1 ? '' : 's'} that look${rows.length === 1 ? 's' : ''} like totals:`,
+      ...rows.slice(0, 10).map(r => [
+        `${multiSheet && r.sheet ? `${r.sheet}, ` : ''}row ${r.row}`, r.date, r.description || null,
+        typeof r.amount === 'number' ? money(r.amount) : null,
+      ].filter(Boolean).join(' \u00b7 ')),
+      ...(rows.length > 10 ? [`and ${rows.length - 10} more`] : []),
+    ];
+  }
+  return null;
+}

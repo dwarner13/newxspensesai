@@ -8,7 +8,7 @@ import { Reveal } from "../PrimeChatV2/Reveal";
 import { useTypewriter } from "../PrimeChatV2/useTypewriter";
 import { useAuth } from "@/contexts/AuthContext";
 import { getSupabase } from "@/lib/supabase";
-import { runSmartImportPipeline } from "@/lib/smartImport/runSmartImportPipeline";
+import { runSmartImportPipeline, uploadStoredOriginal } from "@/lib/smartImport/runSmartImportPipeline";
 import { AgentFloatingBubble } from "@/components/ui/AgentFloatingBubble";
 import StatementProcessingOverlay, { StatementImportResult } from "@/components/upload/StatementProcessingOverlay";
 import { PrimeWelcomeModal } from "@/components/onboarding/PrimeWelcomeModal";
@@ -157,21 +157,13 @@ function isSpreadsheetFile(name: string): boolean {
   return ["xlsx", "xls", "csv"].includes(ext);
 }
 
-async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      // Strip "data:...;base64," prefix
-      resolve(result.includes(",") ? result.split(",")[1] : result);
-    };
-    reader.onerror = () => reject(new Error("Failed to read file"));
-    reader.readAsDataURL(file);
+async function handleSpreadsheetUpload(file: File, userId: string, authToken?: string): Promise<{ success: boolean; import_id?: string; reused?: boolean; byte_message?: string; transaction_count?: number; error?: string }> {
+  // Joint review C1 (Attachments HQ 9c9c18d0 / baac89a1): the file is first stored through the normal
+  // signed upload; process-spreadsheet then reads the STORED original (it refuses file bytes).
+  const { documentId } = await uploadStoredOriginal({
+    userId, file, fileName: file.name, mimeType: file.type || "application/octet-stream",
+    fileSize: file.size, lastModified: file.lastModified, source: "upload", authToken,
   });
-}
-
-async function handleSpreadsheetUpload(file: File, userId: string, authToken?: string, fileHash?: string): Promise<{ success: boolean; import_id?: string; byte_message?: string; transaction_count?: number; error?: string }> {
-  const base64 = await fileToBase64(file);
   // process-spreadsheet verifies the Supabase JWT (P0-C2a); x-user-id is only a must-match hint.
   const response = await fetch("/.netlify/functions/process-spreadsheet", {
     method: "POST",
@@ -180,7 +172,7 @@ async function handleSpreadsheetUpload(file: File, userId: string, authToken?: s
       "x-user-id": userId,
       ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
     },
-    body: JSON.stringify({ file_base64: base64, filename: file.name, file_hash: fileHash }),
+    body: JSON.stringify({ document_id: documentId }),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "Spreadsheet import failed");
@@ -507,7 +499,7 @@ export default function UploadPageV2() {
 
         if (isSpreadsheetFile(next.file.name)) {
           try {
-            const xlResult = await handleSpreadsheetUpload(next.file, userId, session?.access_token, fileHash);
+            const xlResult = await handleSpreadsheetUpload(next.file, userId, session?.access_token);
             if (xlResult.import_id) importIds = [String(xlResult.import_id)];
           } catch (err) {
             console.error('[UploadV2] spreadsheet pipeline threw:', err);

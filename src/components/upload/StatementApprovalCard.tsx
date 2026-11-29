@@ -19,7 +19,7 @@ import {
   MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
-  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS, CONFIRMATIONS_NEEDING_DETAIL,
+  verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS, CONFIRMATIONS_NEEDING_DETAIL, spreadsheetConfirmationDetail,
   APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
 } from "@/shared/verificationWording";
 // Checkbox wording for the server's required confirmations: the single source in verificationWording
@@ -230,10 +230,15 @@ export function StatementApprovalCard({
   const required = readiness.requiredConfirmations ?? [];
   // Checkbox wording: the shared confirmation labels, plus the limited-verification acknowledgement
   // from the shared verification vocabulary (owner 2026-11-28, agreed with Prime HQ).
-  // A confirmation about detail the card doesn't show yet (spreadsheet columns, direction, rows left out)
-  // can't be ticked, so it offers no Approve (fails closed) until that served detail is rendered.
+  // A confirmation about something the customer must see (spreadsheet columns, money in / out, rows
+  // left out) is confirmable only when its served detail is shown beside the checkbox; otherwise no
+  // Approve (fails closed).
+  const detailFor = (code: string): string[] | null =>
+    CONFIRMATIONS_NEEDING_DETAIL.includes(code)
+      ? spreadsheetConfirmationDetail(code, readiness.evidence.spreadsheet ?? null, n => formatMoney(n, currency))
+      : null;
   const labelFor = (code: string): string | undefined =>
-    CONFIRMATIONS_NEEDING_DETAIL.includes(code) ? undefined : CONFIRMATION_LABELS[code];
+    CONFIRMATIONS_NEEDING_DETAIL.includes(code) && !detailFor(code) ? undefined : CONFIRMATION_LABELS[code];
   const confirmable = required.every(c => labelFor(c));
   const allConfirmed = required.every(c => confirmed[c] === true);
   const canApprove = !held && !imported && serverAllows && (!limited || (required.length > 0 && confirmable && allConfirmed)) && (phase === "idle");
@@ -303,10 +308,15 @@ export function StatementApprovalCard({
             <>
               {!limitedHold && <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 8 }}>{LIMITED_VERIFICATION.action}</div>}
               {required.filter(c => labelFor(c)).map(c => (
-                <label key={c} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14, color: T.text, minHeight: 44 }}>
-                  <input type="checkbox" checked={confirmed[c] === true} onChange={e => setConfirmed(prev => ({ ...prev, [c]: e.target.checked }))} style={{ width: 20, height: 20 }} />
-                  {labelFor(c)}
-                </label>
+                <div key={c}>
+                  {detailFor(c)?.map((line, i) => (
+                    <div key={i} style={{ fontSize: 13, color: T.muted, lineHeight: 1.5, paddingLeft: 28, overflowWrap: "anywhere" }}>{line}</div>
+                  ))}
+                  <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14, color: T.text, minHeight: 44 }}>
+                    <input type="checkbox" checked={confirmed[c] === true} onChange={e => setConfirmed(prev => ({ ...prev, [c]: e.target.checked }))} style={{ width: 20, height: 20 }} />
+                    {labelFor(c)}
+                  </label>
+                </div>
               ))}
             </>
           ) : (

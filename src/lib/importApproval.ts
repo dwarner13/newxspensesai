@@ -41,6 +41,8 @@ export interface ImportReadiness {
     stagedTotals: unknown;
     /** E4 (Attachments HQ d51d44cd): one-to-one transaction matching against an independent reading. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' } | null;
+    /** Section 9 (Attachments HQ baac89a1), from the sealed evidence; header and description text masked. */
+    spreadsheet?: SpreadsheetDetail | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -234,6 +236,15 @@ export function displayableSecondReading(r: ImportReadiness | null | undefined):
   if (!m || m.current !== 'pass' || !Number.isInteger(m.rows) || m.rows <= 0 || m.matched !== m.rows) return null;
   return { matched: m.matched, total: m.rows };
 }
+
+export type SpreadsheetDetail = {
+  mapping: { method: string; columns: Array<{ role: string; header: string }> } | null;
+  direction: { method: string; convention?: string };
+  excludedTotals: Array<{ sheet: string; row: number; date: string | null; amount: number | null; description: string }>;
+  /** Optional, if served: example rows shown beside the money in / out line. */
+  examples?: Array<{ date: string | null; description: string; amount: number | null; direction: 'in' | 'out' }>;
+  counts: unknown;
+};
 
 /** Tag is done only when the server recorded 'finished'. */
 export function tagFinished(pc: PostCommit | null | undefined): boolean {
