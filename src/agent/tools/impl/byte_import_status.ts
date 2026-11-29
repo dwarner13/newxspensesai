@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { Result, Ok, Err } from '../../../types/result';
 import { getSupabaseServerClient } from '../../../server/db';
+import { readinessView } from '../../../../netlify/functions/_shared/readinessView';
+import {
+  verificationHeadline, transactionCheckLine, pagesReadLine, currencyLine, dateBasisLine, dateLabel, VERIFICATION_FOOTER,
+} from '../../../shared/verificationWording';
 
 export const id = 'byte_import_status';
 
@@ -36,6 +40,19 @@ export const outputSchema = z.object({
     pages: z.object({ read: z.number(), total: z.number(), complete: z.boolean() }).nullable(),
     currency: z.object({ code: z.string().nullable(), basis: z.string() }).nullable(),
     printedTotals: z.object({ comparison: z.string(), sources: z.array(z.string()), rowsSource: z.string().nullable() }).nullable(),
+    /**
+     * The SAME server readiness the approval card shows (readinessView), worded by the shared verificationWording /
+     * holdSentence functions; only for imports not yet committed. null = not evaluated (committed, or unavailable).
+     */
+    readiness: z.object({
+      state: z.string(),
+      headline: z.string(),
+      lines: z.array(z.string()),
+      dateLabel: z.string(),
+      hold: z.object({ sentence: z.string(), action: z.string() }).nullable(),
+      rereadsRemaining: z.number().nullable(),
+      footer: z.string(),
+    }).nullable().optional(),
   })),
   note: z.string(),
 });
@@ -121,8 +138,40 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
       };
     });
 
+    // Owner FINAL BYTE INTEGRATION (2026-11-29): Byte reports the same readiness and wording as the card.
+    // The user id is ONLY ctx.userId (the authenticated conversation owner; the tool input has no user id), so
+    // readinessView's reads stay scoped to this customer (AI Architecture HQ condition).
+    let readinessComplete = true;
+    for (const row of rows as Array<typeof rows[number] & { readiness?: unknown }>) {
+      if (row.status === 'committed') { row.readiness = null; continue; }
+      try {
+        const v = await readinessView(supabase as never, row.importId, ctx.userId);
+        if (!v || 'error' in v) { row.readiness = null; readinessComplete = false; continue; }
+        const r = v.readiness;
+        const basis = (r.evidence as { dateBasis?: string | null }).dateBasis ?? null;
+        const lines = [
+          transactionCheckLine(r.evidence.transactionMatch ?? null),
+          pagesReadLine(r.evidence.pages),
+          currencyLine(r.evidence.currency),
+          dateBasisLine(basis),
+        ].filter((l): l is string => typeof l === 'string' && l.length > 0);
+        row.readiness = {
+          state: r.state,
+          headline: verificationHeadline({ state: r.state as never, verification: r.verification as never }),
+          lines,
+          dateLabel: dateLabel(basis),
+          hold: v.hold ? { sentence: String((v.hold as { sentence?: unknown }).sentence ?? ''), action: String((v.hold as { action?: unknown }).action ?? 'none') } : null,
+          rereadsRemaining: typeof v.rereadsRemaining === 'number' ? v.rereadsRemaining : null,
+          footer: VERIFICATION_FOOTER,
+        };
+      } catch {
+        row.readiness = null;
+        readinessComplete = false;
+      }
+    }
+
     return Ok({
-      complete: docsComplete,
+      complete: docsComplete && readinessComplete,
       imports: rows,
       note: 'Recorded server status only. null = not recorded for that import — say "not recorded", never guess. '
         + 'This tool has no money figures; for amounts use the verified financial tools.',
