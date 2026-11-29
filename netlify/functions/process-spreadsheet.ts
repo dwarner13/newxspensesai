@@ -10,7 +10,7 @@ import {
   authoritativeRunIs, pickEvidence, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence, writeEvidenceSeal,
 } from "./_shared/importReadiness.js";
 import {
-  evaluateSpreadsheetRules, findHeader, maskedSamples, vocabularyMap, type ColumnMap, type SheetInput, type SignConvention,
+  evaluateSpreadsheetRules, findHeader, maskedSamples, safeHeadersForModel, vocabularyMap, type ColumnMap, type SheetInput, type SignConvention,
 } from "./_shared/spreadsheetRules.js";
 
 // ─── Clients ─────────────────────────────────────────────────────────────────
@@ -125,11 +125,15 @@ async function modelMapFor(sheet: SheetInput, filename: string): Promise<{ map: 
   if (hIdx < 0) return { map: null, convention: null };
   const header = (sheet.matrix[hIdx] || []).map((c) => String(c ?? ""));
   const masked = maskedSamples(sheet.matrix, hIdx, MASKED_SAMPLE_ROWS);
+  // Arch HQ rule: only generic headings are sent; anything else is colN (never logged).
+  const safe = safeHeadersForModel(header);
+  console.log("[process-spreadsheet] headings sent to the model", { sent: safe.sent, masked: safe.masked });
   try {
-    // Digits stripped from the filename (it can carry account numbers); headers are column names.
-    const c = await classifySpreadsheet(header, masked.rows, filename.replace(/\d/g, "#"));
+    // Digits stripped from the filename (it can carry account numbers).
+    const c = await classifySpreadsheet(safe.headers, masked.rows, filename.replace(/\d/g, "#"));
     if (!c || c.document_type === "unknown") return { map: null, convention: null };
-    const idx = (h?: string) => (h ? header.indexOf(h) : -1);
+    // The model answers with the SENT heading names (generic heading or colN): map them back to column indexes.
+    const idx = (h?: string) => (h ? safe.headers.indexOf(h) : -1);
     const map: ColumnMap = {};
     const set = (role: keyof ColumnMap, h?: string) => { const i = idx(h); if (i >= 0) map[role] = i; };
     set("date", c.column_map.date); set("amount", c.column_map.amount);

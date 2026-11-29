@@ -307,6 +307,16 @@ export type ImportReadiness = {
     stagedTotals: unknown;
     /** For a statement without printed totals: the section 3 evidence (E1-E4) and whether it suffices. */
     limitedEvidence?: LimitedEvidence | null;
+    /**
+     * Spreadsheets (UI/UX): what each confirmation confirms, from the SEALED evidence: the matched headings per
+     * role, the direction (and any convention the server applied), the excluded rows that look like totals.
+     */
+    spreadsheet?: {
+      mapping: { method: string; columns: Array<{ role: string; header: string }> } | null;
+      direction: { method: string; convention?: string };
+      excludedTotals: Array<{ sheet: string; row: number; date: string | null; amount: number | null; description: string }>;
+      counts: unknown;
+    } | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' | 'missing' } | null;
   };
@@ -586,6 +596,20 @@ export function evaluateReadinessFromInputs(input: {
     if (!limitedApproval) state = 'held';
   }
   evidence.limitedEvidence = limitedEvidence;
+  if (seal === 'ok' && sbd.spreadsheetEvidence && (sbd.spreadsheetEvidence as { kind?: unknown }).kind === 'spreadsheet') {
+    const se = sbd.spreadsheetEvidence as {
+      mapping?: { method?: string; headers?: Record<string, string> } | null; direction?: { method?: string; convention?: string };
+      excluded?: Array<{ sheet?: string; row?: number; reason?: string; hasDateAmount?: boolean; date?: string | null; amount?: number | null; description?: string }>; counts?: unknown;
+    };
+    evidence.spreadsheet = {
+      mapping: se.mapping ? { method: String(se.mapping.method ?? ''), columns: Object.entries(se.mapping.headers || {}).map(([role, header]) => ({ role, header: String(header) })) } : null,
+      direction: { method: String(se.direction?.method ?? 'none'), ...(se.direction?.convention ? { convention: String(se.direction.convention) } : {}) },
+      excludedTotals: (se.excluded || []).filter((e) => e.reason === 'summary_row' && e.hasDateAmount).map((e) => ({
+        sheet: String(e.sheet ?? ''), row: Number(e.row) || 0, date: e.date ?? null, amount: typeof e.amount === 'number' ? e.amount : null, description: String(e.description ?? ''),
+      })),
+      counts: se.counts ?? null,
+    };
+  } else evidence.spreadsheet = null;
   {
     const tm = sbd.transactionMatch as { rows?: unknown; matched?: unknown } | undefined;
     evidence.transactionMatch = tm && seal === 'ok'

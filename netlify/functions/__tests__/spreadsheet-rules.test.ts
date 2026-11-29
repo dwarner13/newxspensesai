@@ -1,6 +1,6 @@
 /** Spreadsheet eligibility rules (plan 9, joint review 9.8 / 9.9). Synthetic data only. */
 import { describe, it, expect } from 'vitest';
-import { evaluateSpreadsheetRules, maskedSamples, vocabularyMap } from '../_shared/spreadsheetRules';
+import { evaluateSpreadsheetRules, maskedSamples, safeHeadersForModel, vocabularyMap } from '../_shared/spreadsheetRules';
 
 const sheet = (matrix: unknown[][], name = 'Sheet1') => ({ name, matrix });
 const H = ['Date', 'Description', 'Withdrawals', 'Deposits', 'Balance'];
@@ -109,5 +109,21 @@ describe('spreadsheet rules (S1–S8, C3, C4)', () => {
     expect(r.rows.map((x) => [x.amount, x.category])).toEqual([[-42.1, 'Office'], [-9, 'Shipping']]);
     // Without a convention the same file stays held.
     expect(evaluateSpreadsheetRules({ sheets: [sheet(m)] }).evidence.holds).toContain('direction_unconfirmed');
+  });
+
+  it('headings for the model (Arch rule): only generic words are sent; names, companies, account numbers and digits → colN', () => {
+    const r = safeHeadersForModel(['Jane Doe', 'Synthetic Widgets Inc', 'Account 4520 1234', 'John Smith Visa 4520', 'FY2031', 'Date', 'Client', 'Invoice Number', 'Amount', 'Payment Method']);
+    expect(r.headers).toEqual(['col1', 'col2', 'col3', 'col4', 'col5', 'Date', 'Client', 'Invoice Number', 'Amount', 'Payment Method']);
+    expect(r).toMatchObject({ sent: 5, masked: 5 });
+    expect(safeHeadersForModel(['A'.repeat(41)]).headers).toEqual(['col1']); // longer than 40 characters
+  });
+
+  it('card text from the file: matched headings and excluded-row descriptions are PII-masked and lose digit runs of 4+', () => {
+    const m = [['Date', 'Description', 'Amount'], ['2031-04-01', 'Synthetic Grocer', '-42.10'], ['2031-04-02', 'Synthetic Payroll', '1500'], ['2031-04-03', 'Total card 45201234 fees', '-5']];
+    const r = evaluateSpreadsheetRules({ sheets: [sheet(m)] });
+    expect(r.evidence.mapping?.headers).toEqual({ date: 'Date', description: 'Description', amount: 'Amount' });
+    const ex = r.evidence.excluded.find((e) => e.reason === 'summary_row')!;
+    expect(ex).toMatchObject({ date: '2031-04-03', amount: -5 });
+    expect(ex.description).not.toMatch(/45201234/);
   });
 });
