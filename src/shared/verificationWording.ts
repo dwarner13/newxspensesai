@@ -269,8 +269,8 @@ export const CORRECTION_TEXT = {
 } as const;
 
 /**
- * Re-read recovery (owner GO 2026-11-28 via Prime HQ; this wording awaits the owner's DIRECT
- * confirmation): the warning before the tap, and the served remaining count.
+ * Re-read recovery (owner GO 2026-11-28; this wording owner-approved directly to UI/UX 2026-11-29):
+ * the warning before the tap, and the served remaining count.
  */
 export const REREAD_TEXT = {
   discardsCorrections: 'Reading this statement again replaces the changes you accepted. Byte will check the new reading against the statement text.',
@@ -278,8 +278,8 @@ export const REREAD_TEXT = {
 } as const;
 
 /**
- * What the statement's dates are (owner GO via Prime HQ, 2026-11-28; wording awaits the owner's direct
- * confirmation). Only the server's dateBasis decides; posting dates are never called transaction
+ * What the statement's dates are (owner GO 2026-11-28; wording owner-approved directly to UI/UX
+ * 2026-11-29). Only the server's dateBasis decides; posting dates are never called transaction
  * dates, and an unknown basis makes no claim.
  */
 export function dateBasisLine(basis: string | null | undefined): string | null {
