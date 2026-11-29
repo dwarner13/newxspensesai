@@ -488,7 +488,7 @@ const toolModules: Map<string, ToolModule> = new Map([
   }],
   ['byte_import_status', {
     id: 'byte_import_status',
-    description: 'READ-ONLY. Recorded processing status of the customer\'s statement imports (newest first, or one importId): status in plain words, whether it is held and why, pages read of total, stated currency and basis, whether the printed totals from independent sources agree, institution, last 4, statement period, and transactions imported once committed. No money amounts and no document text. A null field means "not recorded" — say so, never guess.',
+    description: 'READ-ONLY. Recorded processing status of the customer\'s statement imports (newest first, or one importId): status in plain words, whether it is held and why, pages read of total, stated currency and basis, whether the printed totals from independent sources agree, institution, last 4, statement period, and transactions imported once committed. No money amounts and no document text. A null field means "not recorded" — say so, never guess. For imports not yet added, `readiness` gives the SAME result the approval card shows: use its headline, lines, hold sentence and action VERBATIM (never reword, never call a posting date a transaction date; use dateLabel for dates) and include its footer when you describe checks.',
     inputSchema: byteImportStatus.inputSchema,
     outputSchema: byteImportStatus.outputSchema,
     run: byteImportStatus.execute,

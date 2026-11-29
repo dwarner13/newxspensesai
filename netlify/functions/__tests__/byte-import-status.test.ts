@@ -8,6 +8,13 @@ import { makeCappedClient } from '../../../src/shared/__tests__/fixtures/capped-
 
 const state: { client: any } = { client: null };
 vi.mock('../../../src/server/db', () => ({ getSupabaseServerClient: () => state.client }));
+const view = vi.hoisted(() => ({ calls: [] as Array<{ importId: string; userId: string }>, result: null as any }));
+vi.mock('../_shared/readinessView', () => ({
+  readinessView: async (_sb: unknown, importId: string, userId: string) => {
+    view.calls.push({ importId, userId });
+    return view.result ?? { importId, error: 'not_found' };
+  },
+}));
 const { execute, IMPORT_STATUS_LABEL } = await import('../../../src/agent/tools/impl/byte_import_status');
 
 const U = 'user-a'; const OTHER = 'user-b';
@@ -16,7 +23,52 @@ const imp = (id: string, user: string, status: string, extra: any = {}) => ({
   issuer: null, error: null, document_id: `doc-${id}`, deleted_at: null, statement_breakdown_json: null, ...extra,
 });
 
-beforeEach(() => { state.client = null; });
+beforeEach(() => { state.client = null; view.calls = []; view.result = null; });
+
+describe('byte_import_status readiness (owner FINAL BYTE INTEGRATION: same result and wording as the card)', () => {
+  const served = (over: any = {}) => ({
+    importId: 'i9', status: 'parsed',
+    readiness: {
+      state: 'held', verification: 'independent', reason: 'rows_not_found_in_statement_text',
+      evidence: {
+        pages: { read: 3, total: 3 }, currency: { code: 'CAD', basis: 'printed' }, held: { code: 'rows_not_found_in_statement_text', details: null },
+        transactionMatch: { rows: 16, matched: 15, current: 'fail' }, dateBasis: 'posted',
+      },
+    },
+    hold: { code: 'rows_not_found_in_statement_text', sentence: 'SERVED HOLD SENTENCE', action: 'reread', actionLabel: 'Re-read statement' },
+    rereadsRemaining: 2,
+    ...over,
+  });
+
+  it('uses ONLY the authenticated ctx.userId and the server wording; a held statement never gets a positive headline', async () => {
+    state.client = makeCappedClient({ imports: [imp('i9', U, 'parsed')], user_documents: [] });
+    view.result = served();
+    const row = (await execute({} as any, { userId: U }) as any).value.imports[0];
+    expect(view.calls).toEqual([{ importId: 'i9', userId: U }]);
+    expect(row.readiness.state).toBe('held');
+    expect(row.readiness.headline).not.toMatch(/match your statement/i);
+    expect(row.readiness.hold).toEqual({ sentence: 'SERVED HOLD SENTENCE', action: 'reread' });
+    expect(row.readiness.rereadsRemaining).toBe(2);
+    expect(row.readiness.lines.join(' ')).toMatch(/15 of 16 transactions matched against independent statement evidence; 1 didn't match/);
+    expect(row.readiness.lines).toContain('Dates shown are posting dates from the statement');
+    expect(row.readiness.dateLabel).toBe('Posting date');
+    expect(row.readiness.footer).toMatch(/not an audit/);
+  });
+
+  it('the tool input has no user id at all (a model cannot point it at another customer)', async () => {
+    const { inputSchema } = await import('../../../src/agent/tools/impl/byte_import_status');
+    expect(Object.keys((inputSchema as any).shape)).toEqual(['importId', 'limit']);
+  });
+
+  it('committed imports are not re-evaluated; an unavailable readiness is reported as incomplete, never guessed', async () => {
+    state.client = makeCappedClient({ imports: [imp('c1', U, 'committed'), imp('p1', U, 'parsed')], user_documents: [] });
+    const r: any = await execute({} as any, { userId: U });
+    expect(view.calls.map(c => c.importId)).toEqual(['p1']);
+    expect(r.value.imports.find((x: any) => x.importId === 'c1').readiness).toBeNull();
+    expect(r.value.imports.find((x: any) => x.importId === 'p1').readiness).toBeNull();
+    expect(r.value.complete).toBe(false);
+  });
+});
 
 describe('byte_import_status', () => {
   it('reports recorded status, institution, period, pages, currency and printed-totals agreement', async () => {
