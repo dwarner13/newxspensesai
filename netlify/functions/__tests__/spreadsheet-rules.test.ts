@@ -31,7 +31,7 @@ describe('spreadsheet rules (S1–S8, C3, C4)', () => {
   });
 
   it('S2 / Prime note 3: an excluded "total" row with a valid date + amount adds excluded_rows_confirmed', () => {
-    const { evidence } = evaluateSpreadsheetRules({ sheets: [sheet([H, ['2031-04-01', 'Synthetic Grocer', '42.10', '', ''], ['2031-04-02', 'TOTAL SYNTHETIC FEES', '5.00', '', '']])] });
+    const { evidence } = evaluateSpreadsheetRules({ sheets: [sheet([H, ['2031-04-01', 'Synthetic Grocer', '42.10', '', ''], ['2031-04-02', 'TOTAL FEES SYNTHETIC', '5.00', '', '']])] });
     expect(evidence.excluded[0]).toMatchObject({ reason: 'summary_row', hasDateAmount: true });
     expect(evidence.requiredConfirmations).toContain('excluded_rows_confirmed');
   });
@@ -119,11 +119,30 @@ describe('spreadsheet rules (S1–S8, C3, C4)', () => {
   });
 
   it('card text from the file: matched headings and excluded-row descriptions are PII-masked and lose digit runs of 4+', () => {
-    const m = [['Date', 'Description', 'Amount'], ['2031-04-01', 'Synthetic Grocer', '-42.10'], ['2031-04-02', 'Synthetic Payroll', '1500'], ['2031-04-03', 'Total card 45201234 fees', '-5']];
+    const m = [['Date', 'Description', 'Amount'], ['2031-04-01', 'Synthetic Grocer', '-42.10'], ['2031-04-02', 'Synthetic Payroll', '1500'], ['2031-04-03', 'Total fees card 45201234', '-5']];
     const r = evaluateSpreadsheetRules({ sheets: [sheet(m)] });
     expect(r.evidence.mapping?.headers).toEqual({ date: 'Date', description: 'Description', amount: 'Amount' });
     const ex = r.evidence.excluded.find((e) => e.reason === 'summary_row')!;
     expect(ex).toMatchObject({ date: '2031-04-03', amount: -5 });
     expect(ex.description).not.toMatch(/45201234/);
+  });
+
+  it('masked samples (Prime + Arch, required): card / account / SIN digit runs are NEVER sent; amounts and dates are', () => {
+    const m = [['When', 'Card', 'Account', 'SIN', 'Amount', 'Whole'], ['2031-04-01', '4520123412341234', '00123-4567890123', '046454286', '42.10', '1500'], ['2031-04-02', '4520 1234 1234 1234', '12345678', '123456789', '(6.50)', '7']];
+    const s = maskedSamples(m, 0);
+    const payload = JSON.stringify(s);
+    expect(payload).not.toMatch(/4520123412341234|4520 1234|4567890123|12345678|046454286|123456789/);
+    expect(s.rows[0][1]).toBe('<number 16>');
+    expect(s.rows[0][4]).toBe('42.10');
+    expect(s.rows[0][5]).toBe('1500');
+    expect(s.rows[1][4]).toBe('(6.50)');
+    expect(s.rows[0][0]).toBe('2031-04-01');
+  });
+
+  it('a DATED purchase whose description contains "total" (TOTAL WINE & MORE) is a transaction, not a summary row', () => {
+    const r = evaluateSpreadsheetRules({ sheets: [sheet([['Date', 'Description', 'Amount'], ['2031-04-01', 'TOTAL WINE & MORE', '-42.10'], ['2031-04-02', 'Synthetic Payroll', '1500'], ['2031-04-03', 'Subtotal fees', '-5']])] });
+    expect(r.rows.map((x) => x.description)).toEqual(['TOTAL WINE & MORE', 'Synthetic Payroll']);
+    expect(r.evidence.excluded.map((e) => e.reason)).toEqual(['summary_row']); // only the row BEGINNING with subtotal
+    expect(r.evidence.holds).not.toContain('file_totals_mismatch');
   });
 });

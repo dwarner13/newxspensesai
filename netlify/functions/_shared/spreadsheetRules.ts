@@ -193,7 +193,13 @@ export function evaluateSpreadsheetRules(input: {
         }
         if (dirFrom === 'none') dirFrom = 'signed';
       }
-      if (SUMMARY_ROW.test(desc) || (!date && /\btotal\b/i.test(r.map(String).join(' ')))) {
+      // A DATED row with an amount is a summary row only when its description BEGINS with (sub)total or is a balance
+      // phrase (Prime HQ / Arch HQ: "TOTAL WINE & MORE" on a date is a purchase, not a totals row).
+      const summary = date && amount !== null
+        ? /^\s*(sub)?totals?\s*:?\s*((of\s+)?(fees|charges|deposits|withdrawals|debits|credits|payments|purchases|transactions|amount|amounts|interest|spent|received|this\s+period|for\s+the\s+period|for\s+period)\b.*)?$/i.test(desc)
+          || /^\s*((opening|closing|ending|starting)\s+balance|balance\s+(forward|brought))\b/i.test(desc)
+        : SUMMARY_ROW.test(desc) || /\btotal\b/i.test(r.map(String).join(' '));
+      if (summary) {
         excl += 1;
         excluded.push({ sheet: sheet.name, row: rowNo, reason: 'summary_row', hasDateAmount: Boolean(date && amount), date, amount, description: cardText(desc) });
         if (/\btotal\b/i.test(desc) || /\btotal\b/i.test(r.map(String).join(' '))) totalsRow = amount;
@@ -277,7 +283,14 @@ export function maskedSamples(matrix: unknown[][], headerIdx: number, n = 5): { 
     headers.map((_, i) => {
       const v = String(r[i] ?? '').trim();
       if (!v) return '';
-      if (/^\(?-?\$?[\d,]+(\.\d{1,2})?\)?(CR|DR)?$/i.test(v) || /^\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}$/.test(v)) return v;
+      // Dates are kept.
+      if (/^\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}$/.test(v)) return maskPII(v);
+      // Prime HQ + Arch HQ (required): a pure digit run of 8+ (card, account, transit, SIN, client number) is never
+      // sent. Amounts are kept only WITH a decimal part, or as a short whole number (at most 7 digits).
+      const hasDecimals = /\.\d{1,2}\)?(CR|DR)?$/i.test(v);
+      const digits = v.replace(/\D/g, '');
+      if (!hasDecimals && digits.length >= 8 && !/[a-z]/i.test(v.replace(/(CR|DR)$/i, ''))) return `<number ${digits.length}>`;
+      if (/^\(?-?\$?[\d,]+\.\d{1,2}\)?(CR|DR)?$/i.test(v) || /^\(?-?\$?\d{1,7}\)?(CR|DR)?$/i.test(v)) return maskPII(v);
       return /[a-z]/i.test(v) ? `<text ${v.length}>` : `<other ${v.length}>`;
     }));
   return { headers, rows };
