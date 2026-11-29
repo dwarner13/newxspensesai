@@ -1391,6 +1391,8 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect(sp.mapping).toEqual({ method: 'model', columns: [{ role: 'date', header: 'Posted Date' }, { role: 'description', header: 'Payee' }, { role: 'amount', header: 'Amount' }] });
       expect(sp.direction).toEqual({ method: 'convention', convention: 'all_out' });
       expect(sp.excludedTotals).toEqual([{ sheet: 'Sheet1', row: 41, date: '2031-04-30', amount: -5, description: 'TOTAL FEES' }]);
+      // 3 of the customer's staged rows beside the direction line (the card has no transaction list).
+      expect(sp.examples).toEqual([{ date: '2026-10-01', description: 'Merchant s-a1', amount: 12.5, direction: 'out' }, { date: '2026-10-01', description: 'Merchant s-a2', amount: 300, direction: 'in' }]);
     });
 
     it('a failed rule (e.g. rows_unparsed) → held with that code, not approvable', async () => {

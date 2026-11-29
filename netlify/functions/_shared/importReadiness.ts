@@ -11,6 +11,7 @@ import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
 import { readFlag } from '../../../src/shared/env-flags';
 import { rowMatchKey, transactionMatchHolds, unmatchedCurrentRows, type MatchableRow } from './transactionMatch.js';
+import { cardText } from './spreadsheetRules.js';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -315,6 +316,8 @@ export type ImportReadiness = {
       mapping: { method: string; columns: Array<{ role: string; header: string }> } | null;
       direction: { method: string; convention?: string };
       excludedTotals: Array<{ sheet: string; row: number; date: string | null; amount: number | null; description: string }>;
+      /** 3 of the customer's staged rows AFTER any convention, beside the direction line (masked description). */
+      examples: Array<{ date: string | null; description: string; amount: number; direction: 'in' | 'out' }>;
       counts: unknown;
     } | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
@@ -382,7 +385,7 @@ export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; 
   }
   // E2 (running-balance reader) is not built → unavailable, never a pass. E4: the sealed one-to-one match,
   // re-checked against the CURRENT staged rows (an edited row loses its match).
-  const e2: LimitedEvidence['e2'] = 'unavailable';
+  const e2 = 'unavailable' as LimitedEvidence['e2'];
   const e4raw = input.textIndependent === true
     ? transactionMatchHolds(input.sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow))
     : 'unavailable';
@@ -557,7 +560,7 @@ export function evaluateReadinessFromInputs(input: {
       }
     }
   }
-  const evidence = { ...base, decidedBy, method, periodCheck, held, stagedTotals: input.stagedTotals ?? null };
+  const evidence: ImportReadiness['evidence'] = { ...base, decidedBy, method, periodCheck, held, stagedTotals: input.stagedTotals ?? null };
   // The evaluation id covers the rules version, the rows and everything the decision read, AND the exact OCR
   // run (its document-seal signature): a re-read voids an earlier approval even when it reads the same rows.
   const docRunSig = (input.extractedData as { docSeal?: { sig?: unknown } } | null | undefined)?.docSeal?.sig;
@@ -608,6 +611,11 @@ export function evaluateReadinessFromInputs(input: {
         sheet: String(e.sheet ?? ''), row: Number(e.row) || 0, date: e.date ?? null, amount: typeof e.amount === 'number' ? e.amount : null, description: String(e.description ?? ''),
       })),
       counts: se.counts ?? null,
+      examples: input.stagedRows.slice(0, 3).map((r) => {
+        const dj = (r?.data_json || {}) as { date?: unknown; description?: unknown; merchant?: unknown; amount?: unknown };
+        const amt = Number(dj.amount) || 0;
+        return { date: typeof dj.date === 'string' ? dj.date : null, description: cardText(dj.description ?? dj.merchant), amount: Math.abs(amt), direction: amt < 0 ? 'out' as const : 'in' as const };
+      }),
     };
   } else evidence.spreadsheet = null;
   {

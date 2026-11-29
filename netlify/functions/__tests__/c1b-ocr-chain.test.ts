@@ -514,19 +514,20 @@ describe('smart-import-parse-csv (csv.parse job token required)', () => {
     expect(downloads).toEqual([`${USER_A}/${DOC_CSV_A}/stmt.csv`]);
   });
 
-  it('valid CSV handoff → normalize with a normalize.run token; document marked ready; nothing committed', async () => {
+  it('valid CSV (Byte chat) → the ONE spreadsheet reader on the STORED original: staged + signed, document ready; body csvText ignored; nothing committed', async () => {
     const t = await jobToken('csv.parse', DOC_CSV_A);
-    const r = await invoke(parseCsv.handler, { [JOB_TOKEN_HEADER]: t }, { docId: DOC_CSV_A, csvText: CSV });
+    const r = await invoke(parseCsv.handler, { [JOB_TOKEN_HEADER]: t }, { docId: DOC_CSV_A, csvText: 'Date,Description,Amount\n2026-01-01,FORGED,-999.00\n' });
     expect(r.statusCode).toBe(200);
     expect(r.json).toMatchObject({ ok: true, parsed: 2 });
-    const call = fnCalls.find((c) => c.fn === 'normalize-transactions')!;
-    expect(call.body).toMatchObject({ documentId: DOC_CSV_A });
-    expect(call.body).not.toHaveProperty('userId');
-    expect(verifyJobToken(call.headers[JOB_TOKEN_HEADER], { audience: 'normalize-transactions', scope: 'normalize.run' }))
-      .toMatchObject({ ok: true, claims: { sub: USER_A, doc: DOC_CSV_A } });
+    expect(downloads).toEqual([`${USER_A}/${DOC_CSV_A}/stmt.csv`]); // the stored original, not the body text
+    const imp = db.imports.find((i) => i.document_id === DOC_CSV_A)!;
+    expect(imp).toMatchObject({ user_id: USER_A, status: 'parsed' });
+    expect(imp.statement_breakdown_json.spreadsheetEvidence).toMatchObject({ kind: 'spreadsheet', mapping: { method: 'vocabulary' } });
+    expect(JSON.stringify(db.transactions_staging)).not.toMatch(/FORGED/);
     expect(statusMarks).toContainEqual({ docId: DOC_CSV_A, status: 'ready' });
     expect(fnCalls.map((c) => c.fn)).not.toContain('commit-import');
-    expect(writes().some((w) => w.table === 'imports' || w.table === 'transactions')).toBe(false);
+    expect(fnCalls.map((c) => c.fn)).not.toContain('normalize-transactions');
+    expect(writes().some((w) => w.table === 'transactions')).toBe(false);
   });
 
   it('body userId naming another user, or a different document → 403', async () => {
