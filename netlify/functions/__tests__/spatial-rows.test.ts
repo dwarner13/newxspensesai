@@ -232,15 +232,25 @@ describe('spatial rows: provenance and trust (owner: outside the allowlist until
       const oldSeal = signDocumentEvidence(DOC, USER, 'text', cov, 'run-2', 'google_vision_ocr')!;
       expect('readingVersion' in oldSeal).toBe(false);
       expect(documentSealValid(DOC, USER, asStored(oldSeal))).toBe(true);
-      // Spatial rows are NOT an independent channel yet (same-source → held); google_vision_ocr still is.
-      expect(independentTextChannel(DOC, USER, asStored(rowsSeal))).toBeNull();
+      // ACTIVATION (owner approval pending): spatial rows are an independent channel under a valid seal; google_vision_ocr still is.
+      expect(independentTextChannel(DOC, USER, asStored(rowsSeal))).toBe(SPATIAL_ROWS_TEXT_CHANNEL);
       expect(independentTextChannel(DOC, USER, asStored(oldSeal))).toBe('google_vision_ocr');
+      // a tampered reconstruction version breaks the seal → not independent
+      expect(independentTextChannel(DOC, USER, asStored({ ...rowsSeal, readingVersion: 'spatial-rows/v0' }))).toBeNull();
+      // Arch HQ pin: only the MEASURED version is trusted. A validly signed v2, or no version at all → not independent.
+      const v2Seal = signDocumentEvidence(DOC, USER, 'text', cov, 'run-3', SPATIAL_ROWS_TEXT_CHANNEL, 'spatial-rows/v2')!;
+      expect(documentSealValid(DOC, USER, asStored(v2Seal))).toBe(true);
+      expect(independentTextChannel(DOC, USER, asStored(v2Seal))).toBeNull();
+      const noVersion = signDocumentEvidence(DOC, USER, 'text', cov, 'run-4', SPATIAL_ROWS_TEXT_CHANNEL)!;
+      expect(documentSealValid(DOC, USER, asStored(noVersion))).toBe(true);
+      expect(independentTextChannel(DOC, USER, asStored(noVersion))).toBeNull();
+      expect(SPATIAL_ROWS_VERSION).toBe('spatial-rows/v1'); // a bump here needs its own measured run and decision
     } finally {
       if (prev === undefined) delete process.env.INTERNAL_JOB_SIGNING_SECRET; else process.env.INTERNAL_JOB_SIGNING_SECRET = prev;
     }
   });
-  it('the allowlist: no tesseract (browser output), no google_vision_rows until accepted', () => {
-    expect([...INDEPENDENT_TEXT_CHANNELS].sort()).toEqual(['embedded_pdf_text', 'google_vision_ocr']);
+  it('the allowlist: no tesseract (browser output); google_vision_rows ONLY via this activation commit', () => {
+    expect([...INDEPENDENT_TEXT_CHANNELS].sort()).toEqual(['embedded_pdf_text', 'google_vision_ocr', 'google_vision_rows']);
     expect(SPATIAL_ROWS_TEXT_CHANNEL).toBe(SPATIAL_ROWS_CHANNEL);
   });
 });

@@ -917,10 +917,19 @@ const docSealPayload = (documentId: string, userId: string, textHash: string, pa
 // ocrspace_ocr stays EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
 // 'tesseract' REMOVED (owner GO "BYTE SPATIAL OCR VERIFICATION"): only the browser runs Tesseract today, and
 // browser output is customer-supplied; it returns only with a server path and a pinned model.
-// 'google_vision_rows' (spatially reconstructed rows) is deliberately NOT listed: it stays outside the trusted
-// allowlist until the owner accepts its measured run (a one-line change; until then it reads as same-source → held).
-export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text']);
+// 'google_vision_rows' (spatially reconstructed rows, signed with its reconstruction version) is admitted ONLY by
+// this activation commit, after the owner's acceptance of the measured run. Removing it again is the kill switch
+// (its documents then read as same-source → held).
+export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'google_vision_rows']);
 export const SPATIAL_ROWS_TEXT_CHANNEL = 'google_vision_rows';
+/**
+ * Arch HQ (activation review): the owner approves the MEASURED reconstruction only. A channel listed here is
+ * independent only when the seal carries one of these signed reading versions; any other or missing version
+ * (e.g. a future 'spatial-rows/v2' before its own measured run and decision) → not independent → same-source → held.
+ */
+export const ADMITTED_READING_VERSIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  [SPATIAL_ROWS_TEXT_CHANNEL, new Set(['spatial-rows/v1'])],
+]);
 export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
   const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];
   if (engines.some((e) => /openai|claude|anthropic|gpt/i.test(e))) return 'openai_vision_text';
@@ -1096,8 +1105,12 @@ export function pathPageCoverage(input: {
 /** The SIGNED text channel when the document seal is valid and that channel is independent; otherwise null. */
 export function independentTextChannel(documentId: string | null | undefined, userId: string, extractedData: unknown): string | null {
   if (!documentSealValid(documentId, userId, extractedData)) return null;
-  const ch = (extractedData as { docSeal?: { textChannel?: unknown } } | null | undefined)?.docSeal?.textChannel;
-  return typeof ch === 'string' && INDEPENDENT_TEXT_CHANNELS.has(ch) ? ch : null;
+  const seal = (extractedData as { docSeal?: { textChannel?: unknown; readingVersion?: unknown } } | null | undefined)?.docSeal;
+  const ch = seal?.textChannel;
+  if (typeof ch !== 'string' || !INDEPENDENT_TEXT_CHANNELS.has(ch)) return null;
+  const pinned = ADMITTED_READING_VERSIONS.get(ch);
+  if (pinned && !(typeof seal?.readingVersion === 'string' && pinned.has(seal.readingVersion))) return null;
+  return ch;
 }
 
 /** Page coverage (present OR absent) is trusted only under a valid OCR-worker seal. */
