@@ -107,6 +107,7 @@ CRITICAL RULES:
 - If a 7-Eleven purchase shows as $500+, you are reading the Balance column by mistake.
 - Preserve spaces in merchant names: "SAVE ON FOODS" not "SAVEONFOODS", "CANADIAN TIRE" not "CANADIANTIRE".
 - Debits/withdrawals/purchases = negative amounts. Deposits/credits/income = positive amounts.
+- When both transaction and posting dates are printed, use the transaction date.
 
 RBC VISA / CREDIT CARD STATEMENT RULES:
 - RBC Visa statements have only ONE "AMOUNT ($)" column. Positive amounts are charges (type: "debit", amount should be negative in output). Negative amounts (prefixed with -) are payments/credits (type: "credit", amount should be positive in output).
