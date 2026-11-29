@@ -1375,6 +1375,7 @@ describe('shared import approval: one signed customer approval per statement (ow
       await setSheet();
       const c = await current();
       expect(c).toMatchObject({ state: 'limited', verification: 'customer_attested', limitedApproval: 'customer_attested', approvable: true, requiredConfirmations: ['currency_confirmed', 'transactions_reviewed'] });
+      expect(c.evidence.spreadsheet).toMatchObject({ direction: { method: 'none' }, excludedTotals: [] });
       const ap = (confirms?: string[]) => invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, ...(confirms ? { acknowledgement: { kind: 'limited_verification', confirms } } : {}) });
       expect((await ap()).json.error).toBe('confirmations_required');
       expect((await ap(['transactions_reviewed'])).statusCode).toBe(409);
@@ -1382,6 +1383,14 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect(ok.statusCode).toBe(200);
       expect(ok.json.kind).toBe('customer_attested');
       expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(200);
+    });
+
+    it('the card can show what each confirmation confirms: headings per role, the applied convention, excluded total rows', async () => {
+      await setSheet({ mapping: { method: 'model', columns: { date: 0, description: 1, amount: 2 }, headers: { date: 'Posted Date', description: 'Payee', amount: 'Amount' } }, direction: { method: 'convention', convention: 'all_out' }, excluded: [{ sheet: 'Sheet1', row: 41, reason: 'summary_row', hasDateAmount: true, date: '2031-04-30', amount: -5, description: 'TOTAL FEES' }, { sheet: 'Sheet1', row: 2, reason: 'blank', hasDateAmount: false }] });
+      const sp = (await current()).evidence.spreadsheet!;
+      expect(sp.mapping).toEqual({ method: 'model', columns: [{ role: 'date', header: 'Posted Date' }, { role: 'description', header: 'Payee' }, { role: 'amount', header: 'Amount' }] });
+      expect(sp.direction).toEqual({ method: 'convention', convention: 'all_out' });
+      expect(sp.excludedTotals).toEqual([{ sheet: 'Sheet1', row: 41, date: '2031-04-30', amount: -5, description: 'TOTAL FEES' }]);
     });
 
     it('a failed rule (e.g. rows_unparsed) → held with that code, not approvable', async () => {

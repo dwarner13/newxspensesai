@@ -21,6 +21,8 @@
  * model-proposed column map (from masked samples).
  */
 
+import { maskPII } from './pii-patterns';
+
 export const SPREADSHEET_RULES_VERSION = 'spreadsheet-rules/v1';
 
 export type SheetInput = { name: string; matrix: unknown[][] };
@@ -29,12 +31,19 @@ export type ColumnMap = Partial<Record<ColumnRole, number>>;
 export type SpreadsheetRow = { date: string; merchant: string; description: string; amount: number; type: 'Purchase' | 'Credit'; currency: string; category: string | null; subcategory: string | null };
 /** Q2 (joint review 9.9): a single-sign file's convention, proposed by the classification, applied by the server and confirmed by the customer. */
 export type SignConvention = 'all_out' | 'all_in';
-export type ExcludedRow = { sheet: string; row: number; reason: 'blank' | 'repeated_header' | 'summary_row'; hasDateAmount: boolean };
+export type ExcludedRow = {
+  sheet: string; row: number; reason: 'blank' | 'repeated_header' | 'summary_row'; hasDateAmount: boolean;
+  /** For a summary row the customer must confirm (Prime HQ): what it was, masked. */
+  date?: string | null; amount?: number | null; description?: string;
+};
+/** Text shown on the card from the customer's own file: PII-masked, digit runs of 4+ → '#', at most 60 characters. */
+export const cardText = (v: unknown) => maskPII(String(v ?? '')).replace(/\d{4,}/g, '#').slice(0, 60);
 export type SpreadsheetEvidence = {
   version: string;
   kind: 'spreadsheet';
   sheets: Array<{ name: string; rowsInSheet: number; rowsParsed: number; rowsExcluded: number; mapping: 'vocabulary' | 'model' | 'none' }>;
-  mapping: { method: 'vocabulary' | 'model'; columns: ColumnMap } | null;
+  /** The headings matched per role (the customer's own file, shown on their card so they can confirm them). */
+  mapping: { method: 'vocabulary' | 'model'; columns: ColumnMap; headers: Partial<Record<ColumnRole, string>> } | null;
   direction: { method: 'columns' | 'type' | 'signed' | 'convention' | 'single_sign' | 'none'; convention?: SignConvention };
   counts: { rowsInFile: number; rowsParsed: number; rowsExcluded: number; rowsUnparsed: number; rowsInvalid: number };
   excluded: ExcludedRow[];
@@ -152,7 +161,11 @@ export function evaluateSpreadsheetRules(input: {
     const dataRows = hIdx >= 0 ? matrix.slice(hIdx + 1) : matrix;
     rowsInFile += dataRows.filter((r) => r.some((c) => String(c ?? '').trim())).length;
     if (!map) { holds.add('sheet_unparsed'); sheetsOut.push({ name: sheet.name, rowsInSheet: dataRows.length, rowsParsed: 0, rowsExcluded: 0, mapping: 'none' }); continue; }
-    mapping = mapping ?? { method: method === 'model' ? 'model' : 'vocabulary', columns: map };
+    if (!mapping) {
+      const named: Partial<Record<ColumnRole, string>> = {};
+      for (const [role, i] of Object.entries(map) as Array<[ColumnRole, number]>) named[role] = cardText(header[i]);
+      mapping = { method: method === 'model' ? 'model' : 'vocabulary', columns: map, headers: named };
+    }
     const parseDate = dateParser(dataRows.map((r) => String(r[map!.date!] ?? '')));
     const headerNorm = header.map(norm).join('|');
     let parsed = 0; let excl = 0; let signsNeg = 0; let signsPos = 0;
@@ -182,7 +195,7 @@ export function evaluateSpreadsheetRules(input: {
       }
       if (SUMMARY_ROW.test(desc) || (!date && /\btotal\b/i.test(r.map(String).join(' ')))) {
         excl += 1;
-        excluded.push({ sheet: sheet.name, row: rowNo, reason: 'summary_row', hasDateAmount: Boolean(date && amount) });
+        excluded.push({ sheet: sheet.name, row: rowNo, reason: 'summary_row', hasDateAmount: Boolean(date && amount), date, amount, description: cardText(desc) });
         if (/\btotal\b/i.test(desc) || /\btotal\b/i.test(r.map(String).join(' '))) totalsRow = amount;
         return;
       }
@@ -268,4 +281,33 @@ export function maskedSamples(matrix: unknown[][], headerIdx: number, n = 5): { 
       return /[a-z]/i.test(v) ? `<text ${v.length}>` : `<other ${v.length}>`;
     }));
   return { headers, rows };
+}
+
+/**
+ * Column headings sent to the classification model (AI Architecture HQ rule, owner: resolve with Arch): a heading is
+ * sent ONLY when every word is in this fixed generic list, it has no digit and is at most 40 characters; anything
+ * else (a person's or company's name, an account number, a year) becomes colN. The shared PII masker runs over the
+ * result as a backstop. Cell values of client / payee columns stay masked (maskedSamples). Never log headings.
+ */
+const GENERIC_HEADER_WORDS = new Set([
+  'date', 'posted', 'posting', 'post', 'transaction', 'transactions', 'trans', 'value', 'description', 'details', 'detail',
+  'memo', 'note', 'notes', 'narrative', 'amount', 'amounts', 'debit', 'debits', 'credit', 'credits', 'withdrawal',
+  'withdrawals', 'deposit', 'deposits', 'balance', 'running', 'total', 'subtotal', 'category', 'categories', 'parent',
+  'sub', 'subcategory', 'type', 'client', 'customer', 'invoice', 'vendor', 'payee', 'payer', 'merchant', 'tax', 'taxes',
+  'gst', 'hst', 'pst', 'paid', 'due', 'status', 'reference', 'ref', 'currency', 'method', 'payment', 'payments', 'number',
+  'no', 'id', 'name', 'item', 'items', 'quantity', 'qty', 'price', 'rate', 'expense', 'expenses', 'income', 'revenue',
+  'collected', 'received', 'in', 'out', 'money', 'cad', 'usd', 'from', 'to', 'of', 'the', 'and', 'or', 'account', 'cheque',
+  'check', 'source', 'channel', 'project', 'receipt', 'fee', 'fees', 'net', 'gross', 'discount',
+]);
+export function safeHeadersForModel(headers: string[]): { headers: string[]; sent: number; masked: number } {
+  let sent = 0;
+  const out = headers.map((h, i) => {
+    const raw = String(h ?? '').trim();
+    const tokens = raw.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+    const ok = raw.length > 0 && raw.length <= 40 && !/\d/.test(raw) && tokens.length > 0 && tokens.every((t) => GENERIC_HEADER_WORDS.has(t));
+    if (!ok) return `col${i + 1}`;
+    sent += 1;
+    return maskPII(raw);
+  });
+  return { headers: out, sent, masked: headers.length - sent };
 }

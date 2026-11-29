@@ -349,7 +349,7 @@ describe('process-spreadsheet', () => {
 
   it('headers outside the vocabulary: ONE model call with MASKED samples (no descriptions), mapping_confirmed required', async () => {
     storedFiles = { [`${USER_A}/${DOC_SHEET}/expenses.csv`]: Buffer.from('Date,Description,Amount\n'.replace('Description', 'What').replace('Amount', 'How much') + '2026-10-01,Secret Coffee Shop,-4.50\n2026-10-02,Secret Refund,12.00\n') };
-    paid.anthropic.mockResolvedValueOnce({ content: [{ type: 'text', text: JSON.stringify({ document_type: 'bank_statement', issuer: 'Custom', currency: 'CAD', column_map: { date: 'Date', amount: 'How much', description: 'What' }, confidence: 90, notes: '' }) }] } as never);
+    paid.anthropic.mockResolvedValueOnce({ content: [{ type: 'text', text: JSON.stringify({ document_type: 'bank_statement', issuer: 'Custom', currency: 'CAD', column_map: { date: 'Date', amount: 'col3', description: 'col2' } /* non-generic headings reach the model as colN */, confidence: 90, notes: '' }) }] } as never);
     const r = await invoke(sheet.handler, bearer(TOKEN_A), body);
     expect(r.statusCode).toBe(200);
     expect(paid.anthropic).toHaveBeenCalledTimes(1);
@@ -357,6 +357,18 @@ describe('process-spreadsheet', () => {
     expect(prompt).not.toMatch(/Secret Coffee|Secret Refund/);
     expect(prompt).toMatch(/2026-10-01/);
     expect(db.imports[0].statement_breakdown_json.spreadsheetEvidence.requiredConfirmations).toContain('mapping_confirmed');
+  });
+
+  it('the exact model payload never contains a personal heading (Arch rule); generic headings still classify', async () => {
+    storedFiles = { [`${USER_A}/${DOC_SHEET}/expenses.csv`]: Buffer.from('Date,Jane Synthetic-Person,Invoice Number,Amount,Account 4520\n2026-10-01,Secret Text,INV-1,12.00,x\n2026-10-02,More Secret,INV-2,30.00,y\n') };
+    paid.anthropic.mockResolvedValueOnce({ content: [{ type: 'text', text: JSON.stringify({ document_type: 'income_report', issuer: 'Custom', currency: 'CAD', column_map: { date: 'Date', amount: 'Amount', description: 'Invoice Number' }, confidence: 90, notes: '' }) }] } as never);
+    const r = await invoke(sheet.handler, bearer(TOKEN_A), body);
+    expect(r.statusCode).toBe(200);
+    const payload = JSON.stringify(paid.anthropic.mock.calls[0]);
+    expect(payload).not.toMatch(/Jane|Synthetic-Person|4520|Secret Text|More Secret/);
+    expect(payload).toMatch(/Invoice Number/);
+    // The income report convention was applied (all money in) and needs the customer's confirmation.
+    expect(db.imports[0].statement_breakdown_json.spreadsheetEvidence).toMatchObject({ direction: { method: 'convention', convention: 'all_in' } });
   });
 
   it('a failing model call fails closed (sheet_unparsed hold) and never echoes internal details', async () => {

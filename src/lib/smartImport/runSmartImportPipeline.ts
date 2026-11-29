@@ -880,3 +880,21 @@ export function runSmartImportPipeline(rawInput: SmartImportPipelineInput): Prom
   return promise;
 }
 
+
+/**
+ * Upload a file to storage ONLY (UI/UX Studio; joint review 9.9 C1): smart-import-init + the signed upload, the
+ * same steps runSmartImportPipeline uses (including the init 'reused' + hasFileRef skip), with NO finalize and NO
+ * sync. For spreadsheets: the page then calls process-spreadsheet { document_id } and the server reads the stored
+ * original. Nothing is processed, approved or committed here.
+ */
+export async function uploadStoredOriginal(rawInput: SmartImportPipelineInput): Promise<{ documentId: string; reused: boolean }> {
+  const input = await withSessionAuthToken(rawInput);
+  const { init } = await initializePipeline(input);
+  const documentId = String(init?.document_id || init?.docId || '');
+  if (!documentId) throw new Error('Init did not return a document id');
+  const reused = init?.status === 'reused';
+  if (init?.uploadUrl) await putBytesToSignedUrl(input, init.uploadUrl);
+  else if (!(reused && init?.hasFileRef)) throw new Error('Init did not return uploadUrl');
+  input.onProgress?.(70);
+  return { documentId, reused };
+}
