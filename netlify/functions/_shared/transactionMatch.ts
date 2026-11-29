@@ -18,6 +18,7 @@
  * against the matched keys, so an edited row loses its match.
  */
 import { createHash } from 'crypto';
+import { chooseDateColumn, readScan, type ScanReading } from './scanLayout.js';
 
 export const TRANSACTION_MATCH_VERSION = 'transaction-match/v1';
 export const INDEPENDENT_ROW_SOURCES = new Set(['claude_vision', 'openai_vision']);
@@ -43,6 +44,13 @@ export type TransactionMatchEvidence = {
   unavailableReason: 'rows_from_text' | 'no_candidate_lines' | 'no_rows' | null;
   /** E5 Tier A (plan 10, 10.7, 10.8): suggestions from the independent text when E4 fails; never applied here. */
   suggestions?: RereadSuggestion[];
+  /** Plan 11: how a scanned (one-cell-per-line) statement was read. Counts only. */
+  scan?: ScanDiagnostics;
+};
+
+export type ScanDiagnostics = {
+  layout: ScanReading['layout']; dateColumns: 1 | 2; dateColumnUsed: number; blocks: number; mergedBlocks: number; headerBlocks: number;
+  noCandidateBlocks: number; candidates: number; correctedAmounts: number; totalsPaired: boolean; markerConvention: boolean;
 };
 
 /**
@@ -213,8 +221,43 @@ export function matchTransactions(input: {
   });
   if (!INDEPENDENT_ROW_SOURCES.has(input.rowsSource)) return unavailable('rows_from_text'); // same channel
   if (!input.rows.length) return unavailable('no_rows');
-  const lines = sourceLines(input.statementText);
-  if (!lines.length) return unavailable('no_candidate_lines');
+  const textLines = sourceLines(input.statementText);
+  // Plan 11: a scanned statement whose table came back one cell per line (most date lines carry no amount).
+  // Decided from the TEXT only. Once blocks exist, E4 is pass or fail, never unavailable (Arch condition 1).
+  const scan = readScan(input.statementText);
+  if (scan.blockLayout && textLines.length < scan.blocks / 2) {
+    const perColumn = Array.from({ length: scan.dateColumns }, (_, c) => matchOnLines(input, scanLines(scan, c), scan.unmarkedMeans));
+    const used = chooseDateColumn(perColumn.map((r) => r.matched));
+    return {
+      ...perColumn[used],
+      scan: {
+        layout: scan.layout, dateColumns: scan.dateColumns, dateColumnUsed: used, blocks: scan.blocks, mergedBlocks: scan.mergedBlocks,
+        headerBlocks: scan.headerBlocks, noCandidateBlocks: scan.noCandidateBlocks, candidates: scan.candidates.length,
+        correctedAmounts: scan.correctedAmounts, totalsPaired: Boolean(scan.totals), markerConvention: scan.unmarkedMeans !== null,
+      },
+    };
+  }
+  if (!textLines.length) return unavailable('no_candidate_lines');
+  return matchOnLines(input, textLines, undefined);
+}
+
+/** Scan candidates as source lines for ONE date column (joint Q4a: never "either date" per row). */
+function scanLines(scan: ScanReading, column: number): SourceLine[] {
+  return scan.candidates.map((c, i) => ({
+    index: i, dates: c.dates[Math.min(column, c.dates.length - 1)], amounts: [c.amount], text: c.text,
+    next: '', prev: '', dateInherited: false, ownWords: words(c.text).filter((w) => !MONTH_WORDS.has(w)).length, balanceMove: c.balanceMove,
+  }));
+}
+
+/**
+ * The matcher over a given set of source lines. unmarkedOverride: undefined = derive the single-marker convention
+ * from the lines (digital text); a value (incl. null) = the scan reader's decision (plan 11, joint Q4b).
+ */
+function matchOnLines(
+  input: { rows: readonly MatchableRow[]; rowsSource: string; accountClass: 'deposit' | 'owed' },
+  lines: SourceLine[],
+  unmarkedOverride: 'in' | 'out' | null | undefined,
+): TransactionMatchEvidence {
   const rows = input.rows.map(rowParts);
 
   // The layout's marker convention: when every MARKED amount on candidate lines points one way, an unmarked
@@ -226,7 +269,8 @@ export function matchTransactions(input: {
     const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
     for (const a of txAmounts) { const d = markerDirection(a.marker, input.accountClass); if (d) markedDirs.add(d); }
   }
-  const unmarkedMeans: 'in' | 'out' | null = markedDirs.size === 1 ? ([...markedDirs][0] === 'in' ? 'out' : 'in') : null;
+  const unmarkedMeans: 'in' | 'out' | null = unmarkedOverride !== undefined ? unmarkedOverride
+    : markedDirs.size === 1 ? ([...markedDirs][0] === 'in' ? 'out' : 'in') : null;
 
   // Where a description lives when the amount line carries none of its own (decided ONCE per statement, so a
   // neighbouring row's description can never be borrowed): above, below, or — when ambiguous — nowhere else.

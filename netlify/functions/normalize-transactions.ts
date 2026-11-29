@@ -12,7 +12,7 @@ import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from '.
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis, detectAccountClass } from './_shared/accountReconciliation.js';
 import { matchTransactions } from './_shared/transactionMatch.js';
-import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
+import { readPrintedTotalsWithScan } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
 import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
 import { createHash } from 'crypto';
@@ -1154,7 +1154,7 @@ async function processNormalizationInBackground(
     // parseBmoStatementTotals returns null for non-BMO statements â†’ field stays unset.
     try {
       // Step 4: the generic label-based reader (universalTotalsReader) when the BMO parser finds nothing.
-      const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText) ?? readPrintedTotalsUniversal(guardedOcrInputText);
+      const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText) ?? readPrintedTotalsWithScan(guardedOcrInputText);
       // Step 6 (E4), first check: the printed statement period, read from the statement's own text only.
       // null = unavailable (recorded as such at the gate; it neither holds nor verifies).
       const printedPeriodEarly = readPrintedPeriodFromText(guardedOcrInputText);

@@ -25,6 +25,7 @@
  * close = open − out + in; owed close = open + out − in). Otherwise nothing is returned, because a
  * misread summary is worse than none.
  */
+import { readScan } from './scanLayout.js';
 import { detectAccountClass, type AccountClass } from './accountReconciliation.js';
 
 export const UNIVERSAL_TOTALS_SOURCE = 'universal_text_reader';
@@ -69,7 +70,30 @@ export type UniversalTotals = {
   accountClass: AccountClass;
   /** How out/in were obtained: an explicit total line, or the sum of printed components. */
   method: { out: 'total' | 'components' | null; in: 'total' | 'components' | null };
+  /** Plan 11 (Prime HQ): totals paired by position on a scanned summary (label run + value run). */
+  pairingMethod?: 'positional_run';
 };
+
+/**
+ * Plan 11: the summary of a scanned statement (one cell per line), paired by position under the identity, the
+ * independently detected account class, uniqueness modulo the identity's symmetry and the running-balance anchors
+ * (scanLayout.readScan). Null unless all four are read and pass.
+ */
+export function readScanPairedTotals(statementText: string | null | undefined): UniversalTotals | null {
+  const t = readScan(String(statementText || '')).totals;
+  if (!t) return null;
+  return {
+    totalDeducted: t.out / 100, totalAdded: t.in / 100, openingBalance: t.opening / 100, closingBalance: t.closing / 100,
+    source: UNIVERSAL_TOTALS_SOURCE, accountClass: t.accountClass, method: { out: 'total', in: 'total' }, pairingMethod: 'positional_run',
+  };
+}
+
+/** The label reader; when it does not read both out and in, the scan pairing (plan 11) may. */
+export function readPrintedTotalsWithScan(statementText: string | null | undefined, accountName?: unknown): UniversalTotals | null {
+  const u = readPrintedTotalsUniversal(statementText, accountName);
+  if (u && u.totalDeducted !== null && u.totalAdded !== null) return u;
+  return readScanPairedTotals(statementText) ?? u;
+}
 
 export function readPrintedTotalsUniversal(statementText: string | null | undefined, accountName?: unknown): UniversalTotals | null {
   const text = String(statementText || '');
