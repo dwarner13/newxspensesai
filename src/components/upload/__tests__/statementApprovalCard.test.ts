@@ -134,6 +134,10 @@ describe('approval card wording', () => {
     for (const v of Object.values(REREAD_TEXT)) expect(containsBannedVerificationWord(typeof v === 'function' ? v(2) : v)).toBe(false);
     expect(REREAD_TEXT.remaining(2)).toBe('2 of 3 re-reads left today');
   });
+  it('the date line comes only from the served dateBasis', () => {
+    expect(card).toMatch(/dateBasisLine\(dateBasis\),/);
+    expect(card).toMatch(/dateBasis: typeof r\.item\.dateBasis === "string" \? r\.item\.dateBasis : null,/);
+  });
   it('card titles come from the server', () => {
     expect(subtitleOf({ institution: 'RBC', accountLast4: '4821', period: { start: '2026-09-27', end: '2026-10-26' } }))
       .toBe('RBC ••4821 · Sep 27, 2026 – Oct 26, 2026');

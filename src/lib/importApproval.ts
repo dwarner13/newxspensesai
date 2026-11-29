@@ -86,6 +86,8 @@ export interface ReadinessItem {
   /** Plan 10.9 (Attachments HQ 0239711e): the same decision reread-statement accepts. */
   reread?: { action: 'reread' | 'retry' | 'upload_again' | 'none'; allowed: boolean; reason: string | null } | null;
   rereadsRemaining?: number | null;
+  /** What the statement's dates are, from the server only ('posted' | 'unknown' | ...). */
+  dateBasis?: string | null;
 }
 
 export type RereadSuggestion = {

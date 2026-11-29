@@ -20,7 +20,7 @@ import {
 } from "@/lib/importApproval";
 import {
   verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS, CONFIRMATIONS_NEEDING_DETAIL, spreadsheetConfirmationDetail,
-  APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER, CORRECTION_TEXT, REREAD_TEXT,
+  APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER, CORRECTION_TEXT, REREAD_TEXT, dateBasisLine,
 } from "@/shared/verificationWording";
 // Checkbox wording for the server's required confirmations: the single source in verificationWording
 // (Prime HQ). A code not listed there can't be confirmed, so the card offers no Approve (fails closed).
@@ -79,13 +79,15 @@ export interface StatementApprovalCardProps {
   /** After import: true when Tag finished; false when it hadn't after the card's checks. */
   onTagSettled?: (importId: string, finished: boolean) => void;
   onReadinessChange?: (importId: string, readiness: ImportReadiness) => void;
+  /** import-readiness's dateBasis: only 'posted' produces a line; anything else makes no claim. */
+  dateBasis?: string | null;
   /** import-readiness's rereadsRemaining (plan 10.9), or null when not served. */
   rereadsRemaining?: number | null;
 }
 
 export function StatementApprovalCard({
   importId, title, subtitle, readiness: initial, hold: initialHold = null, onUploadAgain, originalWithinRetention = false, reviewHref, currency = "CAD",
-  defaultExpanded = false, onImported, onTagSettled, onReadinessChange, rereadsRemaining: initialRemaining = null,
+  defaultExpanded = false, onImported, onTagSettled, onReadinessChange, rereadsRemaining: initialRemaining = null, dateBasis = null,
 }: StatementApprovalCardProps) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
@@ -247,6 +249,7 @@ export function StatementApprovalCard({
       : transactionCheckLine(readiness.evidence.transactionMatch ?? null),
     periodLine(readiness.evidence.periodCheck),
     currencyLine(readiness.evidence.currency),
+    dateBasisLine(dateBasis),
   ].filter((l): l is string => !!l);
   const stateText = imported ? CARD_TEXT.imported : held ? CARD_TEXT.held : CARD_TEXT.ready;
   const stateColor = imported ? TEAL : held ? T.amber : TEAL;
@@ -406,7 +409,7 @@ function btn(kind: "primary" | "ghost", disabled = false): React.CSSProperties {
 export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "readiness" | "hold"> & { initialReadiness?: ImportReadiness | null }) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
-  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null; title: string | null; subtitle: string | null; retention: boolean; rereadsRemaining: number | null } | null>(null);
+  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null; title: string | null; subtitle: string | null; retention: boolean; rereadsRemaining: number | null; dateBasis: string | null } | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let cancelled = false;
@@ -417,6 +420,7 @@ export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "read
         readiness: r.item.readiness, hold: r.item.hold ?? null,
         title: r.item.fileName ?? null, subtitle: subtitleOf(r.item), retention: r.item.originalWithinRetention === true,
         rereadsRemaining: Number.isInteger(r.item.rereadsRemaining) ? (r.item.rereadsRemaining as number) : null,
+        dateBasis: typeof r.item.dateBasis === "string" ? r.item.dateBasis : null,
       });
       else setFailed(true);
     });
@@ -432,6 +436,7 @@ export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "read
         hold={item.hold}
         originalWithinRetention={item.retention}
         rereadsRemaining={item.rereadsRemaining}
+        dateBasis={item.dateBasis}
       />
     );
   }

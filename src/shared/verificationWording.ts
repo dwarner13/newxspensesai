@@ -276,3 +276,12 @@ export const REREAD_TEXT = {
   discardsCorrections: 'Reading this statement again replaces the changes you accepted. Byte will check the new reading against the statement text.',
   remaining: (n: number) => `${n} of 3 re-reads left today`,
 } as const;
+
+/**
+ * What the statement's dates are (owner GO via Prime HQ, 2026-11-28; wording awaits the owner's direct
+ * confirmation). Only the server's dateBasis decides; posting dates are never called transaction
+ * dates, and an unknown basis makes no claim.
+ */
+export function dateBasisLine(basis: string | null | undefined): string | null {
+  return basis === 'posted' ? 'Dates shown are posting dates from the statement' : null;
+}
