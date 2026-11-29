@@ -16,7 +16,8 @@ import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
-import { evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
+import { documentSealValid, evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
+import { rereadOffer } from './_shared/rereadPolicy.js';
 import { holdSentence } from '../../src/shared/importHoldSentences';
 import { isOriginalWithinRetention } from '../../src/shared/document-access';
 
@@ -65,6 +66,12 @@ export const handler: Handler = async (event) => {
     });
     const approval = ((inputs.importRow.statement_breakdown_json || {}) as Record<string, unknown>).customerApproval as { evaluationId?: string } | undefined;
     const originalWithinRetention = isOriginalWithinRetention(inputs.documentCreatedAt ?? null);
+    // Plan 10.9 (Arch HQ addition 5): the SAME decision reread-statement uses to accept.
+    const offer = rereadOffer({
+      importStatus: inputs.importRow.status, sbd: inputs.importRow.statement_breakdown_json, isChatDocument: Boolean(inputs.isChatDocument),
+      documentSealValid: documentSealValid(inputs.importRow.document_id, userId, inputs.extractedData), heldCode: readiness.evidence.held?.code ?? null,
+      originalWithinRetention, rereadsRecorded: inputs.documentMetadata?.rereads,
+    });
     return {
       importId,
       status: inputs.importRow.status,
@@ -79,7 +86,9 @@ export const handler: Handler = async (event) => {
       originalWithinRetention,
       // Card titles (UI/UX): from the server only, never parsed in the browser (same sources as byte_import_status).
       ...statementLabels(inputs),
-      hold: readiness.evidence.held ? holdSentence(readiness.evidence.held.code, readiness.evidence.held.details as Record<string, unknown> | null, { originalWithinRetention }) : null,
+      hold: readiness.evidence.held ? holdSentence(readiness.evidence.held.code, readiness.evidence.held.details as Record<string, unknown> | null, { originalWithinRetention, rereadAction: offer.action }) : null,
+      reread: { action: offer.action, allowed: offer.allowed, reason: offer.reason },
+      rereadsRemaining: offer.rereadsRemaining,
     };
   };
 

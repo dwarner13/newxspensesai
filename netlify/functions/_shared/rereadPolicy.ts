@@ -25,8 +25,8 @@ export function isCustomerReread(claims: { src?: unknown } | null | undefined, r
 }
 
 /**
- * Cache (1), "already processed": skipped (no read) unless this is a customer re-read of a document whose
- * evidence is NOT validly sealed. A sealed document is never re-read (nothing to fix, no paid read).
+ * Cache (1), "already processed": skipped (no read) unless this is a CUSTOMER re-read (its token exists only after
+ * rereadOffer allowed it). Nothing else ever triggers a fresh paid read.
  */
 export function skipAsAlreadyProcessed(input: {
   alreadyProcessed: boolean;
@@ -35,7 +35,9 @@ export function skipAsAlreadyProcessed(input: {
   documentSealValid: boolean;
 }): boolean {
   if (!input.alreadyProcessed || !input.hasUsableCachedEvidence) return false;
-  if (input.customerReread && !input.documentSealValid) return false;
+  // A customer re-read token is issued only after rereadOffer allowed it (an unsigned document, or plan 10.9's
+  // recovery holds with a valid seal), so it always reads fresh. Without that token: never re-read automatically.
+  if (input.customerReread) return false;
   return true;
 }
 
@@ -70,4 +72,41 @@ export function rereadPending(sbd: unknown, now: Date = new Date()): boolean {
   if (!r || r.pending !== true) return false;
   const t = typeof r.requestedAt === 'string' ? Date.parse(r.requestedAt) : NaN;
   return !Number.isFinite(t) || now.getTime() - t < REREAD_PENDING_STALE_MS;
+}
+
+/**
+ * Plan 10.9 (owner GO 2026-11-28: "one paid re-reading per explicit customer request, limited to three per
+ * statement per day"; Prime HQ + AI Architecture HQ): a statement held because its transactions could not be matched
+ * against the independent statement text may be re-read even though its evidence is validly signed. The fresh run is
+ * checked by E4 against the NEW independent text; a second Claude reading alone never counts.
+ */
+export const REREAD_RECOVERY_HOLDS: ReadonlySet<string> = new Set(['rows_not_found_in_statement_text', 'rows_corrected_from_text']);
+
+export type RereadOffer = {
+  allowed: boolean;
+  reason: 'ok' | 'committed' | 'in_progress' | 'not_a_statement' | 'not_needed' | 'original_expired' | 'reread_limit';
+  /** What the card offers: 'reread' (accepted now), 'retry' (cap reached: again tomorrow), 'upload_again' (past retention). */
+  action: 'reread' | 'retry' | 'upload_again' | 'none';
+  rereadsRemaining: number;
+};
+
+/**
+ * The ONE decision (Arch HQ addition 5): import-readiness offers exactly what reread-statement accepts. (The
+ * endpoint additionally confirms the stored file exists; if it is gone it answers upload_again.)
+ */
+export function rereadOffer(input: {
+  importStatus: unknown; sbd: unknown; isChatDocument: boolean; documentSealValid: boolean; heldCode: string | null | undefined;
+  originalWithinRetention: boolean; rereadsRecorded: unknown; now?: Date;
+}): RereadOffer {
+  const remaining = Math.max(0, REREAD_DAILY_CAP - rereadsInLastDay(input.rereadsRecorded, input.now).length);
+  const no = (reason: RereadOffer['reason'], action: RereadOffer['action'] = 'none'): RereadOffer => ({ allowed: false, reason, action, rereadsRemaining: remaining });
+  const s = String(input.importStatus || '').toLowerCase();
+  if (s === 'committed') return no('committed');
+  if (!rereadableImportStatus(s) || rereadPending(input.sbd, input.now)) return no('in_progress');
+  if (input.isChatDocument) return no('not_a_statement');
+  const eligible = !input.documentSealValid || REREAD_RECOVERY_HOLDS.has(String(input.heldCode || ''));
+  if (!eligible) return no('not_needed');
+  if (!input.originalWithinRetention) return no('original_expired', 'upload_again');
+  if (remaining <= 0) return no('reread_limit', 'retry');
+  return { allowed: true, reason: 'ok', action: 'reread', rereadsRemaining: remaining };
 }
