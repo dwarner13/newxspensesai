@@ -290,6 +290,9 @@ export function maskedSamples(matrix: unknown[][], headerIdx: number, n = 5): { 
       const hasDecimals = /\.\d{1,2}\)?(CR|DR)?$/i.test(v);
       const digits = v.replace(/\D/g, '');
       if (!hasDecimals && digits.length >= 8 && !/[a-z]/i.test(v.replace(/(CR|DR)$/i, ''))) return `<number ${digits.length}>`;
+      // Arch HQ: an "amount" with more than 10 integer digits (e.g. a 16-digit card number with ".00") is masked too.
+      const integerDigits = v.replace(/\.\d{1,2}\)?(CR|DR)?$/i, '').replace(/\D/g, '');
+      if (hasDecimals && integerDigits.length > 10) return `<number ${digits.length}>`;
       if (/^\(?-?\$?[\d,]+\.\d{1,2}\)?(CR|DR)?$/i.test(v) || /^\(?-?\$?\d{1,7}\)?(CR|DR)?$/i.test(v)) return maskPII(v);
       return /[a-z]/i.test(v) ? `<text ${v.length}>` : `<other ${v.length}>`;
     }));

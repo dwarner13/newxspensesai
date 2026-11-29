@@ -1286,6 +1286,14 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect((await call({ importId: IMP_A, suggestionId: sug.id, decision: 'accept', evaluationId: after.evaluationId })).statusCode).toBe(409);
     });
 
+    it('readiness serves the suggestions for the panel (sealed values; decision from the SIGNED record)', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      expect(c.evidence.rereadSuggestions).toEqual([{ id: tm.suggestions![0].id, kind: 'amount', statementValue: -13.5, byteValue: -12.5, row: { date: '2026-10-01', description: 'Merchant s-a1', amount: -12.5 }, decision: null }]);
+      await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'keep', evaluationId: c.evaluationId });
+      expect((await current()).evidence.rereadSuggestions![0].decision).toBe('keep');
+    });
+
     it('stale evaluation, unknown id, job token, no JWT → refused; nothing changes', async () => {
       const tm = await setMisread();
       const c = await current();
