@@ -1392,7 +1392,11 @@ export const handler: Handler = async (event, context) => {
             body: JSON.stringify({ ok: false, success: false, error: check.code, importId, readiness }),
           };
         }
-        limitedApproved = readiness.state === 'limited' && readiness.limitedApproval === 'limited' && readiness.reason === 'no_statement_totals';
+        // A statement limited on section 3 evidence, or a customer-attested spreadsheet (section 9): neither has printed
+        // totals, so only the legacy 'no_statement_totals' hold is lifted for them; every other hold still applies.
+        limitedApproved = readiness.state === 'limited' && (
+          (readiness.limitedApproval === 'limited' && readiness.reason === 'no_statement_totals')
+          || (readiness.limitedApproval === 'customer_attested' && readiness.reason === 'customer_confirmation_required'));
       }
     }
 

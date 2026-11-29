@@ -4,6 +4,14 @@ import { createHash } from "crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import * as XLSX from "xlsx";
 import { authenticateUser, claimedUserIdMatches, verifyOwnership, type OwnershipClient } from "./_shared/internalJobAuth.js";
+import { isChatDocumentRow } from "./_shared/documentPurpose.js";
+import { ownedStoragePath } from "./_shared/ownedStorage.js";
+import {
+  authoritativeRunIs, pickEvidence, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence, writeEvidenceSeal,
+} from "./_shared/importReadiness.js";
+import {
+  evaluateSpreadsheetRules, findHeader, maskedSamples, vocabularyMap, type ColumnMap, type SheetInput, type SignConvention,
+} from "./_shared/spreadsheetRules.js";
 
 // ─── Clients ─────────────────────────────────────────────────────────────────
 
@@ -35,49 +43,16 @@ interface ClassificationResult {
   notes: string;
 }
 
-interface NormalizedTransaction {
-  date: string;
-  description: string;
-  amount: number;
-  type: "income" | "expense";
-  category: string;
-  subcategory: string | null;
-  merchant: string | null;
-  payer: string | null;
-  payment_method: string | null;
-  original_row: Record<string, unknown>;
-}
-
-// ─── Spreadsheet Parsing ─────────────────────────────────────────────────────
-
-function parseFileBuffer(base64: string, filename: string): XLSX.WorkBook {
-  const buffer = Buffer.from(base64, "base64");
-  const ext = filename.toLowerCase().split(".").pop();
-  if (ext === "csv") {
-    return XLSX.read(buffer, { type: "buffer", raw: true });
-  }
-  return XLSX.read(buffer, { type: "buffer" });
-}
-
-function sheetToRows(wb: XLSX.WorkBook): { headers: string[]; rows: Record<string, string>[]; sheetName: string } {
-  const sheetName = wb.SheetNames[0];
-  const sheet = wb.Sheets[sheetName];
-  const json = XLSX.utils.sheet_to_json<Record<string, string>>(sheet, { defval: "" });
-  if (json.length === 0) return { headers: [], rows: [], sheetName };
-  const headers = Object.keys(json[0]);
-  return { headers, rows: json, sheetName };
-}
-
 // ─── AI Classification ──────────────────────────────────────────────────────
 
 async function classifySpreadsheet(
   headers: string[],
-  sampleRows: Record<string, string>[],
+  sampleRows: string[][],
   filename: string
 ): Promise<ClassificationResult> {
   const prompt = `You are Byte, the document intake AI for XspensesAI (a Canadian personal finance app for self-employed people).
 
-Given a spreadsheet's filename, column headers, and first 10 rows, determine:
+Given a spreadsheet's filename, column headers, and first 5 rows (masked: only dates and amounts are shown), determine:
 
 1. document_type - one of:
    - "income_report" (e.g. FreshBooks Payments Collected, invoice summaries, revenue reports)
@@ -105,8 +80,8 @@ Respond with ONLY valid JSON. No markdown, no backticks, no preamble.
 
 Filename: ${filename}
 Headers: ${JSON.stringify(headers)}
-Sample rows (first 10):
-${JSON.stringify(sampleRows.slice(0, 10), null, 2)}`;
+Sample rows (first 5, masked):
+${JSON.stringify(sampleRows.slice(0, 5), null, 2)}`;
 
   const response = await anthropic.messages.create({
     model: "claude-sonnet-4-20250514",
@@ -123,185 +98,64 @@ ${JSON.stringify(sampleRows.slice(0, 10), null, 2)}`;
   return JSON.parse(cleaned) as ClassificationResult;
 }
 
-// ─── Normalization ───────────────────────────────────────────────────────────
+// ─── Server-side reading (joint review 9.9: C1, C4) ─────────────────────────
 
-function normalizeRows(
-  rows: Record<string, string>[],
-  classification: ClassificationResult
-): NormalizedTransaction[] {
-  const { column_map, document_type } = classification;
-  const transactions: NormalizedTransaction[] = [];
+const BUCKET = "docs";
+const MAX_BYTES = 15 * 1024 * 1024;
+const MASKED_SAMPLE_ROWS = 5;
 
-  for (const row of rows) {
-    const rawAmount = column_map.amount ? String(row[column_map.amount] ?? "").trim() : "";
-    if (!rawAmount) continue;
-
-    let amount = parseFloat(rawAmount.replace(/[$,]/g, "").replace(/[()]/g, ""));
-    if (rawAmount.includes("(") && rawAmount.includes(")")) amount = -Math.abs(amount);
-    if (isNaN(amount) || amount === 0) continue;
-
-    let date = "";
-    if (column_map.date) {
-      const rawDate = String(row[column_map.date] ?? "").trim();
-      if (rawDate) {
-        // Excel serial number detection: a pure number between 30000-60000
-        // is days since 1900-01-01 (e.g. 45339 = 2024-02-15)
-        const numVal = Number(rawDate);
-        if (!isNaN(numVal) && numVal > 30000 && numVal < 60000) {
-          const converted = new Date((numVal - 25569) * 86400000);
-          date = converted.toISOString().split("T")[0];
-        } else {
-          const parsed = new Date(rawDate);
-          date = !isNaN(parsed.getTime()) ? parsed.toISOString().split("T")[0] : rawDate;
-        }
-        // Validate: must be between 2000 and 2030, otherwise null out
-        if (date) {
-          const year = parseInt(date.slice(0, 4), 10);
-          if (isNaN(year) || year < 2000 || year > 2030) {
-            date = "";
-          }
-        }
-      }
-    }
-
-    const isIncome = document_type === "income_report";
-    const type = isIncome ? "income" : "expense";
-    const normalizedAmount = isIncome ? Math.abs(amount) : -Math.abs(amount);
-
-    const description = column_map.description
-      ? String(row[column_map.description] ?? "").trim()
-      : Object.values(row).filter((v) => typeof v === "string" && v.trim() && isNaN(parseFloat(v))).join(" \u2014 ");
-
-    const client = column_map.client ? String(row[column_map.client] ?? "").trim() : null;
-    const merchant = isIncome ? null : (description || null);
-    const payer = isIncome ? (client || description || null) : null;
-    const paymentMethod = column_map.method ? String(row[column_map.method] ?? "").trim() : null;
-
-    let category = column_map.category ? String(row[column_map.category] ?? "").trim() : "";
-    const subcategory = column_map.subcategory ? String(row[column_map.subcategory] ?? "").trim() || null : null;
-    if (!category) category = isIncome ? "Business Income" : "Other";
-
-    transactions.push({
-      date, description: description || "Unknown", amount: normalizedAmount,
-      type, category, subcategory, merchant, payer, payment_method: paymentMethod, original_row: row,
-    });
-  }
-
-  return transactions;
+/** Every sheet as a cell matrix (C4: all sheets are counted). */
+function workbookSheets(buffer: Buffer, filename: string): SheetInput[] {
+  const ext = filename.toLowerCase().split(".").pop();
+  const wb = ext === "csv" ? XLSX.read(buffer, { type: "buffer", raw: true }) : XLSX.read(buffer, { type: "buffer" });
+  return wb.SheetNames.map((name) => ({
+    name,
+    matrix: XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1, defval: "", raw: true, blankrows: true }),
+  }));
 }
 
-// ─── Hash Helper ─────────────────────────────────────────────────────────────
-
-function hashTransaction(importId: string, date: string, description: string, amount: number, index: number): string {
-  return createHash("sha256")
-    .update(`${importId}:${date}:${description}:${amount}:${index}`)
-    .digest("hex");
+/** The canonical text the server read (signed into the document seal; the reader of record). */
+function canonicalText(sheets: SheetInput[]): string {
+  return sheets.map((sh) => [`#sheet ${sh.name}`, ...sh.matrix.map((r) => (Array.isArray(r) ? r : []).map((c) => String(c ?? "")).join("\t"))].join("\n")).join("\n");
 }
 
-// ─── Staging Insert ──────────────────────────────────────────────────────────
-
-async function insertToStaging(
-  transactions: NormalizedTransaction[],
-  userId: string,
-  classification: ClassificationResult,
-  filename: string,
-  documentId: string | null
-) {
-  const totalAmount = transactions.reduce((sum, t) => sum + Math.abs(t.amount), 0);
-  const incomeTotal = transactions.filter((t) => t.type === "income").reduce((sum, t) => sum + t.amount, 0);
-  const expenseTotal = transactions.filter((t) => t.type === "expense").reduce((sum, t) => sum + Math.abs(t.amount), 0);
-
-  const statementBreakdown = {
-    issuer: classification.issuer,
-    document_type: classification.document_type,
-    currency: classification.currency,
-    total_transactions: transactions.length,
-    total_amount: totalAmount,
-    income_total: incomeTotal,
-    expense_total: expenseTotal,
-    date_range: {
-      earliest: transactions.map((t) => t.date).filter(Boolean).sort()[0] || null,
-      latest: transactions.map((t) => t.date).filter(Boolean).sort().pop() || null,
-    },
-    categories: Object.entries(
-      transactions.reduce<Record<string, number>>((acc, t) => {
-        acc[t.category] = (acc[t.category] || 0) + Math.abs(t.amount);
-        return acc;
-      }, {})
-    ).map(([name, total]) => ({ name, total })),
-    classification_confidence: classification.confidence,
-    via: "xlsx-parse",
-  };
-
-  // Create import record with status='parsed' so approve/commit pipeline works
-  const { data: importRecord, error: importError } = await supabase
-    .from("imports")
-    .insert({
-      user_id: userId, status: "parsed", filename, document_id: documentId,
-      file_url: `xlsx://${filename}`, file_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      source: classification.issuer || "spreadsheet",
-      statement_breakdown_json: statementBreakdown, via: "xlsx-parse",
-      created_at: new Date().toISOString(),
-    })
-    .select("id")
-    .single();
-
-  if (importError) throw new Error(`Failed to create import record: ${importError.message}`);
-  const importId = importRecord.id;
-
-  // Build staging rows matching the data_json pattern used by normalize-transactions.ts
-  // commit-import.ts reads data_json to build final transaction rows
-  const stagingRows = transactions.map((t, index) => {
-    const hash = hashTransaction(importId, t.date, t.description, t.amount, index);
-    return {
-      import_id: importId,
-      user_id: userId,
-      data_json: {
-        date: t.date || null,
-        posted_at: t.date ? new Date(t.date + "T00:00:00.000Z").toISOString() : new Date().toISOString(),
-        merchant: t.merchant,
-        vendor: t.merchant,
-        description: t.description,
-        amount: t.amount,
-        type: t.type,
-        currency: classification.currency || "CAD",
-        category: t.category || null,
-        subcategory: t.subcategory || null,
-        category_source: t.category ? "xlsx-spreadsheet" : null,
-        payer: t.payer,
-        payment_method: t.payment_method,
-        is_business: classification.document_type !== "bank_statement" ? true : null,
-        documentId: documentId,
-        importRunId: importId,
-        original_row: t.original_row,
-      },
-      hash,
-    };
-  });
-
-  // Dedup by hash to prevent ON CONFLICT errors
-  const dedupedByHash = new Map<string, (typeof stagingRows)[number]>();
-  for (const row of stagingRows) {
-    if (!dedupedByHash.has(row.hash)) {
-      dedupedByHash.set(row.hash, row);
-    }
+/** A model-proposed column map from MASKED samples (only when the headers are not in the vocabulary). */
+async function modelMapFor(sheet: SheetInput, filename: string): Promise<{ map: ColumnMap | null; convention: SignConvention | null }> {
+  const hIdx = findHeader(sheet.matrix);
+  if (hIdx < 0) return { map: null, convention: null };
+  const header = (sheet.matrix[hIdx] || []).map((c) => String(c ?? ""));
+  const masked = maskedSamples(sheet.matrix, hIdx, MASKED_SAMPLE_ROWS);
+  try {
+    // Digits stripped from the filename (it can carry account numbers); headers are column names.
+    const c = await classifySpreadsheet(header, masked.rows, filename.replace(/\d/g, "#"));
+    if (!c || c.document_type === "unknown") return { map: null, convention: null };
+    const idx = (h?: string) => (h ? header.indexOf(h) : -1);
+    const map: ColumnMap = {};
+    const set = (role: keyof ColumnMap, h?: string) => { const i = idx(h); if (i >= 0) map[role] = i; };
+    set("date", c.column_map.date); set("amount", c.column_map.amount);
+    set("description", c.column_map.description ?? c.column_map.client);
+    set("category", c.column_map.category); set("subcategory", c.column_map.subcategory);
+    const ok = map.date !== undefined && map.amount !== undefined && map.description !== undefined;
+    const convention: SignConvention | null = c.document_type === "income_report" ? "all_in" : c.document_type === "expense_report" ? "all_out" : null;
+    return { map: ok ? map : null, convention };
+  } catch {
+    // A retired model id, a timeout or an unreadable answer: fail closed (sheet_unparsed / mapping_unconfirmed).
+    return { map: null, convention: null };
   }
-  const dedupedRows = Array.from(dedupedByHash.values());
-
-  const BATCH_SIZE = 50;
-  for (let i = 0; i < dedupedRows.length; i += BATCH_SIZE) {
-    const batch = dedupedRows.slice(i, i + BATCH_SIZE);
-    const { error: stagingError } = await supabase
-      .from("transactions_staging")
-      .insert(batch);
-    if (stagingError) throw new Error(`Failed to insert staging batch ${i}: ${stagingError.message}`);
-  }
-
-  return { importId, statementBreakdown };
 }
 
 // ─── Main Handler ────────────────────────────────────────────────────────────
 
+/**
+ * POST { document_id }: the spreadsheet (CSV / Excel) already uploaded to storage (smart-import-init).
+ * Joint review 9.9 (binding):
+ *   - C1: the server reads the STORED original through the owned-path check and signs what IT read; request-body
+ *     bytes (file_base64) are refused, never parsed or sealed;
+ *   - C4: every sheet is counted; rules S1-S8 (spreadsheetRules) decide; a spreadsheet is never verified;
+ *   - the parser is the reader: it signs the document (text channel 'spreadsheet_file'), records the
+ *     authoritative run (compare-and-set) and seals the evidence it computed;
+ *   - nothing is approved or committed here: the customer approves (customer_attested) and commit-import commits.
+ */
 export const handler: Handler = async (event) => {
   const headers = {
     "Content-Type": "application/json",
@@ -309,14 +163,14 @@ export const handler: Handler = async (event) => {
     "Access-Control-Allow-Headers": "Content-Type, Authorization, x-user-id",
     "Access-Control-Allow-Methods": "POST, OPTIONS",
   };
+  const reply = (statusCode: number, body: Record<string, unknown>) => ({ statusCode, headers, body: JSON.stringify(body) });
 
   if (event.httpMethod === "OPTIONS") return { statusCode: 204, headers, body: "" };
-  if (event.httpMethod !== "POST") return { statusCode: 405, headers, body: JSON.stringify({ error: "Method not allowed" }) };
+  if (event.httpMethod !== "POST") return reply(405, { error: "Method not allowed" });
 
-  // P0-C2a: identity comes only from the verified Supabase JWT, checked before the file is parsed
-  // or any paid AI classification runs. x-user-id / body userId must match if present.
+  // P0-C2a: identity comes only from the verified Supabase JWT, checked before any read or paid AI call.
   const authn = await authenticateUser(event);
-  if (!authn.ok) return { statusCode: 401, headers, body: JSON.stringify({ error: "Unauthorized" }) };
+  if (!authn.ok) return reply(401, { error: "Unauthorized" });
   const userId = authn.principal.userId;
 
   try {
@@ -324,64 +178,95 @@ export const handler: Handler = async (event) => {
     const claimedHeaderUserId = event.headers["x-user-id"] || event.headers["X-User-Id"];
     if (!claimedUserIdMatches(claimedHeaderUserId, userId) || !claimedUserIdMatches(body?.userId, userId)) {
       console.warn("[process-spreadsheet] stage=auth_denied", { code: "identity_mismatch" });
-      return { statusCode: 403, headers, body: JSON.stringify({ error: "Forbidden" }) };
+      return reply(403, { error: "Forbidden" });
     }
-    const { file_base64, filename, document_id } = body;
-    if (!file_base64 || !filename) return { statusCode: 400, headers, body: JSON.stringify({ error: "Missing file_base64 or filename" }) };
+    if (body?.file_base64) return reply(400, { error: "stored_original_required", message: "Upload the file first; the server reads the stored original." });
+    const documentId = String(body?.document_id || "");
+    if (!documentId) return reply(400, { error: "missing_document_id" });
 
-    // A linked document must belong to the verified user (before any paid AI call or write).
-    if (document_id) {
-      const owned = await verifyOwnership(supabase as unknown as OwnershipClient, authn.principal, { documentId: String(document_id) });
-      if (!owned.ok) {
-        console.warn("[process-spreadsheet] stage=auth_denied", { code: owned.code });
-        return owned.status === 500
-          ? { statusCode: 503, headers, body: JSON.stringify({ error: "processing_unavailable", retryable: true }) }
-          : { statusCode: 403, headers, body: JSON.stringify({ error: "Forbidden" }) };
-      }
+    const owned = await verifyOwnership(supabase as unknown as OwnershipClient, authn.principal, { documentId });
+    if (!owned.ok) {
+      console.warn("[process-spreadsheet] stage=auth_denied", { code: owned.code });
+      return owned.status === 500 ? reply(503, { error: "processing_unavailable", retryable: true }) : reply(403, { error: "Forbidden" });
+    }
+    const { data: doc } = await supabase.from("user_documents").select("*") /* purpose only when the column exists (AR-SCHEMA) */.eq("id", documentId).eq("user_id", userId).maybeSingle();
+    if (!doc) return reply(404, { error: "not_found" });
+    if (isChatDocumentRow(doc)) return reply(409, { error: "chat_document_not_importable" });
+    // Idempotent: one import per document.
+    const { data: existing } = await supabase.from("imports").select("id, status").eq("document_id", documentId).eq("user_id", userId).maybeSingle();
+    if (existing?.id) return reply(200, { success: true, import_id: existing.id, reused: true });
+
+    const storagePath = ownedStoragePath(doc.storage_path, userId, { site: "process-spreadsheet", docId: documentId });
+    if (!storagePath) return reply(403, { error: "storage_path_not_owned" });
+    const runBaseline = await readRunBaseline(supabase, documentId, userId);
+    const { data: blob, error: dlErr } = await supabase.storage.from(BUCKET).download(storagePath);
+    if (dlErr || !blob) return reply(404, { error: "original_missing" });
+    const buffer = Buffer.from(await (blob as Blob).arrayBuffer());
+    if (buffer.length === 0 || buffer.length > MAX_BYTES) return reply(413, { error: "file_too_large_or_empty" });
+    const filename = String(doc.original_name || "spreadsheet");
+
+    const sheets = workbookSheets(buffer, filename);
+    if (!sheets.some((sh) => sh.matrix.some((r) => Array.isArray(r) && r.some((c) => String(c ?? "").trim())))) return reply(400, { error: "Spreadsheet is empty" });
+
+    // S1: vocabulary first (no model call); the model only for sheets whose headers it does not cover.
+    const modelMaps: Record<string, ColumnMap | null> = {};
+    const conventions: Record<string, SignConvention | null> = {};
+    for (const sh of sheets) {
+      const hIdx = findHeader(sh.matrix);
+      if (hIdx >= 0 && vocabularyMap(sh.matrix[hIdx] || [])) continue;
+      if (!sh.matrix.some((r) => Array.isArray(r) && r.some((c) => String(c ?? "").trim()))) continue;
+      const m = await modelMapFor(sh, filename);
+      modelMaps[sh.name] = m.map;
+      conventions[sh.name] = m.convention;
+    }
+    const { rows, evidence } = evaluateSpreadsheetRules({ sheets, modelMaps, conventions });
+
+    // The import + staged rows (status parsed; never approved or committed here).
+    const sbd = { spreadsheetEvidence: evidence, via: "spreadsheet-rules" };
+    const { data: importRecord, error: importError } = await supabase.from("imports").insert({
+      user_id: userId, status: "parsed", filename, document_id: documentId,
+      file_url: `xlsx://${filename}`, file_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      source: "spreadsheet", statement_breakdown_json: sbd, via: "xlsx-parse", created_at: new Date().toISOString(),
+    }).select("id").single();
+    if (importError || !importRecord) throw new Error("import_create_failed");
+    const importId = String(importRecord.id);
+    const staged = rows.map((t, index) => ({
+      import_id: importId, user_id: userId,
+      hash: createHash("sha256").update(`${importId}:${t.date}:${t.description}:${t.amount}:${index}`).digest("hex"),
+      data_json: {
+        date: t.date, posted_at: new Date(`${t.date}T00:00:00.000Z`).toISOString(), merchant: t.merchant, vendor: t.merchant,
+        description: t.description, amount: t.amount, type: t.type, currency: t.currency, category: t.category,
+        subcategory: t.subcategory, category_source: t.category ? "xlsx-spreadsheet" : null, documentId, importRunId: importId,
+      },
+    }));
+    for (let i = 0; i < staged.length; i += 50) {
+      const { error: stagingError } = await supabase.from("transactions_staging").insert(staged.slice(i, i + 50));
+      if (stagingError) throw new Error("staging_insert_failed");
     }
 
-    // 1. Parse
-    const workbook = parseFileBuffer(file_base64, filename);
-    const { headers: columnHeaders, rows, sheetName } = sheetToRows(workbook);
-    if (rows.length === 0) return { statusCode: 400, headers, body: JSON.stringify({ error: "Spreadsheet is empty" }) };
-
-    // 2. AI classify
-    const classification = await classifySpreadsheet(columnHeaders, rows, filename);
-    if (classification.document_type === "unknown") {
-      return { statusCode: 422, headers, body: JSON.stringify({ error: "Could not determine document type", classification }) };
+    // The parser is the reader: sign what the SERVER read, record the run (CAS), then seal the evidence it computed.
+    const coverage = { pagesTotal: 1, pagesRead: 1, truncated: false, earlyStopped: false, earlyStopReason: null, incomplete: false, reason: "all_pages_read", reader: "spreadsheet" };
+    const docSeal = signDocumentEvidence(documentId, userId, canonicalText(sheets), coverage, `sheet:${importId}:${createHash("sha256").update(String(Date.now()) + Math.random()).digest("hex").slice(0, 16)}`, "spreadsheet_file");
+    const run = await recordAuthoritativeRun(supabase, documentId, userId, docSeal, runBaseline);
+    if (run === "superseded" || (run === "recorded" && !(await authoritativeRunIs(supabase, documentId, userId, docSeal?.runId)))) {
+      return reply(409, { error: "superseded_by_newer_run" });
     }
+    const { data: docRow } = await supabase.from("user_documents").select("extracted_data").eq("id", documentId).eq("user_id", userId).maybeSingle();
+    const ed = (docRow?.extracted_data && typeof docRow.extracted_data === "object" ? docRow.extracted_data : {}) as Record<string, unknown>;
+    await supabase.from("user_documents").update({ extracted_data: { ...ed, pageCoverage: coverage, docSeal } }).eq("id", documentId).eq("user_id", userId);
+    const sealed = await writeEvidenceSeal(supabase, importId, userId, "process-spreadsheet", pickEvidence(sbd));
+    if (sealed !== "sealed") console.warn("[process-spreadsheet] evidence not sealed", { result: sealed });
 
-    // 3. Normalize
-    const transactions = normalizeRows(rows, classification);
-    if (transactions.length === 0) {
-      return { statusCode: 422, headers, body: JSON.stringify({ error: "No valid transactions found", classification, row_count: rows.length }) };
-    }
-
-    // 4. Stage
-    const { importId, statementBreakdown } = await insertToStaging(transactions, userId, classification, filename, document_id || null);
-
-    // 5. Response
-    const typeLabel = classification.document_type === "income_report" ? "income report"
-      : classification.document_type === "expense_report" ? "expense report" : "bank statement";
-    const totalAmount = transactions.reduce((sum, t) => sum + Math.abs(t.amount), 0);
-
-    return {
-      statusCode: 200, headers,
-      body: JSON.stringify({
-        success: true,
-        import_id: importId,
-        classification,
-        transaction_count: transactions.length,
-        statement_breakdown: statementBreakdown,
-        sheet_name: sheetName,
-        byte_message: `Imported ${transactions.length} transactions from ${classification.issuer || "spreadsheet"} ${typeLabel} "${filename}" totaling $${totalAmount.toLocaleString("en-CA", { minimumFractionDigits: 2 })} ${classification.currency}. Sheet: "${sheetName}". Ready for review.`,
-      }),
-    };
+    return reply(200, {
+      success: true,
+      import_id: importId,
+      transaction_count: rows.length,
+      sheet_names: evidence.sheets.map((x) => x.name),
+      holds: evidence.holds,
+      byte_message: `Read ${rows.length} transaction${rows.length === 1 ? "" : "s"} from "${filename}". Please review them before adding them.`,
+    });
   } catch (err: unknown) {
     console.error("[process-spreadsheet] Error:", err instanceof Error ? err.name : "Error");
-    return {
-      statusCode: 500, headers,
-      body: JSON.stringify({ error: "Internal server error" }),
-    };
+    return reply(500, { error: "Internal server error" });
   }
 };

@@ -3,6 +3,9 @@
  "owner": "Prime HQ (harness); per-file owners per §6E",
  "added": "2026-11-26",
  "expires": "2027-01-25",
+ "_reviewed": {
+  "netlify/functions/_shared/transactionMatch.ts|R1|PAYMENT|CREDIT": "summary-line exclusion / stop-words, not an income or direction classifier; Prime HQ AR-1b owner review 2026-11-28"
+ },
  "policy": "§5A; the expiry is a maximum remediation deadline, not permission to launch with active financial inaccuracies (owner 2026-11-26)",
  "entries": [
   "netlify/functions/_shared/importReadiness.ts|R1|CREDIT|REFUND",
@@ -14,6 +17,7 @@
   "netlify/functions/_shared/ocr_normalize.ts|R1|isIncomeDescription",
   "netlify/functions/_shared/ocr_normalize.ts|R1|isIncomeReport",
   "netlify/functions/_shared/tagDocumentFindings.ts|R4|transactions .limit(",
+  "netlify/functions/_shared/transactionMatch.ts|R1|PAYMENT|CREDIT",
   "netlify/functions/_shared/txSearchCore.ts|R4|transactions .limit(",
   "netlify/functions/admin-data.ts|R4|transactions .limit(",
   "netlify/functions/apply-category-rules.ts|R4|transactions .limit(",
@@ -37,8 +41,6 @@
   "netlify/functions/normalize-transactions.ts|R1|isCreditCardStatement",
   "netlify/functions/normalize-transactions.ts|R1|isExpenseType",
   "netlify/functions/prime-summary.ts|R4|transactions .limit(",
-  "netlify/functions/process-spreadsheet.ts|R1|isIncome",
-  "netlify/functions/process-spreadsheet.ts|R2|reduce(amount)",
   "netlify/functions/tag-action.ts|R4|transactions .limit(",
   "netlify/functions/tag-background-sweep.ts|R2|total",
   "netlify/functions/tag-categorize-committed.ts|R4|transactions .limit(",

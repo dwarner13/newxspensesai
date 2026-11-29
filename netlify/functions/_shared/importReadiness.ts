@@ -10,7 +10,7 @@ import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from '
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
 import { readFlag } from '../../../src/shared/env-flags';
-import { transactionMatchHolds, type MatchableRow } from './transactionMatch.js';
+import { rowMatchKey, transactionMatchHolds, unmatchedCurrentRows, type MatchableRow } from './transactionMatch.js';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -291,7 +291,7 @@ export function rowsFingerprint(rows: readonly StagedRow[]): string {
 export type ReadinessState = 'ready' | 'limited' | 'held';
 export type ImportReadiness = {
   state: ReadinessState;
-  verification: 'independent' | 'same_source' | 'limited' | 'failed' | null;
+  verification: 'independent' | 'same_source' | 'limited' | 'customer_attested' | 'failed' | null;
   /** The hold code ('pages_not_read', 'currency_not_supported', 'reconciliation_failed', 'no_statement_totals', 'rows_outside_period', …) or 'reconciled'. */
   reason: string;
   evidence: {
@@ -381,6 +381,34 @@ export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; 
   return { e3: input.coverageComplete, e1, e2, e4, sufficient };
 }
 
+/**
+ * E5 decisions (AI Architecture HQ, required before the Q3 flag): the server's SIGNED record of each accepted /
+ * kept suggestion { suggestionId, decision, beforeKey, afterKey }. The gate counts a row as a customer
+ * correction from the statement text ONLY when its CURRENT key equals an accepted afterKey (as a multiset);
+ * the correctedFrom marker in the staged row is a display label only (the browser may be able to write it).
+ */
+export type RereadDecision = { suggestionId: string; decision: 'accept' | 'keep'; beforeKey: string | null; afterKey: string | null; at: string };
+export type RereadDecisionRecord = { entries: RereadDecision[]; sig: string };
+const DECISIONS_CONTEXT = 'xspensesai/reread-decisions/v1';
+function decisionsKey(): Buffer | null {
+  const secret = process.env.INTERNAL_JOB_SIGNING_SECRET;
+  if (!secret || secret.length < 32) return null;
+  return createHmac('sha256', secret).update(DECISIONS_CONTEXT).digest();
+}
+const decisionsPayload = (importId: string, userId: string, entries: RereadDecision[]) => stable({ i: importId, u: userId, e: entries });
+export function signRereadDecisions(importId: string, userId: string, entries: RereadDecision[]): RereadDecisionRecord | null {
+  const key = decisionsKey();
+  if (!key) return null;
+  return { entries, sig: hmacHex(key, decisionsPayload(importId, userId, entries)) };
+}
+/** The entries of a VALID record for this import and customer; [] when missing, forged or edited. */
+export function verifiedRereadDecisions(record: unknown, importId: string, userId: string): RereadDecision[] {
+  const key = decisionsKey();
+  const r = record as Partial<RereadDecisionRecord> | null | undefined;
+  if (!key || !r || !Array.isArray(r.entries) || typeof r.sig !== 'string') return [];
+  return eqHex(r.sig, hmacHex(key, decisionsPayload(importId, userId, r.entries as RereadDecision[]))) ? (r.entries as RereadDecision[]) : [];
+}
+
 /** A sorted set of confirmation codes (unique, strings only). */
 export function confirmationSet(list: unknown): string[] {
   if (!Array.isArray(list)) return [];
@@ -428,6 +456,8 @@ export function evaluateReadinessFromInputs(input: {
   const textChannel = (input.extractedData as { docSeal?: { textChannel?: unknown } } | null | undefined)?.docSeal?.textChannel ?? null;
   let e4Status: 'pass' | 'fail' | 'unavailable' | 'missing' | null = null;
   let unavailableLimited = false;
+  let correctionsLimited = false;
+  let spreadsheetAttested: string[] | null = null;
   const currency = seal !== 'ok' || coverage ? null : currencyHold(cur);
   const readIncomplete = input.stagedFetch ? !(input.stagedFetch.complete && !input.stagedFetch.truncated) : false;
   if (seal !== 'ok') {
@@ -444,6 +474,19 @@ export function evaluateReadinessFromInputs(input: {
     state = 'held'; reason = currency.reason; held = { code: currency.reason, details: { message: currency.message } };
   } else if (input.stagedRows.length === 0) {
     state = 'held'; reason = 'no_staged_rows'; held = { code: 'no_staged_rows', details: null };
+  } else if (sbd.spreadsheetEvidence && (sbd.spreadsheetEvidence as { kind?: unknown }).kind === 'spreadsheet') {
+    // Section 9 / joint review 9.9: a spreadsheet is never verified. Its own structural rules decide; when they all
+    // pass it is LIMITED, verification 'customer_attested', approvable only with the server's confirmations.
+    const se = sbd.spreadsheetEvidence as { holds?: unknown; requiredConfirmations?: unknown; counts?: unknown };
+    const holds = Array.isArray(se.holds) ? (se.holds as unknown[]).filter((x): x is string => typeof x === 'string') : ['spreadsheet_evidence_invalid'];
+    verification = 'customer_attested';
+    decidedBy = 'spreadsheet_rules';
+    if (holds.length) {
+      state = 'held'; reason = holds[0]; held = { code: holds[0], details: { holds, counts: se.counts ?? null } };
+    } else {
+      state = 'limited'; reason = 'customer_confirmation_required'; held = { code: 'customer_confirmation_required', details: { counts: se.counts ?? null } };
+      spreadsheetAttested = confirmationSet(se.requiredConfirmations);
+    }
   } else {
     const gate = reconciliationGateDecision(input.sbd, input.stagedRows.map(gateRowOf), input.importId);
     verification = gate.verification ?? null;
@@ -464,7 +507,33 @@ export function evaluateReadinessFromInputs(input: {
     // transaction evidence never counts as a pass (held as well).
     if (state === 'ready') {
       e4Status = textIndependent ? transactionMatchHolds(sbd.transactionMatch, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable';
-      if (e4Status === 'fail') { state = 'held'; held = { code: 'rows_not_found_in_statement_text', details: null }; }
+      if (e4Status === 'fail') {
+        // E5 (plan 10.7-10.8): rows the CUSTOMER corrected / added from the statement text have one reading only
+        // (text_only). They are never 'matched'. When they are the only unmatched rows → held
+        // rows_corrected_from_text (joint default), or LIMITED only if the owner turns the Q3 variant on.
+        const current = input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow);
+        const unmatchedIdx = unmatchedCurrentRows(sbd.transactionMatch, current);
+        // Only the SIGNED decisions count (Arch): each unmatched row's CURRENT key must be an accepted afterKey.
+        const pool = new Map<string, number>();
+        for (const d of verifiedRereadDecisions(sbd.rereadDecisions, input.importId, input.userId)) {
+          if (d.decision === 'accept' && d.afterKey) pool.set(d.afterKey, (pool.get(d.afterKey) || 0) + 1);
+        }
+        const onlyCorrections = unmatchedIdx.length > 0 && unmatchedIdx.every((i) => {
+          const k = rowMatchKey(current[i]);
+          const n = pool.get(k) || 0;
+          if (n === 0) return false;
+          pool.set(k, n - 1);
+          return true;
+        });
+        if (onlyCorrections && readFlag('IMPORT_TEXT_CORRECTIONS_LIMITED') && verification === 'independent' && textIndependent && Boolean(cov) && !coverage) {
+          state = 'limited'; reason = 'transactions_resolved_by_customer'; held = { code: 'transactions_resolved_by_customer', details: { corrected: unmatchedIdx.length } };
+          correctionsLimited = true;
+        } else if (onlyCorrections) {
+          state = 'held'; held = { code: 'rows_corrected_from_text', details: { corrected: unmatchedIdx.length } };
+        } else {
+          state = 'held'; held = { code: 'rows_not_found_in_statement_text', details: null };
+        }
+      }
       else if (e4Status === 'missing') { state = 'held'; held = { code: 'transaction_check_not_recorded', details: null }; }
       else if (e4Status === 'unavailable') {
         // Owner decision "INDEPENDENT EVIDENCE": LIMITED (never ready / verified) ONLY with independently
@@ -494,7 +563,15 @@ export function evaluateReadinessFromInputs(input: {
   const requiredConfirmations: string[] = [];
   let limitedEvidence: LimitedEvidence | null = null;
   if (state === 'limited') {
-    if (unavailableLimited) {
+    if (spreadsheetAttested) {
+      limitedApproval = 'customer_attested';
+      // transactions_reviewed is always required; never fewer than the rules asked for.
+      requiredConfirmations.push(...new Set(['transactions_reviewed', ...spreadsheetAttested]));
+    } else if (correctionsLimited) {
+      limitedApproval = 'limited';
+      requiredConfirmations.push('transactions_reviewed', 'corrections_confirmed');
+      if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed');
+    } else if (unavailableLimited) {
       limitedApproval = 'limited';
       requiredConfirmations.push('transactions_reviewed', 'limited_verification_confirmed');
       if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed');
@@ -518,6 +595,9 @@ export function evaluateReadinessFromInputs(input: {
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
     la: limitedApproval, rc: confirmationSet(requiredConfirmations), le: limitedEvidence, e4: e4Status, tc: textChannel,
+    // Arch HQ: a decision recorded after an approval voids it (only a VALID signed record counts).
+    rd: verifiedRereadDecisions(sbd.rereadDecisions, input.importId, input.userId).length
+      ? (sbd.rereadDecisions as { sig?: unknown }).sig ?? null : null,
     run: typeof docRunSig === 'string' ? docRunSig : null,
     cov: cov ?? null, cur: cur ?? null,
     t: sbd.statementTotals ?? null, s: sbd.printedTotalsSources ?? null, c: sbd.printedTotalsCheck ?? null,
@@ -724,6 +804,7 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
 export const EVIDENCE_SBD_KEYS = [
   'statementTotals', 'printedTotalsSources', 'printedTotalsCheck', 'reconciliationBasis', 'printedPeriodFromText',
   'statementCurrency', 'totalsProvenance', 'calculatedTotals', 'attestedBalances', 'flatTextTotals', 'transactionMatch',
+  'spreadsheetEvidence',
 ] as const;
 const EVIDENCE_CONTEXT = 'xspensesai/import-evidence/v1';
 
@@ -759,6 +840,8 @@ const docSealPayload = (documentId: string, userId: string, textHash: string, pa
  * independent of the AI row extractor (E1, E4, 'independent' totals). Any model transcription (the Claude PDF
  * fallback, OpenAI vision text, or text mixed from them) is never independent. Unknown → not independent.
  */
+// 'tesseract' is listed for a future server path; textChannelFor does not produce it today. ocrspace_ocr stays
+// EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
 export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'tesseract']);
 export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
   const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];

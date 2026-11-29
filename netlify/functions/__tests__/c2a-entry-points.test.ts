@@ -24,6 +24,10 @@ const DOC_A_REUSE = 'aaaaaaaa-0000-4000-8000-000000000002';
 const DOC_A_TAMPERED = 'aaaaaaaa-0000-4000-8000-000000000003';
 const DOC_B = 'bbbbbbbb-0000-4000-8000-000000000001';
 const DOC_ORPHAN = 'cccccccc-0000-4000-8000-000000000001';
+const DOC_SHEET = 'aaaaaaaa-0000-4000-8000-000000000004';
+const DOC_SHEET_FOREIGN = 'aaaaaaaa-0000-4000-8000-000000000005';
+/** Stored originals (storage path → bytes), as the bucket holds them. */
+let storedFiles: Record<string, Buffer> = {};
 const SECRET_OCR = 'VICTIM-OCR-RESULT-DO-NOT-LEAK';
 
 let db: Record<string, Row[]> = {};
@@ -45,6 +49,8 @@ function seed() {
       { id: DOC_A_TAMPERED, user_id: USER_A, status: 'uploading', storage_path: `${USER_B}/${DOC_B}/b.csv`, original_name: 'evil.csv', mime_type: 'text/csv', upload_hash: uploadHash(USER_A, 'evil.csv', 10, 'text/csv', 1), created_at: '2026-10-03' },
       { id: DOC_B, user_id: USER_B, status: 'ready', ocr_status: 'ready', storage_path: `${USER_B}/${DOC_B}/b.csv`, extracted_data: { secret: SECRET_OCR }, upload_hash: uploadHash(USER_A, 'victim.csv', 10, 'text/csv', 1), created_at: '2026-10-01' },
       { id: DOC_ORPHAN, user_id: null, status: 'ready', storage_path: 'orphan/x.csv', created_at: '2026-10-01' },
+      { id: DOC_SHEET, user_id: USER_A, status: 'uploading', storage_path: `${USER_A}/${DOC_SHEET}/expenses.csv`, original_name: 'expenses.csv', mime_type: 'text/csv', created_at: new Date().toISOString() },
+      { id: DOC_SHEET_FOREIGN, user_id: USER_A, status: 'uploading', storage_path: `${USER_B}/${DOC_B}/b.csv`, original_name: 'evil.csv', mime_type: 'text/csv', created_at: new Date().toISOString() },
     ],
     ocr_jobs: [
       { id: 'job-a', user_id: USER_A, document_id: DOC_A, status: 'running', normalized_json: { debug: { progress: 40 } }, updated_at: new Date().toISOString() },
@@ -101,6 +107,7 @@ const fakeClient = {
     from: () => ({
       createSignedUploadUrl: async (p: string) => { signedPaths.push(p); return { data: { signedUrl: `https://storage.test/signed/${encodeURIComponent(p)}` }, error: null }; },
       list: async () => ({ data: [], error: null }),
+      download: async (p: string) => (storedFiles[p] ? { data: new Blob([storedFiles[p]]), error: null } : { data: null, error: { message: 'not found' } }),
     }),
   },
 };
@@ -273,14 +280,17 @@ describe('ocr-job-status', () => {
 });
 
 // ── process-spreadsheet ──────────────────────────────────────────────────────
+// Joint review 9.9 (binding): C1 the server reads the STORED original (owned path); body bytes are refused.
 describe('process-spreadsheet', () => {
-  const body = { file_base64: CSV_B64, filename: 'expenses.csv' };
+  const body = { document_id: DOC_SHEET };
+  const CSV = 'Date,Description,Amount\n2026-10-01,Coffee,-4.50\n2026-10-02,Refund,12.00\n';
+  beforeEach(() => { storedFiles = { [`${USER_A}/${DOC_SHEET}/expenses.csv`]: Buffer.from(CSV) }; });
   const nothingHappened = () => {
     expect(paid.anthropic).not.toHaveBeenCalled();
     expect(writes()).toHaveLength(0);
   };
 
-  it('the old x-user-id-only call → 401 before parsing or any paid AI call', async () => {
+  it('the old x-user-id-only call → 401 before reading or any paid AI call', async () => {
     const r = await invoke(sheet.handler, { 'x-user-id': USER_B }, body);
     expect(r.statusCode).toBe(401);
     nothingHappened();
@@ -301,27 +311,73 @@ describe('process-spreadsheet', () => {
     ["another user's document_id", DOC_B],
     ['an ownerless document_id', DOC_ORPHAN],
   ])('%s → 403 before any paid AI call or write', async (_l, documentId) => {
-    const r = await invoke(sheet.handler, bearer(TOKEN_A), { ...body, document_id: documentId });
+    const r = await invoke(sheet.handler, bearer(TOKEN_A), { document_id: documentId });
     expect(r.statusCode).toBe(403);
     nothingHappened();
   });
 
-  it('authorized processing classifies once and stages records owned only by the verified user', async () => {
-    const r = await invoke(sheet.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, { ...body, document_id: DOC_A });
-    expect(r.statusCode).toBe(200);
-    expect(r.json.success).toBe(true);
-    expect(paid.anthropic).toHaveBeenCalledTimes(1);
-    expect(db.imports).toHaveLength(1);
-    expect(db.imports[0]).toMatchObject({ user_id: USER_A, document_id: DOC_A, status: 'parsed' });
-    expect(db.transactions_staging.length).toBe(2);
-    expect(db.transactions_staging.every((s) => s.user_id === USER_A && s.import_id === db.imports[0].id)).toBe(true);
+  it('C1: request-body bytes (file_base64) are refused, never parsed or sealed', async () => {
+    const r = await invoke(sheet.handler, bearer(TOKEN_A), { file_base64: CSV_B64, filename: 'expenses.csv', document_id: DOC_SHEET });
+    expect(r.statusCode).toBe(400);
+    expect(r.json.error).toBe('stored_original_required');
+    nothingHappened();
   });
 
-  it('errors do not echo internal details', async () => {
+  it('C1: a storage path outside the customer\'s folder → refused before any storage read; a missing original → 404', async () => {
+    expect((await invoke(sheet.handler, bearer(TOKEN_A), { document_id: DOC_SHEET_FOREIGN })).json.error).toBe('storage_path_not_owned');
+    storedFiles = {};
+    expect((await invoke(sheet.handler, bearer(TOKEN_A), body)).json.error).toBe('original_missing');
+    nothingHappened();
+  });
+
+  it('vocabulary headers: NO model call; the stored file is staged for the verified user only; nothing approved or committed', async () => {
+    const r = await invoke(sheet.handler, { ...bearer(TOKEN_A), 'x-user-id': USER_A }, body);
+    expect(r.statusCode).toBe(200);
+    expect(r.json.success).toBe(true);
+    expect(paid.anthropic).not.toHaveBeenCalled();
+    expect(db.imports).toHaveLength(1);
+    expect(db.imports[0]).toMatchObject({ user_id: USER_A, document_id: DOC_SHEET, status: 'parsed' });
+    expect(db.imports[0].statement_breakdown_json.spreadsheetEvidence).toMatchObject({ kind: 'spreadsheet', mapping: { method: 'vocabulary' } });
+    expect(db.transactions_staging.length).toBe(2);
+    expect(db.transactions_staging.every((s) => s.user_id === USER_A && s.import_id === db.imports[0].id)).toBe(true);
+    expect(db.imports[0].approved_at).toBeUndefined();
+    // Idempotent: the same document again → the same import.
+    const again = await invoke(sheet.handler, bearer(TOKEN_A), body);
+    expect(again.json).toMatchObject({ import_id: db.imports[0].id, reused: true });
+    expect(db.imports).toHaveLength(1);
+  });
+
+  it('headers outside the vocabulary: ONE model call with MASKED samples (no descriptions), mapping_confirmed required', async () => {
+    storedFiles = { [`${USER_A}/${DOC_SHEET}/expenses.csv`]: Buffer.from('Date,Description,Amount\n'.replace('Description', 'What').replace('Amount', 'How much') + '2026-10-01,Secret Coffee Shop,-4.50\n2026-10-02,Secret Refund,12.00\n') };
+    paid.anthropic.mockResolvedValueOnce({ content: [{ type: 'text', text: JSON.stringify({ document_type: 'bank_statement', issuer: 'Custom', currency: 'CAD', column_map: { date: 'Date', amount: 'How much', description: 'What' }, confidence: 90, notes: '' }) }] } as never);
+    const r = await invoke(sheet.handler, bearer(TOKEN_A), body);
+    expect(r.statusCode).toBe(200);
+    expect(paid.anthropic).toHaveBeenCalledTimes(1);
+    const prompt = JSON.stringify(paid.anthropic.mock.calls[0]);
+    expect(prompt).not.toMatch(/Secret Coffee|Secret Refund/);
+    expect(prompt).toMatch(/2026-10-01/);
+    expect(db.imports[0].statement_breakdown_json.spreadsheetEvidence.requiredConfirmations).toContain('mapping_confirmed');
+  });
+
+  it('a failing model call fails closed (sheet_unparsed hold) and never echoes internal details', async () => {
+    storedFiles = { [`${USER_A}/${DOC_SHEET}/expenses.csv`]: Buffer.from('When,What,How much\n2026-10-01,Coffee,-4.50\n') };
     paid.anthropic.mockRejectedValueOnce(new Error('anthropic 401 sk-leaked-detail'));
     const r = await invoke(sheet.handler, bearer(TOKEN_A), body);
-    expect(r.statusCode).toBe(500);
     expect(r.body).not.toContain('sk-leaked-detail');
+    expect(r.json.holds).toContain('sheet_unparsed');
+  });
+
+  it('C4: every sheet of a workbook is counted; an unmappable data sheet → sheet_unparsed', async () => {
+    const XLSX = await import('xlsx');
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Date', 'Description', 'Amount'], ['2026-10-01', 'Coffee', -4.5], ['2026-10-02', 'Refund', 12]]), 'Chequing');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Notes', 'Owner'], ['text', 'more']]), 'Notes');
+    storedFiles = { [`${USER_A}/${DOC_SHEET}/expenses.csv`]: Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })) };
+    db.user_documents.find((d) => d.id === DOC_SHEET)!.original_name = 'book.xlsx';
+    paid.anthropic.mockResolvedValueOnce({ content: [{ type: 'text', text: JSON.stringify({ document_type: 'unknown', issuer: '', currency: 'CAD', column_map: {}, confidence: 10, notes: '' }) }] } as never);
+    const r = await invoke(sheet.handler, bearer(TOKEN_A), body);
+    expect(r.json.sheet_names).toEqual(['Chequing', 'Notes']);
+    expect(r.json.holds).toContain('sheet_unparsed');
   });
 });
 

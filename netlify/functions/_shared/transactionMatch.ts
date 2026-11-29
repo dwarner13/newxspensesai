@@ -41,9 +41,33 @@ export type TransactionMatchEvidence = {
    */
   status: 'pass' | 'fail' | 'unavailable';
   unavailableReason: 'rows_from_text' | 'no_candidate_lines' | 'no_rows' | null;
+  /** E5 Tier A (plan 10, 10.7, 10.8): suggestions from the independent text when E4 fails; never applied here. */
+  suggestions?: RereadSuggestion[];
 };
 
+/**
+ * E5 Tier A suggestion (free, deterministic, from the independent statement text only):
+ *   - 'correction': a disputed row whose date + description are on exactly ONE unclaimed line with another amount
+ *     or direction (the line's direction must itself be proven: marker / running balance / convention);
+ *   - 'missing_row': an unclaimed transaction line that no row claims and no disputed row could be.
+ * Never from labelled balance / total / interest / summary lines (Arch A2). Ambiguity → no suggestion.
+ * Accepting one is a customer resolution (text_only): it never makes a row 'matched' (Prime / Arch, plan 10.7-10.8).
+ */
+export type RereadSuggestion = {
+  id: string;
+  kind: 'correction' | 'missing_row';
+  /** The current row this corrects (rowMatchKey), or null for a missing row. */
+  rowKey: string | null;
+  date: string;
+  description: string;
+  amount: number;
+  type: 'Purchase' | 'Credit' | 'Payment';
+};
+const MAX_SUGGESTIONS = 20;
+const NON_TRANSACTION_LINE = /\b(BALANCE|TOTAL|SUBTOTAL|INTEREST\s+(CHARGED|RATE|PAID\s+TO\s+DATE)|MINIMUM\s+PAYMENT|CREDIT\s+LIMIT|AVAILABLE\s+CREDIT|PAYMENT\s+DUE|STATEMENT\s+PERIOD|SUMMARY)\b/i;
+
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MONTH_WORDS = new Set(['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'SEPT', 'OCT', 'NOV', 'DEC', 'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY']);
 const STOP = new Set(['THE', 'AND', 'FOR', 'INC', 'LTD', 'LLC', 'CORP', 'CO', 'CAN', 'CDN', 'CANADA', 'POS', 'PURCHASE', 'PAYMENT', 'DEBIT', 'CREDIT', 'TRANSACTION', 'WWW', 'COM', 'ONLINE']);
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -81,13 +105,20 @@ export function rowMatchKey(r: MatchableRow): string {
 }
 
 type Marker = 'neg' | 'cr' | 'dr' | null;
-type SourceLine = { index: number; dates: Set<string>; amounts: Array<{ cents: number; marker: Marker }>; text: string; next: string };
+type SourceLine = {
+  index: number; dates: Set<string>; amounts: Array<{ cents: number; marker: Marker }>; text: string;
+  /** Adjacent PURE description lines (no amount, no date): '' otherwise. Never another row's line. */
+  next: string; prev: string; dateInherited: boolean; ownWords: number;
+  /** Direction proven by the running balance: the transaction amount (cents) the balance moved by, and which way. */
+  balanceMove: { cents: number; up: boolean } | null;
+};
 
 const AMOUNT_RE = /(\()?(-)?\$?\s?(\d{1,3}(?:,\d{3})*|\d+)\.(\d{2})(\))?(?:\s?(CR|DR)\b)?(-)?/gi;
 function lineDates(line: string): Set<string> {
   const out = new Set<string>();
-  for (const m of line.matchAll(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g)) out.add(`${Number(m[2])}-${Number(m[3])}`);
-  for (const m of line.matchAll(/\b(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?\b/g)) {
+  // Digit boundaries, not word boundaries: PDF text is often glued ('2031-05-03PAYROLL').
+  for (const m of line.matchAll(/(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/g)) out.add(`${Number(m[2])}-${Number(m[3])}`);
+  for (const m of line.matchAll(/(?<![\d,.])(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?(?![\d,]|\.\d)/g)) {
     const a = Number(m[1]); const b = Number(m[2]);
     if (a >= 1 && a <= 12 && b >= 1 && b <= 31) out.add(`${a}-${b}`);
     if (b >= 1 && b <= 12 && a >= 1 && a <= 31) out.add(`${b}-${a}`);
@@ -108,10 +139,58 @@ function lineAmounts(line: string): Array<{ cents: number; marker: Marker }> {
   return out;
 }
 
+/**
+ * Candidate source lines: a line with an amount AND a date. Real layouts handled (owner: avoid unnecessary holds):
+ *   - a description wrapped onto the NEXT line, or printed on the line BEFORE the amount line (some OCR orders);
+ *   - date-grouped layouts: a date-only header line followed by amount lines without their own date (the amount
+ *     lines inherit that header's date until the next header or a line with its own date).
+ * Each source line is still ONE row of the statement; nothing is merged across rows.
+ */
 export function sourceLines(text: string): SourceLine[] {
   const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return lines.map((l, i) => ({ index: i, dates: lineDates(l), amounts: lineAmounts(l), text: l.toUpperCase(), next: (lines[i + 1] || '').toUpperCase() }))
-    .filter((s) => s.dates.size > 0 && s.amounts.length > 0);
+  const meta = lines.map((l) => ({ dates: lineDates(l), amounts: lineAmounts(l) }));
+  const pureDesc = (j: number) => j >= 0 && j < lines.length && meta[j].amounts.length === 0 && meta[j].dates.size === 0 && words(lines[j]).length > 0;
+  const out: SourceLine[] = [];
+  let header: Set<string> | null = null;
+  lines.forEach((l, i) => {
+    const { dates, amounts } = meta[i];
+    if (dates.size > 0 && amounts.length === 0) { header = dates; return; } // a date header (or a dated text line)
+    const own = words(l).filter((w) => !MONTH_WORDS.has(w)).length;
+    let dateInherited = false;
+    let useDates = dates;
+    // Only a line that carries its own description inherits a header date (a bare amount line never does:
+    // column-wise OCR output is not a row layout).
+    if (dates.size === 0 && amounts.length > 0 && header && own > 0) { useDates = header; dateInherited = true; }
+    if (dates.size > 0) header = null;
+    if (useDates.size > 0 && amounts.length > 0) {
+      out.push({
+        index: i, dates: useDates, amounts, text: l.toUpperCase(), ownWords: own, dateInherited,
+        next: pureDesc(i + 1) ? lines[i + 1].toUpperCase() : '', prev: pureDesc(i - 1) ? lines[i - 1].toUpperCase() : '',
+        balanceMove: null,
+      });
+    }
+  });
+  // Running-balance continuity as direction evidence: on a line with two or more amounts the last is the balance;
+  // when it moved from the previous balance (the previous row's, or a labelled opening / forward balance) by
+  // exactly one of the line's transaction amounts, that amount's direction is proven by the statement itself.
+  const OPENING = /BALANCE\s*FORWARD|OPENING\s*BALANCE|PREVIOUS\s*BALANCE|BALANCE\s*BROUGHT|STARTING\s*BALANCE/i;
+  const signed = (a: { cents: number; marker: Marker }) => (a.marker === 'neg' ? -a.cents : a.cents);
+  let lastBalance: number | null = null;
+  const byIndex = new Map(out.map((o) => [o.index, o]));
+  lines.forEach((l, i) => {
+    const { amounts } = meta[i];
+    if (amounts.length === 1 && OPENING.test(l)) { lastBalance = signed(amounts[0]); return; }
+    const cand = byIndex.get(i);
+    if (!cand || amounts.length < 2) return;
+    const bal = signed(amounts[amounts.length - 1]);
+    if (lastBalance !== null) {
+      const delta = bal - lastBalance;
+      const tx = amounts.slice(0, -1).find((a) => a.cents === Math.abs(delta) && delta !== 0);
+      if (tx) cand.balanceMove = { cents: tx.cents, up: delta > 0 };
+    }
+    lastBalance = bal;
+  });
+  return out;
 }
 
 /** Direction evidence for one amount on one line: 'in' | 'out' | null (not printed). */
@@ -139,11 +218,26 @@ export function matchTransactions(input: {
   const rows = input.rows.map(rowParts);
 
   // The layout's marker convention: when every MARKED amount on candidate lines points one way, an unmarked
-  // amount on such a statement is the other direction (e.g. only credits carry "CR").
+  // amount on such a statement is the other direction (e.g. only credits carry "CR"). Arch HQ: inferred only from
+  // transaction-amount positions; on a line with two or more amounts the last one is the running balance
+  // (e.g. a "1,234.56 CR" balance on a deposit layout must not decide the convention).
   const markedDirs = new Set<string>();
-  for (const l of lines) for (const a of l.amounts) { const d = markerDirection(a.marker, input.accountClass); if (d) markedDirs.add(d); }
+  for (const l of lines) {
+    const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
+    for (const a of txAmounts) { const d = markerDirection(a.marker, input.accountClass); if (d) markedDirs.add(d); }
+  }
   const unmarkedMeans: 'in' | 'out' | null = markedDirs.size === 1 ? ([...markedDirs][0] === 'in' ? 'out' : 'in') : null;
 
+  // Where a description lives when the amount line carries none of its own (decided ONCE per statement, so a
+  // neighbouring row's description can never be borrowed): above, below, or — when ambiguous — nowhere else.
+  const bare = lines.filter((l) => l.ownWords === 0);
+  const descSide: 'above' | 'below' | 'none' = bare.length === 0 ? 'none'
+    : bare.every((l) => l.prev) && !bare.every((l) => l.next) ? 'above'
+      : bare.every((l) => l.next) && !bare.every((l) => l.prev) ? 'below'
+        : 'none';
+  const hayFor = (l: SourceLine) => (l.ownWords === 0
+    ? (descSide === 'above' ? l.prev : descSide === 'below' ? l.next : '')
+    : `${l.text} ${l.next}`); // own description, plus a continuation wrapped onto the next pure description line
   // Candidate edges: row i ↔ line j when date, amount and description agree; direction graded.
   type Edge = { line: number; direction: 'confirmed' | 'unconfirmed' };
   const edges: Edge[][] = rows.map((r) => {
@@ -155,9 +249,14 @@ export function matchTransactions(input: {
       if (!l.dates.has(r.md)) continue;
       const amt = l.amounts.find((a) => a.cents === r.cents);
       if (!amt) continue;
-      const hay = `${l.text} ${l.next}`;
+      const hay = hayFor(l);
       if (r.sig.length === 0 || r.sig.filter((w) => hay.includes(w)).length < need) continue;
-      const printed = markerDirection(amt.marker, input.accountClass) ?? (amt.marker === null ? unmarkedMeans : null);
+      // Direction evidence, strongest first: an explicit marker on the amount; the running balance moving by exactly
+      // this amount (deposit: up = in; owed: up = a charge, out); the layout's single-marker convention.
+      const byBalance = l.balanceMove && l.balanceMove.cents === amt.cents
+        ? (input.accountClass === 'owed' ? (l.balanceMove.up ? 'out' : 'in') : (l.balanceMove.up ? 'in' : 'out'))
+        : null;
+      const printed = markerDirection(amt.marker, input.accountClass) ?? byBalance ?? (amt.marker === null ? unmarkedMeans : null);
       if (printed && printed !== r.dir) continue; // the line says the other direction: not this row
       out.push({ line: j, direction: printed ? 'confirmed' : 'unconfirmed' });
     }
@@ -188,11 +287,72 @@ export function matchTransactions(input: {
     if (e.direction === 'confirmed') { matched += 1; matchedKeys.push(rowMatchKey(input.rows[i])); } else directionUnconfirmed += 1;
   });
   const unmatched = rows.length - matched - directionUnconfirmed;
+  const pass = matched === rows.length;
+
+  // E5 Tier A: only when E4 failed; from unclaimed independent lines; one unambiguous candidate per suggestion.
+  const suggestions: RereadSuggestion[] = [];
+  if (!pass) {
+    const claimed = new Set<number>();
+    rows.forEach((_, i) => { if (rowLine[i] !== -1 && edges[i].find((x) => x.line === rowLine[i])?.direction === 'confirmed') claimed.add(rowLine[i]); });
+    const lineDirection = (l: SourceLine, a: { cents: number; marker: Marker }): 'in' | 'out' | null => {
+      const byBalance = l.balanceMove && l.balanceMove.cents === a.cents ? (input.accountClass === 'owed' ? (l.balanceMove.up ? 'out' : 'in') : (l.balanceMove.up ? 'in' : 'out')) : null;
+      return markerDirection(a.marker, input.accountClass) ?? byBalance ?? (a.marker === null ? unmarkedMeans : null);
+    };
+    const usable = lines.map((l, j) => ({ l, j })).filter(({ l, j }) => !claimed.has(j) && !NON_TRANSACTION_LINE.test(l.text));
+    const typeFor = (dir: 'in' | 'out'): RereadSuggestion['type'] => (dir === 'out' ? 'Purchase' : input.accountClass === 'owed' ? 'Payment' : 'Credit');
+    const yearOf = (iso: unknown) => /^(\d{4})-/.exec(String(iso ?? ''))?.[1] ?? null;
+    const usedLines = new Set<number>();
+    rows.forEach((r, i) => {
+      const confirmed = rowLine[i] !== -1 && edges[i].find((x) => x.line === rowLine[i])?.direction === 'confirmed';
+      if (confirmed || !r.md || r.sig.length === 0) return;
+      const need = Math.max(1, Math.ceil(r.sig.length / 2));
+      const cands = usable.filter(({ l }) => l.dates.has(r.md!) && r.sig.filter((w) => hayFor(l).includes(w)).length >= need);
+      if (cands.length !== 1) return; // ambiguous or none → no suggestion
+      const { l, j } = cands[0];
+      const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
+      if (txAmounts.length !== 1) return;
+      const dir = lineDirection(l, txAmounts[0]);
+      if (!dir) return;
+      const amount = (dir === 'out' ? -1 : 1) * txAmounts[0].cents / 100;
+      const date = String(input.rows[i].date ?? '');
+      const description = String(input.rows[i].merchant ?? input.rows[i].description ?? '');
+      usedLines.add(j);
+      suggestions.push({ id: '', kind: 'correction', rowKey: rowMatchKey(input.rows[i]), date, description, amount, type: typeFor(dir) });
+    });
+    const year = yearOf(input.rows.find((r) => yearOf(r.date))?.date);
+    for (const { l, j } of usable) {
+      if (usedLines.has(j) || !year || l.ownWords === 0) continue;
+      const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
+      if (txAmounts.length !== 1 || l.dates.size !== 1) continue;
+      const dir = lineDirection(l, txAmounts[0]);
+      if (!dir) continue;
+      const [m, d] = [...l.dates][0].split('-').map(Number);
+      const description = l.text.replace(AMOUNT_RE, ' ').replace(/(?<!\d)\d{4}-\d{1,2}-\d{1,2}(?!\d)|(?<![\d,.])\d{1,2}[/.]\d{1,2}(?:[/.]\d{2,4})?/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (!description) continue;
+      suggestions.push({ id: '', kind: 'missing_row', rowKey: null, date: `${year}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`, description, amount: (dir === 'out' ? -1 : 1) * txAmounts[0].cents / 100, type: typeFor(dir) });
+    }
+  }
+  const sealedSuggestions = suggestions.slice(0, MAX_SUGGESTIONS).map((x) => ({ ...x, id: sha(`${TRANSACTION_MATCH_VERSION}|${x.kind}|${x.rowKey}|${x.date}|${x.description}|${x.amount}|${x.type}`).slice(0, 32) }));
   return {
     version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource,
-    rows: rows.length, matched, directionUnconfirmed, unmatched, matchedKeys: matchedKeys.sort(), pass: matched === rows.length,
-    status: matched === rows.length ? 'pass' : 'fail', unavailableReason: null,
+    rows: rows.length, matched, directionUnconfirmed, unmatched, matchedKeys: matchedKeys.sort(), pass,
+    status: pass ? 'pass' : 'fail', unavailableReason: null,
+    ...(sealedSuggestions.length ? { suggestions: sealedSuggestions } : {}),
   };
+}
+
+/** Which CURRENT rows are not covered by the matched multiset (for the gate's text_only decision). */
+export function unmatchedCurrentRows(evidence: unknown, currentRows: readonly MatchableRow[]): number[] {
+  const e = evidence as Partial<TransactionMatchEvidence> | null | undefined;
+  const pool = new Map<string, number>();
+  for (const k of (Array.isArray(e?.matchedKeys) ? e!.matchedKeys : [])) pool.set(k, (pool.get(k) || 0) + 1);
+  const out: number[] = [];
+  currentRows.forEach((r, i) => {
+    const k = rowMatchKey(r);
+    const n = pool.get(k) || 0;
+    if (n === 0) out.push(i); else pool.set(k, n - 1);
+  });
+  return out;
 }
 
 /**

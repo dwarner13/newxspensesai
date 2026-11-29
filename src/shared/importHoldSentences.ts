@@ -101,6 +101,27 @@ export function holdSentence(
       return make(code, "The totals match your statement's printed totals, but Byte couldn't check the individual transactions against independent statement evidence. Please look over the transactions before adding them; this is limited verification.", 'none');
     case 'transaction_check_not_recorded':
       return make(code, `Byte couldn't finish checking the transactions against independent statement evidence, ${HELD}`, 'upload_again');
+    case 'rows_corrected_from_text': {
+      const k = Number((d as { corrected?: unknown }).corrected) || 0;
+      return make(code, `You changed ${k === 1 ? '1 transaction' : `${k} transactions`} from the statement text. Byte needs to confirm ${k === 1 ? 'it' : 'them'} with another reading before ${k === 1 ? "it's" : "they're"} added.`, 'none');
+    }
+    case 'transactions_resolved_by_customer':
+      return make(code, `Some transactions were corrected by you from the statement text, so this statement's checks are limited. Please look over the transactions before adding them.`, 'none');
+    // Spreadsheets (section 9 / joint review 9.9): never "verified"; the customer confirms.
+    case 'customer_confirmation_required':
+      return make(code, "Byte couldn't check this file against a statement, so please look over the transactions before adding them.", 'none');
+    case 'sheet_unparsed':
+      return make(code, `Byte couldn't tell which columns hold the dates, descriptions and amounts on every sheet of this file, ${HELD}`, 'upload_again');
+    case 'rows_unparsed':
+      return make(code, `Some rows of this file couldn't be read, ${HELD}`, 'upload_again');
+    case 'invalid_rows':
+      return make(code, `Some rows of this file have a date, amount or description Byte couldn't use, ${HELD}`, 'upload_again');
+    case 'direction_unconfirmed':
+      return make(code, `This file doesn't show which amounts are money in and which are money out, ${HELD}`, 'upload_again');
+    case 'file_totals_mismatch':
+      return make(code, `The total in this file doesn't match its rows, ${HELD}`, 'upload_again');
+    case 'currency_mixed':
+      return make(code, "This file has amounts in more than one currency, so it wasn't imported. Only Canadian-dollar amounts can be imported right now.", 'none');
     case 'no_staged_rows':
       return make(code, `No transactions were read from this statement, ${HELD}`, 'upload_again');
     default:
@@ -113,15 +134,9 @@ export const HOLD_CODES = [
   'pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals',
   'rows_outside_period', 'page_coverage_unavailable', 'evidence_unverified', 'read_incomplete', 'coverage_unsigned',
   'coverage_check_unavailable', 'approval_check_unavailable', 'approval_stale', 'not_approvable',
-  'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient', 'rows_not_found_in_statement_text', 'transaction_check_unavailable', 'transaction_check_not_recorded',
+  'customer_attested_balances', 'no_staged_rows', 'same_source_test_only', 'limited_evidence_insufficient', 'rows_not_found_in_statement_text', 'transaction_check_unavailable', 'transaction_check_not_recorded', 'rows_corrected_from_text', 'transactions_resolved_by_customer',
+  'customer_confirmation_required', 'sheet_unparsed', 'rows_unparsed', 'invalid_rows', 'direction_unconfirmed', 'file_totals_mismatch', 'currency_mixed',
 ] as const;
 
-/**
- * The checkbox label for each confirmation code the server can require (P4; one source for the card).
- * A code not listed here means the card offers no Approve.
- */
-export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
-  transactions_reviewed: "I've looked over these transactions",
-  currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
-  limited_verification_confirmed: "I understand Byte couldn't check the individual transactions against independent statement evidence",
-};
+// Confirmation checkbox labels are customer verification wording: they live in UI/UX Studio's
+// src/shared/verificationWording.ts (one source; Prime HQ), not here.

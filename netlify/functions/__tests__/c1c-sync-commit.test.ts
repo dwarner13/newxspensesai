@@ -1251,6 +1251,152 @@ describe('shared import approval: one signed customer approval per statement (ow
     });
   });
 
+  // E5 Tier A end to end (plan 10.7 / 10.8): accept by id only; text_only rows → held rows_corrected_from_text.
+  describe('E5: applying a re-read suggestion', () => {
+    const NL = String.fromCharCode(10);
+    const reread = () => import('../apply-reread-suggestion');
+    // Statement text shows 13.50 for s-a1 where the rows read 12.50 (a misread): E4 fails with one suggestion.
+    async function setMisread() {
+      const rows = db.transactions_staging.filter((r) => r.import_id === IMP_A).map((r) => r.data_json);
+      const text = ['2026-10-01 MERCHANT S-A1 13.50', '2026-10-01 MERCHANT S-A2 300.00 CR'].join(NL);
+      const tm = tmLib.matchTransactions({ rows, statementText: text, rowsSource: 'claude_vision', accountClass: 'deposit' });
+      // The statement's own printed totals are the true ones (13.50 deducted); the rows misread 12.50.
+      const sbdTotals = { statementTotals: { totalDeducted: 13.5, totalAdded: 300, source: 'claude_vision' }, printedTotalsSources: { ocr_text: { totalDeducted: 13.5, totalAdded: 300, source: 'universal_text_reader' } }, printedTotalsCheck: { rowsSource: 'claude_vision' } };
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = { ...sbdTotals, transactionMatch: tm };
+      await sealAsServer(IMP_A);
+      return tm;
+    }
+    const call = async (b: Record<string, unknown>, h: Record<string, string> = userA) => invoke((await reread()).handler, h, b);
+
+    it('accept by id → the sealed value is applied with a text_only marker; held rows_corrected_from_text (never matched, never approvable)', async () => {
+      const tm = await setMisread();
+      const before = await current();
+      expect(before.state).toBe('held'); // the misread row fails the printed totals first
+      expect(before.evidence.held?.code).toBe('reconciliation_failed');
+      const sug = tm.suggestions![0];
+      const r = await call({ importId: IMP_A, suggestionId: sug.id, decision: 'accept', evaluationId: before.evaluationId, amount: -999 }); // a body amount is ignored
+      expect(r.statusCode).toBe(200);
+      const row = db.transactions_staging.find((x) => x.id === 's-a1')!;
+      expect(row.data_json).toMatchObject({ amount: -13.5, secondReadingAgreed: false, acceptedBy: USER_A, correctedFrom: { suggestionId: sug.id, source: 'statement_text' } });
+      const after = await current();
+      expect(after).toMatchObject({ state: 'held', approvable: false });
+      expect(after.evidence.held).toMatchObject({ code: 'rows_corrected_from_text', details: { corrected: 1 } });
+      expect(after.evaluationId).not.toBe(before.evaluationId);
+      // R2: the same suggestion twice → 409; a stale evaluation → 409.
+      expect((await call({ importId: IMP_A, suggestionId: sug.id, decision: 'accept', evaluationId: after.evaluationId })).statusCode).toBe(409);
+    });
+
+    it('stale evaluation, unknown id, job token, no JWT → refused; nothing changes', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      const id = tm.suggestions![0].id;
+      expect((await call({ importId: IMP_A, suggestionId: id, decision: 'accept', evaluationId: 'e'.repeat(64) })).json.error).toBe('suggestion_stale');
+      expect((await call({ importId: IMP_A, suggestionId: 'f'.repeat(32), decision: 'accept', evaluationId: c.evaluationId })).json.error).toBe('suggestion_stale');
+      const tok = await jobTokenFor(DOC_A, 'ocr.run');
+      expect((await call({ importId: IMP_A, suggestionId: id, decision: 'accept', evaluationId: c.evaluationId }, { ...userA, [JOB_TOKEN_HEADER]: tok })).statusCode).toBe(401);
+      expect((await call({ importId: IMP_A, suggestionId: id, decision: 'accept', evaluationId: c.evaluationId }, {})).statusCode).toBe(401);
+      expect(db.transactions_staging.find((x) => x.id === 's-a1')!.data_json.amount).toBe(-12.5);
+    });
+
+    it('a decision recorded (even Keep, rows unchanged) changes the evaluation, so an earlier approval no longer applies (Arch)', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'keep', evaluationId: c.evaluationId });
+      expect(db.transactions_staging.find((x) => x.id === 's-a1')!.data_json.amount).toBe(-12.5);
+      expect((await current()).evaluationId).not.toBe(c.evaluationId);
+    });
+
+    it('keep → recorded; the statement returns through the normal gate (still rows_not_found, the row untouched)', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      const r = await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'keep', evaluationId: c.evaluationId });
+      expect(r.statusCode).toBe(200);
+      expect(db.transactions_staging.find((x) => x.id === 's-a1')!.data_json.amount).toBe(-12.5);
+      expect((await current()).evidence.held?.code).toBe('reconciliation_failed'); // unchanged: the normal gate decides
+    });
+
+    it('Arch (required before Q3): a FORGED correctedFrom on a customer-edited row never counts, even with the flag ON', async () => {
+      await setMisread();
+      const row = db.transactions_staging.find((x) => x.id === 's-a1')!;
+      row.data_json = { ...row.data_json, amount: -13.5, correctedFrom: { suggestionId: 'f'.repeat(32), source: 'statement_text' }, secondReadingAgreed: false };
+      // As the readiness read does: the server re-binds its untouched evidence to the customer-edited rows.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      const l = await readinessLib.loadReadinessInputs(fakeClient as any, IMP_A, USER_A);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      if (l.ok) await readinessLib.refreshSealIfRowsChanged(fakeClient as any, l.inputs, IMP_A, USER_A);
+      process.env.IMPORT_TEXT_CORRECTIONS_LIMITED = '1';
+      try {
+        const c = await current();
+        expect(c.state).toBe('held');
+        expect(c.evidence.held?.code).toBe('rows_not_found_in_statement_text');
+        expect(c.approvable).toBe(false);
+      } finally { delete process.env.IMPORT_TEXT_CORRECTIONS_LIMITED; }
+    });
+
+    it('a forged (unsigned) or deleted decision record has no effect: the row is an ordinary unmatched row again', async () => {
+      const tm = await setMisread();
+      const c0 = await current();
+      expect((await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'accept', evaluationId: c0.evaluationId })).statusCode).toBe(200);
+      expect((await current()).evidence.held?.code).toBe('rows_corrected_from_text');
+      const imp = db.imports.find((i) => i.id === IMP_A)!;
+      const genuine = imp.statement_breakdown_json.rereadDecisions;
+      imp.statement_breakdown_json = { ...imp.statement_breakdown_json, rereadDecisions: { entries: genuine.entries, sig: 'e'.repeat(64) } };
+      expect((await current()).evidence.held?.code).toBe('rows_not_found_in_statement_text');
+      const { rereadDecisions: _gone, ...rest } = imp.statement_breakdown_json;
+      void _gone;
+      imp.statement_breakdown_json = rest;
+      expect((await current()).evidence.held?.code).toBe('rows_not_found_in_statement_text');
+      // An edit AFTER acceptance changes the row's key: it no longer equals the signed afterKey.
+      imp.statement_breakdown_json = { ...rest, rereadDecisions: genuine };
+      const row = db.transactions_staging.find((x) => x.id === 's-a1')!;
+      row.data_json = { ...row.data_json, amount: -14.5 };
+      expect((await current()).evidence.held?.code).not.toBe('rows_corrected_from_text');
+    });
+
+    it('Q3 variant (flag ON only): corrected rows → LIMITED with corrections_confirmed + transactions_reviewed, never verified', async () => {
+      const tm = await setMisread();
+      const c = await current();
+      await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'accept', evaluationId: c.evaluationId });
+      process.env.IMPORT_TEXT_CORRECTIONS_LIMITED = '1';
+      try {
+        const after = await current();
+        expect(after).toMatchObject({ state: 'limited', reason: 'transactions_resolved_by_customer', approvable: true, requiredConfirmations: ['corrections_confirmed', 'transactions_reviewed'] });
+      } finally { delete process.env.IMPORT_TEXT_CORRECTIONS_LIMITED; }
+      expect((await current()).state).toBe('held'); // default
+    });
+  });
+
+  // Section 9 / joint review 9.9: spreadsheets are never verified; customer_attested only, with exact confirmations.
+  describe('spreadsheets: customer_attested via the gate', () => {
+    const SE = (extra: Record<string, unknown> = {}) => ({ spreadsheetEvidence: { version: 'spreadsheet-rules/v1', kind: 'spreadsheet', holds: [], requiredConfirmations: ['currency_confirmed', 'transactions_reviewed'], counts: { rowsInFile: 2, rowsParsed: 2 }, ...extra } });
+    const setSheet = async (extra?: Record<string, unknown>) => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = SE(extra); await sealAsServer(IMP_A); };
+
+    it('rules passed → LIMITED customer_attested (never ready); approve needs EXACTLY the confirmations; commit succeeds', async () => {
+      await setSheet();
+      const c = await current();
+      expect(c).toMatchObject({ state: 'limited', verification: 'customer_attested', limitedApproval: 'customer_attested', approvable: true, requiredConfirmations: ['currency_confirmed', 'transactions_reviewed'] });
+      const ap = (confirms?: string[]) => invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, ...(confirms ? { acknowledgement: { kind: 'limited_verification', confirms } } : {}) });
+      expect((await ap()).json.error).toBe('confirmations_required');
+      expect((await ap(['transactions_reviewed'])).statusCode).toBe(409);
+      const ok = await ap(['currency_confirmed', 'transactions_reviewed']);
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json.kind).toBe('customer_attested');
+      expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(200);
+    });
+
+    it('a failed rule (e.g. rows_unparsed) → held with that code, not approvable', async () => {
+      await setSheet({ holds: ['rows_unparsed'] });
+      const c = await current();
+      expect(c).toMatchObject({ state: 'held', reason: 'rows_unparsed', approvable: false, verification: 'customer_attested' });
+    });
+
+    it('spreadsheet evidence edited after sealing (holds removed) → evidence_unverified, never limited', async () => {
+      await setSheet({ holds: ['direction_unconfirmed'] });
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json.spreadsheetEvidence.holds = [];
+      expect(await current()).toMatchObject({ state: 'held', reason: 'evidence_unverified', approvable: false });
+    });
+  });
+
   it('balances the CUSTOMER typed in (attestedBalances) never make a statement approvable', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { attestedBalances: { openingBalance: 100, closingBalance: 387.5, attestedBy: 'customer' } };
