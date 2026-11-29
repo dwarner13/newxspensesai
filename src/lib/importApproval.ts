@@ -41,6 +41,8 @@ export interface ImportReadiness {
     stagedTotals: unknown;
     /** E4 (Attachments HQ d51d44cd): one-to-one transaction matching against an independent reading. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' } | null;
+    /** What the statement's dates are, statement-wide, from the sealed E4 record (Attachments HQ). */
+    dateBasis?: 'transaction' | 'posted' | 'unknown' | null;
     /** E5 (Attachments HQ 08bc09c6): Byte's suggestions from the statement text; description masked. */
     rereadSuggestions?: RereadSuggestion[] | null;
     /** Section 9 (Attachments HQ baac89a1), from the sealed evidence; header and description text masked. */
@@ -86,8 +88,6 @@ export interface ReadinessItem {
   /** Plan 10.9 (Attachments HQ 0239711e): the same decision reread-statement accepts. */
   reread?: { action: 'reread' | 'retry' | 'upload_again' | 'none'; allowed: boolean; reason: string | null } | null;
   rereadsRemaining?: number | null;
-  /** What the statement's dates are, from the server only ('posted' | 'unknown' | ...). */
-  dateBasis?: string | null;
 }
 
 export type RereadSuggestion = {

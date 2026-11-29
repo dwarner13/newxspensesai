@@ -285,3 +285,14 @@ export const REREAD_TEXT = {
 export function dateBasisLine(basis: string | null | undefined): string | null {
   return basis === 'posted' ? 'Dates shown are posting dates from the statement' : null;
 }
+
+/**
+ * The label for a statement's date column (Attachments HQ: evidence.dateBasis, statement-wide).
+ * 'posted' -> "Posting date" (never "Transaction date"); 'transaction' -> "Transaction date";
+ * 'unknown' or anything else -> "Date" (no claim either way).
+ */
+export function dateLabel(basis: string | null | undefined): 'Posting date' | 'Transaction date' | 'Date' {
+  if (basis === 'posted') return 'Posting date';
+  if (basis === 'transaction') return 'Transaction date';
+  return 'Date';
+}

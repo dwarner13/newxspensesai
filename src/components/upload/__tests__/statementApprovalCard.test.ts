@@ -135,8 +135,7 @@ describe('approval card wording', () => {
     expect(REREAD_TEXT.remaining(2)).toBe('2 of 3 re-reads left today');
   });
   it('the date line comes only from the served dateBasis', () => {
-    expect(card).toMatch(/dateBasisLine\(dateBasis\),/);
-    expect(card).toMatch(/dateBasis: typeof r\.item\.dateBasis === "string" \? r\.item\.dateBasis : null,/);
+    expect(card).toMatch(/dateBasisLine\(readiness\.evidence\.dateBasis\),/);
   });
   it('card titles come from the server', () => {
     expect(subtitleOf({ institution: 'RBC', accountLast4: '4821', period: { start: '2026-09-27', end: '2026-10-26' } }))
