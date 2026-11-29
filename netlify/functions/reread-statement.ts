@@ -6,7 +6,8 @@
  * read of the stored original is started:
  *   - only a customer JWT (an internal job token is refused); the import and document must be the caller's;
  *   - never for a committed import, an import being normalized, a chat document, or a document whose signed
- *     evidence is already valid (no paid read when there is nothing to fix);
+ *     evidence is already valid, EXCEPT (plan 10.9, owner GO) an import held because its transactions could not be
+ *     matched against the independent statement text (rows_not_found_in_statement_text / rows_corrected_from_text);
  *   - the original is used only through the owned-storage check and only within the 72-hour retention
  *     window; outside it, or when the file is gone → 410 { action: 'upload_again' } and nothing is read;
  *   - at most REREAD_DAILY_CAP per document per day (429 reread_limit), and the upload rate limit applies;
@@ -25,8 +26,8 @@ import {
 import { buildInternalFunctionUrl } from './_shared/internalBaseUrl.js';
 import { isChatDocumentRow } from './_shared/documentPurpose.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
-import { documentSealValid, loadDocumentEvidence } from './_shared/importReadiness.js';
-import { REREAD_DAILY_CAP, REREAD_SRC, rereadableImportStatus, rereadPending, rereadsInLastDay } from './_shared/rereadPolicy.js';
+import { documentSealValid, evaluateReadinessFromInputs, loadDocumentEvidence, loadReadinessInputs } from './_shared/importReadiness.js';
+import { REREAD_DAILY_CAP, REREAD_SRC, rereadOffer, rereadsInLastDay } from './_shared/rereadPolicy.js';
 import { checkRateLimit, uploadLimiter } from './_shared/rateLimit.js';
 import { isOriginalWithinRetention, ORIGINAL_RETENTION_HOURS } from '../../src/shared/document-access';
 
@@ -67,18 +68,37 @@ export const handler: Handler = async (event) => {
   if (!imp || !imp.document_id) return reply(404, { ok: false, error: 'not_found' });
   // Copied now: the compare-and-set below must use the status THIS request saw.
   const seenStatus = String(imp.status ?? '');
-  if (!rereadableImportStatus(seenStatus)) {
-    return reply(409, { ok: false, error: seenStatus.toLowerCase() === 'committed' ? 'already_committed' : 'reread_in_progress' });
-  }
-  // One paid read at a time: a re-read still pending (and not stale) blocks another.
-  if (rereadPending(imp.statement_breakdown_json)) return reply(409, { ok: false, error: 'reread_in_progress' });
 
   const { data: doc, error: docErr } = await sb.from('user_documents').select('*').eq('id', imp.document_id).eq('user_id', userId).maybeSingle();
   if (docErr) return reply(503, { ok: false, error: 'reread_unavailable', retryable: true });
   if (!doc) return reply(404, { ok: false, error: 'not_found' });
-  if (isChatDocumentRow(doc)) return reply(409, { ok: false, error: 'not_a_statement' });
-  if (documentSealValid(String(doc.id), userId, await loadDocumentEvidence(sb, String(doc.id), userId, doc.extracted_data))) {
-    return reply(409, { ok: false, error: 'reread_not_needed' });
+
+  // Plan 10.9: the SAME decision import-readiness uses to offer the action (status, pending, chat document,
+  // eligibility incl. the E4 recovery holds with a valid seal, retention, daily cap).
+  const sealValid = documentSealValid(String(doc.id), userId, await loadDocumentEvidence(sb, String(doc.id), userId, doc.extracted_data));
+  let heldCode: string | null = null;
+  if (sealValid) {
+    const l = await loadReadinessInputs(sb, importId, userId);
+    if (!l.ok) return reply(503, { ok: false, error: 'reread_unavailable', retryable: true });
+    heldCode = evaluateReadinessFromInputs({
+      extractedData: l.inputs.extractedData, sbd: l.inputs.importRow.statement_breakdown_json, stagedRows: l.inputs.stagedRows, importId, userId,
+      documentId: l.inputs.importRow.document_id, stagedFetch: l.inputs.stagedFetch, stagedTotals: l.inputs.stagedTotals,
+    }).evidence.held?.code ?? null;
+  }
+  const meta = (doc.metadata && typeof doc.metadata === 'object' ? doc.metadata : {}) as Record<string, unknown>;
+  const offer = rereadOffer({
+    importStatus: seenStatus, sbd: imp.statement_breakdown_json, isChatDocument: isChatDocumentRow(doc), documentSealValid: sealValid, heldCode,
+    originalWithinRetention: isOriginalWithinRetention(doc.created_at ?? null), rereadsRecorded: meta.rereads,
+  });
+  if (!offer.allowed) {
+    switch (offer.reason) {
+      case 'committed': return reply(409, { ok: false, error: 'already_committed' });
+      case 'in_progress': return reply(409, { ok: false, error: 'reread_in_progress' });
+      case 'not_a_statement': return reply(409, { ok: false, error: 'not_a_statement' });
+      case 'not_needed': return reply(409, { ok: false, error: 'reread_not_needed' });
+      case 'original_expired': return uploadAgain('original_expired');
+      case 'reread_limit': return reply(429, { ok: false, error: 'reread_limit', limit: REREAD_DAILY_CAP, rereadsRemaining: 0, message: 'You can re-read this statement again tomorrow.' });
+    }
   }
 
   const owned = await verifyOwnership(sb as unknown as OwnershipClient, authn.principal, { documentId: String(doc.id), importId });
@@ -87,20 +107,13 @@ export const handler: Handler = async (event) => {
   // F1: the stored path must be inside the owner's folder before ANY storage call.
   const storagePath = ownedStoragePath(doc.storage_path, userId, { site: 'reread-statement', docId: String(doc.id) });
   if (!storagePath) return reply(403, { ok: false, error: 'storage_path_not_owned' });
-  // Retention: past the window the original is not read at all.
-  if (!isOriginalWithinRetention(doc.created_at ?? null)) return uploadAgain('original_expired');
   const dir = storagePath.split('/').slice(0, -1).join('/');
   const name = storagePath.split('/').pop() || '';
   const { data: listed, error: listErr } = await sb.storage.from(BUCKET).list(dir, { limit: 100, search: name });
   if (listErr) return reply(503, { ok: false, error: 'reread_unavailable', retryable: true });
   if (!Array.isArray(listed) || !listed.some((f: { name?: string }) => f?.name === name)) return uploadAgain('original_missing');
 
-  // Cost guard.
-  const meta = (doc.metadata && typeof doc.metadata === 'object' ? doc.metadata : {}) as Record<string, unknown>;
   const recent = rereadsInLastDay(meta.rereads);
-  if (recent.length >= REREAD_DAILY_CAP) {
-    return reply(429, { ok: false, error: 'reread_limit', limit: REREAD_DAILY_CAP, message: `This statement was re-read ${REREAD_DAILY_CAP} times today. Please try again tomorrow or upload it again.` });
-  }
   const rl = await checkRateLimit(uploadLimiter, userId);
   if (!rl.allowed) return reply(429, { ok: false, error: 'rate_limited' });
 
@@ -137,5 +150,5 @@ export const handler: Handler = async (event) => {
   } catch {
     // The background function may still have started; the card follows import-readiness either way.
   }
-  return reply(202, { ok: true, started: true, importId, rereadsToday: recent.length + 1, limit: REREAD_DAILY_CAP });
+  return reply(202, { ok: true, started: true, importId, rereadsToday: recent.length + 1, limit: REREAD_DAILY_CAP, rereadsRemaining: Math.max(0, REREAD_DAILY_CAP - recent.length - 1) });
 };

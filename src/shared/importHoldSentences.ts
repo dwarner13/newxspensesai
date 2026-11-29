@@ -57,9 +57,17 @@ function make(code: string, sentence: string, action: HoldAction): HoldSentence 
 export function holdSentence(
   code: string,
   details?: Record<string, unknown> | null,
-  ctx: { originalWithinRetention?: boolean } = {},
+  ctx: { originalWithinRetention?: boolean; rereadAction?: 'reread' | 'retry' | 'upload_again' | 'none' } = {},
 ): HoldSentence {
   const d = details ?? {};
+  // Plan 10.9: for the holds a re-read can resolve, the action is the server's rereadOffer (the SAME decision
+  // reread-statement accepts), never a guess. 'retry' = the daily re-read limit is reached.
+  const recovery = (code: string, sentence: string, fallback: HoldAction): HoldSentence => {
+    const a = ctx.rereadAction;
+    if (a === 'reread' || a === 'upload_again') return make(code, sentence, a);
+    if (a === 'retry') return make(code, `${sentence} You can re-read this statement again tomorrow.`, 'retry');
+    return make(code, sentence, fallback);
+  };
   switch (code) {
     case 'pages_not_read':
       return make(code, pagesNotReadSentence(d), 'upload_again');
@@ -78,7 +86,7 @@ export function holdSentence(
       return make(code, `Byte couldn't confirm that every page of this statement was read, ${HELD}`, 'upload_again');
     case 'evidence_unverified':
     case 'coverage_unsigned':
-      return make(code, `Byte couldn't confirm this statement's checks, ${HELD}`, ctx.originalWithinRetention ? 'reread' : 'upload_again');
+      return recovery(code, `Byte couldn't confirm this statement's checks, ${HELD}`, ctx.originalWithinRetention ? 'reread' : 'upload_again');
     case 'read_incomplete':
       return make(code, `Byte couldn't load all of this statement's transactions just now, ${HELD} Please try again in a moment.`, 'retry');
     case 'coverage_check_unavailable':
@@ -95,7 +103,7 @@ export function holdSentence(
     case 'limited_evidence_insufficient':
       return make(code, `This statement doesn't print totals, and Byte doesn't yet have enough other evidence to check it, ${HELD}`, 'none');
     case 'rows_not_found_in_statement_text':
-      return make(code, `Some transactions Byte read couldn't be matched against independent statement evidence, ${HELD}`, 'upload_again');
+      return recovery(code, `Some transactions Byte read couldn't be matched against independent statement evidence, ${HELD}`, 'upload_again');
     case 'transaction_check_unavailable':
       // Limited (owner): totals matched an independent reading; the individual transactions couldn't be checked.
       return make(code, "The totals match your statement's printed totals, but Byte couldn't check the individual transactions against independent statement evidence. Please look over the transactions before adding them; this is limited verification.", 'none');
@@ -103,7 +111,7 @@ export function holdSentence(
       return make(code, `Byte couldn't finish checking the transactions against independent statement evidence, ${HELD}`, 'upload_again');
     case 'rows_corrected_from_text': {
       const k = Number((d as { corrected?: unknown }).corrected) || 0;
-      return make(code, `You changed ${k === 1 ? '1 transaction' : `${k} transactions`} from the statement text. Byte needs to confirm ${k === 1 ? 'it' : 'them'} with another reading before ${k === 1 ? "it's" : "they're"} added.`, 'none');
+      return recovery(code, `You changed ${k === 1 ? '1 transaction' : `${k} transactions`} from the statement text. Byte needs to confirm ${k === 1 ? 'it' : 'them'} with another reading before ${k === 1 ? "it's" : "they're"} added.`, 'upload_again');
     }
     case 'transactions_resolved_by_customer':
       return make(code, `Some transactions were corrected by you from the statement text, so this statement's checks are limited. Please look over the transactions before adding them.`, 'none');

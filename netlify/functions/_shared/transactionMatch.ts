@@ -18,6 +18,7 @@
  * against the matched keys, so an edited row loses its match.
  */
 import { createHash } from 'crypto';
+import { readScan, type ScanReading } from './scanLayout.js';
 
 export const TRANSACTION_MATCH_VERSION = 'transaction-match/v1';
 export const INDEPENDENT_ROW_SOURCES = new Set(['claude_vision', 'openai_vision']);
@@ -43,6 +44,19 @@ export type TransactionMatchEvidence = {
   unavailableReason: 'rows_from_text' | 'no_candidate_lines' | 'no_rows' | null;
   /** E5 Tier A (plan 10, 10.7, 10.8): suggestions from the independent text when E4 fails; never applied here. */
   suggestions?: RereadSuggestion[];
+  /** Plan 11: how a scanned (one-cell-per-line) statement was read. Counts only. */
+  scan?: ScanDiagnostics;
+  /**
+   * Owner "FINAL DATE CORRECTION": which printed date the rows were checked against. 'posted' = the statement prints
+   * only a posting date (never presented as a transaction date); 'unknown' = unlabelled single column, or a two-date
+   * layout whose transaction column could not be identified (then no row is matched).
+   */
+  dateBasis?: DateBasis;
+};
+
+export type ScanDiagnostics = {
+  layout: ScanReading['layout']; dateColumns: 1 | 2; dateColumnUsed: number | null; blocks: number; mergedBlocks: number; headerBlocks: number;
+  noCandidateBlocks: number; candidates: number; correctedAmounts: number; totalsPaired: boolean; markerConvention: boolean;
 };
 
 /**
@@ -128,6 +142,79 @@ function lineDates(line: string): Set<string> {
   for (const m of line.matchAll(new RegExp(`\\b(\\d{1,2})\\s*(${mon})[a-z]*\\b`, 'gi'))) out.add(`${MONTHS.indexOf(m[2].toLowerCase().slice(0, 3)) + 1}-${Number(m[1])}`);
   return out;
 }
+/**
+ * The dates printed on one line IN PRINTED ORDER (one key set per date token; overlapping matches resolved left to
+ * right, the longer match first). Used to keep only the transaction-date position on two-date statements.
+ */
+function orderedLineDates(line: string): Array<Set<string>> {
+  const found: Array<{ start: number; end: number; keys: Set<string> }> = [];
+  const add = (m: RegExpMatchArray, keys: string[]) => { if (keys.length) found.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, keys: new Set(keys) }); };
+  for (const m of line.matchAll(/(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/g)) add(m, [`${Number(m[2])}-${Number(m[3])}`]);
+  for (const m of line.matchAll(/(?<![\d,.])(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?(?![\d,]|\.\d)/g)) {
+    const a = Number(m[1]); const b = Number(m[2]); const k: string[] = [];
+    if (a >= 1 && a <= 12 && b >= 1 && b <= 31) k.push(`${a}-${b}`);
+    if (b >= 1 && b <= 12 && a >= 1 && a <= 31) k.push(`${b}-${a}`);
+    add(m, k);
+  }
+  const mon = MONTHS.join('|');
+  for (const m of line.matchAll(new RegExp(`\\b(${mon})[a-z]*\\.?\\s*(\\d{1,2})\\b`, 'gi'))) add(m, [`${MONTHS.indexOf(m[1].toLowerCase().slice(0, 3)) + 1}-${Number(m[2])}`]);
+  for (const m of line.matchAll(new RegExp(`\\b(\\d{1,2})\\s*(${mon})[a-z]*\\b`, 'gi'))) add(m, [`${MONTHS.indexOf(m[2].toLowerCase().slice(0, 3)) + 1}-${Number(m[1])}`]);
+  found.sort((x, y) => x.start - y.start || (y.end - y.start) - (x.end - x.start));
+  const kept: typeof found = [];
+  for (const f of found) if (!kept.some((k) => f.start < k.end && k.start < f.end)) kept.push(f);
+  return kept.map((k) => k.keys);
+}
+
+export type DateBasis = 'transaction' | 'posted' | 'unknown';
+/**
+ * Owner decision "FINAL DATE CORRECTION" (Option B; Prime HQ + Arch HQ checklist): the statement's date layout from its
+ * OWN header labels only, never from which column matches Claude's rows.
+ *   - two date columns (both labels printed, or >= 90 % of >= 3 candidate lines carrying two dates): only the
+ *     TRANSACTION-date position counts; its position comes from the header order; unknown order → null (every line
+ *     loses its candidate date → E4 fail → held, never a guess);
+ *   - one date column: matched as today; its basis is 'posted' when the header labels it as the posting date only,
+ *     'transaction' when labelled as the transaction date, otherwise 'unknown'.
+ */
+const COLUMN_HEADER_WORDS = new Set([
+  'date', 'dates', 'trans', 'transaction', 'posted', 'posting', 'post', 'description', 'details', 'particulars', 'reference', 'ref',
+  'debit', 'debits', 'credit', 'credits', 'withdrawals', 'withdrawal', 'deposits', 'deposit', 'amount', 'balance', 'running',
+  'charges', 'payments', 'activity', 'merchant', 'value', 'cad', 'usd',
+]);
+/**
+ * Arch HQ (172ba178 review): only a TABLE HEADER line counts — its words are column-header words (at least two, and
+ * at least 75 % of its words). Prose above the table ("Interest is charged from the posting date …") never does.
+ */
+function headerWordHits(line: string): number {
+  const ws = line.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const hits = ws.filter((w) => COLUMN_HEADER_WORDS.has(w)).length;
+  return ws.length > 0 && hits / ws.length >= 0.75 ? hits : 0;
+}
+
+export function statementDateLayout(headerLines: readonly string[], dateCountsPerLine: readonly number[]): { columns: 1 | 2; transactionIndex: 0 | 1 | null; basis: DateBasis } {
+  const TX = /\btrans(?:action)?\.?\s*date\b|\btrans\b/i;
+  const POST = /\bpost(?:ed|ing)?\.?\s*date\b|\bposted\b|\bposting\b/i;
+  // Candidate headers: a RUN of consecutive lines made of column-header words (one line, a header split over two
+  // lines, or one word per line as spatial rows print it), with at least two header words in total. Prose breaks a
+  // run. The first run carrying BOTH labels fixes the order; otherwise the labels found in runs decide the basis.
+  const candidates: string[] = [];
+  for (let i = 0; i < headerLines.length; i++) {
+    if (!headerWordHits(headerLines[i])) continue;
+    let j = i; let hits = 0;
+    while (j < headerLines.length && j - i < 8 && headerWordHits(headerLines[j])) { hits += headerWordHits(headerLines[j]); j++; }
+    if (hits >= 2) candidates.push(headerLines.slice(i, j).join(' '));
+    i = j - 1;
+  }
+  let tx = -1; let post = -1;
+  const both = candidates.find((c) => TX.test(c) && POST.test(c));
+  if (both) { tx = TX.exec(both)!.index; post = POST.exec(both)!.index; }
+  else { tx = candidates.some((c) => TX.test(c)) ? 0 : -1; post = candidates.some((c) => POST.test(c)) ? 0 : -1; if (tx >= 0 && post >= 0) { tx = -1; post = -1; } }
+  const two = dateCountsPerLine.length >= 3 && dateCountsPerLine.filter((n) => n >= 2).length / dateCountsPerLine.length >= 0.9;
+  if ((tx >= 0 && post >= 0) || two) {
+    return { columns: 2, transactionIndex: tx >= 0 && post >= 0 ? (tx < post ? 0 : 1) : null, basis: tx >= 0 && post >= 0 ? 'transaction' : 'unknown' };
+  }
+  return { columns: 1, transactionIndex: null, basis: post >= 0 && tx < 0 ? 'posted' : tx >= 0 ? 'transaction' : 'unknown' };
+}
+
 function lineAmounts(line: string): Array<{ cents: number; marker: Marker }> {
   const out: Array<{ cents: number; marker: Marker }> = [];
   for (const m of line.matchAll(AMOUNT_RE)) {
@@ -206,6 +293,8 @@ export function matchTransactions(input: {
   statementText: string;
   rowsSource: string;
   accountClass: 'deposit' | 'owed';
+  /** The signed channel of the statement text, when known (spatial rows: one date column per statement). */
+  textChannel?: string | null;
 }): TransactionMatchEvidence {
   const unavailable = (why: TransactionMatchEvidence['unavailableReason']): TransactionMatchEvidence => ({
     version: TRANSACTION_MATCH_VERSION, channel: 'statement_text', rowsSource: input.rowsSource, rows: input.rows.length,
@@ -213,8 +302,75 @@ export function matchTransactions(input: {
   });
   if (!INDEPENDENT_ROW_SOURCES.has(input.rowsSource)) return unavailable('rows_from_text'); // same channel
   if (!input.rows.length) return unavailable('no_rows');
-  const lines = sourceLines(input.statementText);
-  if (!lines.length) return unavailable('no_candidate_lines');
+  const textLines = sourceLines(input.statementText);
+  // Plan 11: a scanned statement whose table came back one cell per line (most date lines carry no amount).
+  // Decided from the TEXT only. Once blocks exist, E4 is pass or fail, never unavailable (Arch condition 1).
+  const scan = readScan(input.statementText);
+  if (scan.blockLayout && textLines.length < scan.blocks / 2) {
+    // Option B: the transaction-date column is fixed by the statement's header (scan.transactionDateColumn); an
+    // unidentifiable two-date layout gives no candidate dates (fail → held).
+    const r = matchOnLines(input, scanLines(scan), scan.unmarkedMeans);
+    return {
+      ...r,
+      dateBasis: scan.dateColumns === 2 ? (scan.transactionDateColumn === null ? 'unknown' : 'transaction') : scan.singleDateBasis,
+      scan: {
+        layout: scan.layout, dateColumns: scan.dateColumns, dateColumnUsed: scan.transactionDateColumn, blocks: scan.blocks, mergedBlocks: scan.mergedBlocks,
+        headerBlocks: scan.headerBlocks, noCandidateBlocks: scan.noCandidateBlocks, candidates: scan.candidates.length,
+        correctedAmounts: scan.correctedAmounts, totalsPaired: Boolean(scan.totals), markerConvention: scan.unmarkedMeans !== null,
+      },
+    };
+  }
+  if (!textLines.length) return unavailable('no_candidate_lines');
+  // Option B on the text paths (digital text AND spatial rows): on a two-date statement only the transaction-date
+  // position of each line counts; never "either date", never chosen by matches against Claude's rows.
+  const { layout, ordered } = textDateLayout(input.statementText, textLines);
+  const lines = layout.columns === 2
+    ? textLines.map((l, i) => ({ ...l, dates: layout.transactionIndex !== null && ordered[i].length >= 2 ? ordered[i][layout.transactionIndex] : new Set<string>() }))
+    : textLines;
+  return { ...matchOnLines(input, lines, undefined), dateBasis: basisOf(layout) };
+}
+
+function textDateLayout(statementText: string, textLines: SourceLine[]) {
+  const allLines = String(statementText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const firstCandidate = Math.min(...textLines.map((l) => l.index));
+  const ordered = textLines.map((l) => (l.dateInherited ? [] : orderedLineDates(l.text)));
+  return { layout: statementDateLayout(allLines.slice(0, firstCandidate), ordered.map((d) => d.length)), ordered };
+}
+const basisOf = (layout: ReturnType<typeof statementDateLayout>): DateBasis => (layout.columns === 2 && layout.transactionIndex === null ? 'unknown' : layout.basis);
+
+/**
+ * The statement's date basis from its OWN text only (the same decision E4 records). normalize stores it on the
+ * staged rows as a DISPLAY copy; the sealed transactionMatch.dateBasis on the import stays the only authority.
+ */
+export function statementDateBasis(statementText: string): DateBasis {
+  const textLines = sourceLines(statementText);
+  const scan = readScan(statementText);
+  if (scan.blockLayout && textLines.length < scan.blocks / 2) {
+    return scan.dateColumns === 2 ? (scan.transactionDateColumn === null ? 'unknown' : 'transaction') : scan.singleDateBasis;
+  }
+  if (!textLines.length) return 'unknown';
+  return basisOf(textDateLayout(statementText, textLines).layout);
+}
+
+/** Scan candidates as source lines with the TRANSACTION-date column only (Option B; never chosen by matches). */
+function scanLines(scan: ScanReading): SourceLine[] {
+  return scan.candidates.map((c, i) => ({
+    index: i,
+    dates: scan.dateColumns === 2 ? (scan.transactionDateColumn === null ? new Set<string>() : c.dates[scan.transactionDateColumn] ?? new Set<string>()) : c.dates[0],
+    amounts: [c.amount], text: c.text,
+    next: '', prev: '', dateInherited: false, ownWords: words(c.text).filter((w) => !MONTH_WORDS.has(w)).length, balanceMove: c.balanceMove,
+  }));
+}
+
+/**
+ * The matcher over a given set of source lines. unmarkedOverride: undefined = derive the single-marker convention
+ * from the lines (digital text); a value (incl. null) = the scan reader's decision (plan 11, joint Q4b).
+ */
+function matchOnLines(
+  input: { rows: readonly MatchableRow[]; rowsSource: string; accountClass: 'deposit' | 'owed' },
+  lines: SourceLine[],
+  unmarkedOverride: 'in' | 'out' | null | undefined,
+): TransactionMatchEvidence {
   const rows = input.rows.map(rowParts);
 
   // The layout's marker convention: when every MARKED amount on candidate lines points one way, an unmarked
@@ -226,7 +382,8 @@ export function matchTransactions(input: {
     const txAmounts = l.amounts.length >= 2 ? l.amounts.slice(0, -1) : l.amounts;
     for (const a of txAmounts) { const d = markerDirection(a.marker, input.accountClass); if (d) markedDirs.add(d); }
   }
-  const unmarkedMeans: 'in' | 'out' | null = markedDirs.size === 1 ? ([...markedDirs][0] === 'in' ? 'out' : 'in') : null;
+  const unmarkedMeans: 'in' | 'out' | null = unmarkedOverride !== undefined ? unmarkedOverride
+    : markedDirs.size === 1 ? ([...markedDirs][0] === 'in' ? 'out' : 'in') : null;
 
   // Where a description lives when the amount line carries none of its own (decided ONCE per statement, so a
   // neighbouring row's description can never be borrowed): above, below, or — when ambiguous — nowhere else.

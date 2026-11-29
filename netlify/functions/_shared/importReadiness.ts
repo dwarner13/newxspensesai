@@ -320,8 +320,18 @@ export type ImportReadiness = {
       examples: Array<{ date: string | null; description: string; amount: number; direction: 'in' | 'out' }>;
       counts: unknown;
     } | null;
+    /**
+     * E5 Tier A suggestions for the correction panel (UI/UX), from the SEALED E4 record and the SIGNED decision
+     * record only; descriptions masked like the spreadsheet detail. Accept / Keep sends only the id.
+     */
+    rereadSuggestions?: Array<{
+      id: string; kind: 'amount' | 'missing_row'; statementValue: number; byteValue: number | null;
+      row: { date: string | null; description: string; amount: number | null }; decision: 'accept' | 'keep' | null;
+    }> | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' | 'missing' } | null;
+    /** The printed date the rows were checked against, from the SEALED E4 record only (null when not sealed). */
+    dateBasis?: 'transaction' | 'posted' | 'unknown' | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -599,6 +609,25 @@ export function evaluateReadinessFromInputs(input: {
     if (!limitedApproval) state = 'held';
   }
   evidence.limitedEvidence = limitedEvidence;
+  {
+    const sugs = ((sbd.transactionMatch as { suggestions?: unknown } | undefined)?.suggestions);
+    if (seal === 'ok' && Array.isArray(sugs) && sugs.length) {
+      const decided = new Map(verifiedRereadDecisions(sbd.rereadDecisions, input.importId, input.userId).map((d) => [d.suggestionId, d.decision]));
+      const byKey = new Map(input.stagedRows.map((r) => [rowMatchKey((r?.data_json || {}) as MatchableRow), (r?.data_json || {}) as Record<string, unknown>]));
+      evidence.rereadSuggestions = (sugs as Array<Record<string, unknown>>).map((x) => {
+        const current = typeof x.rowKey === 'string' ? byKey.get(x.rowKey) : undefined;
+        const missing = x.kind === 'missing_row';
+        return {
+          id: String(x.id), kind: missing ? 'missing_row' as const : 'amount' as const,
+          statementValue: Number(x.amount), byteValue: missing ? null : (current ? Number(current.amount) : null),
+          row: missing
+            ? { date: typeof x.date === 'string' ? x.date : null, description: cardText(x.description), amount: Number(x.amount) }
+            : { date: current && typeof current.date === 'string' ? current.date : (typeof x.date === 'string' ? x.date : null), description: cardText(current?.description ?? current?.merchant ?? x.description), amount: current ? Number(current.amount) : null },
+          decision: (decided.get(String(x.id)) as 'accept' | 'keep' | undefined) ?? null,
+        };
+      });
+    } else evidence.rereadSuggestions = null;
+  }
   if (seal === 'ok' && sbd.spreadsheetEvidence && (sbd.spreadsheetEvidence as { kind?: unknown }).kind === 'spreadsheet') {
     const se = sbd.spreadsheetEvidence as {
       mapping?: { method?: string; headers?: Record<string, string> } | null; direction?: { method?: string; convention?: string };
@@ -623,6 +652,10 @@ export function evaluateReadinessFromInputs(input: {
     evidence.transactionMatch = tm && seal === 'ok'
       ? { rows: Number(tm.rows) || 0, matched: Number(tm.matched) || 0, current: textIndependent ? transactionMatchHolds(tm, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable' as const }
       : null;
+    // Owner "FINAL DATE CORRECTION": which printed date the rows carry, ONLY from the sealed E4 record (never from the
+    // staged rows' display copy). 'posted' → the card and Byte say "Posting date"; 'unknown' → no claim.
+    const basis = (sbd.transactionMatch as { dateBasis?: unknown } | undefined)?.dateBasis;
+    evidence.dateBasis = seal === 'ok' && (basis === 'transaction' || basis === 'posted' || basis === 'unknown') ? basis : null;
   }
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
@@ -737,6 +770,9 @@ export type ReadinessInputs = {
   extractedData: unknown;
   /** The document's upload time (for the 72 h re-read window); optional for older callers. */
   documentCreatedAt?: string | null;
+  /** The document's metadata (re-read attempts) and whether it is a chat document (plan 10.9 offer). */
+  documentMetadata?: Record<string, unknown> | null;
+  isChatDocument?: boolean;
   stagedRows: StagedRow[];
   /** Read completeness of the staged rows (paged; Prime HQ P5 note 3). */
   stagedFetch: StagedFetch;
@@ -807,17 +843,21 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
   if (!imp) return { ok: false, error: 'not_found' };
   let extractedData: unknown = null;
   let documentCreatedAt: string | null = null;
+  let documentMetadata: Record<string, unknown> | null = null;
+  let isChatDocument = false;
   if (imp.document_id) {
     const { data: doc, error: docErr } = await sb.from('user_documents')
-      .select('extracted_data, created_at').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle();
+      .select('*').eq('id', String(imp.document_id)).eq('user_id', userId).maybeSingle(); // purpose / metadata only when present (AR-SCHEMA)
     if (docErr) return { ok: false, error: 'read_failed' };
     extractedData = await loadDocumentEvidence(sb, String(imp.document_id), userId, doc?.extracted_data ?? null);
     documentCreatedAt = typeof doc?.created_at === 'string' ? doc.created_at : null;
+    documentMetadata = doc?.metadata && typeof doc.metadata === 'object' ? (doc.metadata as Record<string, unknown>) : null;
+    isChatDocument = (doc as { purpose?: unknown } | null)?.purpose === 'chat_document';
   }
   const staged = await readStagedRows(sb, importId, userId);
   if (!staged.ok) return { ok: false, error: 'read_failed' };
   const stagedTotals = await stagedTotalsFor(staged.rows, staged.fetch);
-  return { ok: true, inputs: { importRow: imp, extractedData, documentCreatedAt, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
+  return { ok: true, inputs: { importRow: imp, extractedData, documentCreatedAt, documentMetadata, isChatDocument, stagedRows: staged.rows, stagedFetch: staged.fetch, stagedTotals } };
 }
 
 // ── Server-signed verification evidence (owner decision 3, option B; design §8.11-2) ───────────────────
@@ -863,18 +903,24 @@ function documentSealKey(): Buffer | null {
  * import evidence + import seal) reinstates an earlier genuine server state; the gate still re-checks the
  * current rows against it and the customer's approval binds the current evaluation.
  */
-export type DocumentSeal = { textHash: string; runId: string | null; textChannel?: string | null; sig: string };
-const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null, textChannel: string | null) =>
-  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null, t: textChannel ?? null });
+export type DocumentSeal = { textHash: string; runId: string | null; textChannel?: string | null; readingVersion?: string | null; sig: string };
+// Owner GO "BYTE SPATIAL OCR VERIFICATION": the spatial reconstruction version is signed with the channel. It is in
+// the payload ONLY when present, so every seal made before it verifies exactly as before.
+const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null, textChannel: string | null, readingVersion: string | null = null) =>
+  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null, t: textChannel ?? null, ...(readingVersion ? { v: readingVersion } : {}) });
 
 /**
  * Arch HQ (E4 review, REQUIRED): the channel that PRODUCED the stored text. Only non-model OCR / embedded text is
  * independent of the AI row extractor (E1, E4, 'independent' totals). Any model transcription (the Claude PDF
  * fallback, OpenAI vision text, or text mixed from them) is never independent. Unknown → not independent.
  */
-// 'tesseract' is listed for a future server path; textChannelFor does not produce it today. ocrspace_ocr stays
-// EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
-export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'tesseract']);
+// ocrspace_ocr stays EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
+// 'tesseract' REMOVED (owner GO "BYTE SPATIAL OCR VERIFICATION"): only the browser runs Tesseract today, and
+// browser output is customer-supplied; it returns only with a server path and a pinned model.
+// 'google_vision_rows' (spatially reconstructed rows) is deliberately NOT listed: it stays outside the trusted
+// allowlist until the owner accepts its measured run (a one-line change; until then it reads as same-source → held).
+export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text']);
+export const SPATIAL_ROWS_TEXT_CHANNEL = 'google_vision_rows';
 export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
   const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];
   if (engines.some((e) => /openai|claude|anthropic|gpt/i.test(e))) return 'openai_vision_text';
@@ -890,11 +936,15 @@ export function textChannelFor(provider: unknown, engineUsed?: unknown): string 
 /** Signed by the OCR worker when it stores the text and page coverage; null without the secret. */
 export function signDocumentEvidence(
   documentId: string, userId: string, text: string, pageCoverage: unknown, runId: string | null = null, textChannel: string | null = null,
+  readingVersion: string | null = null,
 ): DocumentSeal | null {
   const key = documentSealKey();
   if (!key) return null;
   const textHash = sha256(String(text ?? ''));
-  return { textHash, runId: runId ?? null, textChannel: textChannel ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null, textChannel ?? null)) };
+  return {
+    textHash, runId: runId ?? null, textChannel: textChannel ?? null, ...(readingVersion ? { readingVersion } : {}),
+    sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null, textChannel ?? null, readingVersion)),
+  };
 }
 
 // ── Authoritative reading run (plan 8.14; migration 20261128_document_evidence_runs) ───────────────────────
@@ -1001,7 +1051,8 @@ export function documentSealValid(documentId: string | null | undefined, userId:
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
   if (!eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage,
-    typeof seal.runId === 'string' ? seal.runId : null, typeof seal.textChannel === 'string' ? seal.textChannel : null)))) return false;
+    typeof seal.runId === 'string' ? seal.runId : null, typeof seal.textChannel === 'string' ? seal.textChannel : null,
+    typeof seal.readingVersion === 'string' ? seal.readingVersion : null)))) return false;
   return runMatches(String(documentId), userId, seal, ed[AUTHORITATIVE_RUN]);
 }
 

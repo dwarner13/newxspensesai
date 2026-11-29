@@ -11,8 +11,8 @@ import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
 import { buildReconciliationBasis, detectAccountClass } from './_shared/accountReconciliation.js';
-import { matchTransactions } from './_shared/transactionMatch.js';
-import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
+import { matchTransactions, statementDateBasis } from './_shared/transactionMatch.js';
+import { readPrintedTotalsWithScan } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
 import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
 import { createHash } from 'crypto';
@@ -1134,6 +1134,9 @@ async function processNormalizationInBackground(
       rereadRestage = options?.callerVia === 'job_token' && (resetSbd.reread as { pending?: unknown } | undefined)?.pending === true;
       if (rereadRestage) {
         delete resetSbd.customerApproval;
+        // Plan 10.9 (Arch HQ addition 1): the fresh run discards the earlier suggestions' decisions; the earlier
+        // transactionMatch (with its suggestions) is an evidence key and is reset below.
+        delete resetSbd.rereadDecisions;
         resetSbd.reread = { pending: false, restagedAt: new Date().toISOString() };
       }
       for (const k of EVIDENCE_SBD_KEYS) delete resetSbd[k];
@@ -1151,7 +1154,7 @@ async function processNormalizationInBackground(
     // parseBmoStatementTotals returns null for non-BMO statements â†’ field stays unset.
     try {
       // Step 4: the generic label-based reader (universalTotalsReader) when the BMO parser finds nothing.
-      const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText) ?? readPrintedTotalsUniversal(guardedOcrInputText);
+      const bmoTotalsEarly = parseBmoStatementTotals(guardedOcrInputText) ?? readPrintedTotalsWithScan(guardedOcrInputText);
       // Step 6 (E4), first check: the printed statement period, read from the statement's own text only.
       // null = unavailable (recorded as such at the gate; it neither holds nor verifies).
       const printedPeriodEarly = readPrintedPeriodFromText(guardedOcrInputText);
@@ -1742,6 +1745,9 @@ async function processNormalizationInBackground(
     // this batch only - the first occurrence keeps the original hash, so
     // single-instance rows hash exactly as before (backward compatible).
     const seenHashInputs = new Map<string, number>();
+    // Owner "FINAL DATE CORRECTION": which printed date the rows carry, as a DISPLAY copy on each staged row (the
+    // sealed transactionMatch.dateBasis on the import is the only authority; this copy is never read for decisions).
+    const stagedDateBasis = statementDateBasis(guardedOcrInputText);
     const stagingRows = normalizedTransactions.map(tx => {
       const isInvoice = tx.kind === 'invoice';
       const baseHashInput = isInvoice
@@ -1777,6 +1783,7 @@ async function processNormalizationInBackground(
         user_id: userIdText,
         data_json: {
           date: tx.date,
+          dateBasis: stagedDateBasis,
           posted_at: tx.date ? new Date(tx.date).toISOString() : new Date().toISOString(),
           merchant: tx.merchant,
           description: description,
@@ -2031,6 +2038,8 @@ async function processNormalizationInBackground(
         statementText: guardedOcrInputText,
         rowsSource: rowsSourceFromViaMethod(viaMethod),
         accountClass: detectAccountClass(guardedOcrInputText),
+        // The channel signed in the document seal (a tampered value breaks the seal → held at the gate).
+        textChannel: typeof doc?.extracted_data?.docSeal?.textChannel === 'string' ? doc.extracted_data.docSeal.textChannel : null,
       });
       if (tm) {
         const { data: tmRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();
