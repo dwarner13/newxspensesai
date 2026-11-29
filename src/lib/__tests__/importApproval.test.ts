@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   getReadiness, listWaiting, approveStatement, commitApproved, tagFollowUp, displayableStagedTotals, tagFinished,
+  applySuggestion, rereadStatement,
   type ImportReadiness,
 } from '../importApproval';
 
@@ -91,6 +92,36 @@ describe('commit-import', () => {
     expect((await commitApproved('i1', 't')).kind).toBe('stale');
     respond(422, { ok: false, error: 'evidence_unverified' });
     expect(await commitApproved('i1', 't')).toEqual({ kind: 'held', code: 'evidence_unverified', readiness: undefined });
+  });
+});
+
+describe('apply-reread-suggestion (E5)', () => {
+  const args = { importId: 'imp-1', suggestionId: 'c'.repeat(32), decision: 'accept' as const, evaluationId: 'b'.repeat(64) };
+  it('sends only the suggestion id, the choice and the evaluation the card showed', async () => {
+    respond(200, { ok: true, decision: 'accept', importId: 'imp-1', readiness: readiness() });
+    await applySuggestion(args, 'tok');
+    const [url, init] = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls[0];
+    expect(url).toBe('/.netlify/functions/apply-reread-suggestion');
+    expect(JSON.parse(String(init.body))).toEqual(args);
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tok');
+  });
+  it('maps every served outcome', async () => {
+    respond(200, { ok: true, decision: 'keep', importId: 'imp-1' });
+    expect(await applySuggestion(args, 't')).toEqual({ kind: 'applied', readiness: null });
+    respond(409, { ok: false, error: 'suggestion_stale', readiness: readiness() });
+    expect((await applySuggestion(args, 't')).kind).toBe('stale');
+    respond(409, { ok: false, error: 'already_decided' });
+    expect((await applySuggestion(args, 't')).kind).toBe('stale');
+    respond(409, { ok: false, error: 'already_committed' });
+    expect(await applySuggestion(args, 't')).toEqual({ kind: 'already_committed' });
+    respond(503, { ok: false, error: 'suggestion_not_applied', retryable: true });
+    expect(await applySuggestion(args, 't')).toEqual({ kind: 'unavailable', retryable: true });
+  });
+  it('re-read results carry the served remaining count', async () => {
+    respond(202, { started: true, rereadsRemaining: 2 });
+    expect(await rereadStatement('imp-1', 't')).toEqual({ kind: 'started', rereadsRemaining: 2 });
+    respond(429, { error: 'reread_limit', message: 'm', rereadsRemaining: 0 });
+    expect(await rereadStatement('imp-1', 't')).toEqual({ kind: 'limit', message: 'm', rereadsRemaining: 0 });
   });
 });
 

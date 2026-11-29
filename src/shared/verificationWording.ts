@@ -246,3 +246,53 @@ export function spreadsheetConfirmationDetail(
   }
   return null;
 }
+
+/**
+ * E5 correction panel, Option 1 (owner-approved 2026-11-28, direct): the panel, individual choices and
+ * this wording. Customer-made changes are held until a second reading agrees; the hold sentence itself
+ * is served (rows_corrected_from_text). No Accept-all.
+ */
+export const CORRECTION_TEXT = {
+  heading: (n: number) => `Byte noticed ${n} difference${n === 1 ? '' : 's'} with the statement text`,
+  note: 'Choose which to keep. Byte needs to confirm the changes you make with another reading before this statement can be added.',
+  amountTitle: (statement: string) => `The statement shows ${statement} here`,
+  amountByte: (byte: string) => `Byte read ${byte}`,
+  missingTitle: "The statement shows a transaction Byte didn't read",
+  acceptAmount: "Use the statement's value",
+  keepAmount: "Keep Byte's reading",
+  acceptMissing: 'Add this transaction',
+  keepMissing: 'Leave it out',
+  accepted: 'You changed this from the statement text',
+  kept: "You kept Byte's reading",
+  /** Error text for a choice that couldn't be saved (no state change). */
+  notSaved: "Couldn't save your choice right now. Try again.",
+} as const;
+
+/**
+ * Re-read recovery (owner GO 2026-11-28; this wording owner-approved directly to UI/UX 2026-11-29):
+ * the warning before the tap, and the served remaining count.
+ */
+export const REREAD_TEXT = {
+  discardsCorrections: 'Reading this statement again replaces the changes you accepted. Byte will check the new reading against the statement text.',
+  remaining: (n: number) => `${n} of 3 re-reads left today`,
+} as const;
+
+/**
+ * What the statement's dates are (owner GO 2026-11-28; wording owner-approved directly to UI/UX
+ * 2026-11-29). Only the server's dateBasis decides; posting dates are never called transaction
+ * dates, and an unknown basis makes no claim.
+ */
+export function dateBasisLine(basis: string | null | undefined): string | null {
+  return basis === 'posted' ? 'Dates shown are posting dates from the statement' : null;
+}
+
+/**
+ * The label for a statement's date column (Attachments HQ: evidence.dateBasis, statement-wide).
+ * 'posted' -> "Posting date" (never "Transaction date"); 'transaction' -> "Transaction date";
+ * 'unknown' or anything else -> "Date" (no claim either way).
+ */
+export function dateLabel(basis: string | null | undefined): 'Posting date' | 'Transaction date' | 'Date' {
+  if (basis === 'posted') return 'Posting date';
+  if (basis === 'transaction') return 'Transaction date';
+  return 'Date';
+}

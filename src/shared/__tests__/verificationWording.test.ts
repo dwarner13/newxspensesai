@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   VERIFICATION_PHRASES, LIMITED_VERIFICATION, APPROVE_ACTION, VERIFICATION_FOOTER,
   containsBannedVerificationWord, verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS,
-  CONFIRMATIONS_NEEDING_DETAIL, spreadsheetConfirmationDetail,
+  CONFIRMATIONS_NEEDING_DETAIL, spreadsheetConfirmationDetail, dateBasisLine, dateLabel,
   type ServerReadinessState, type ServerVerification,
 } from '../verificationWording';
 
@@ -122,6 +122,16 @@ describe('verification wording (§16A + plan §4)', () => {
   });
   it('customer-corrected limited approval stays disabled: corrections_confirmed has no label (owner 2026-11-28)', () => {
     expect(CONFIRMATION_LABELS.corrections_confirmed).toBeUndefined();
+  });
+  it('posting dates are said accurately; anything else makes no claim', () => {
+    expect(dateBasisLine('posted')).toBe('Dates shown are posting dates from the statement');
+    for (const b of ['unknown', null, undefined, 'transaction', '']) expect(dateBasisLine(b as never)).toBeNull();
+    expect(dateBasisLine('posted')).not.toMatch(/transaction date/i);
+  });
+  it('date column label: posting dates are never called transaction dates; unknown stays "Date"', () => {
+    expect(dateLabel('posted')).toBe('Posting date');
+    expect(dateLabel('transaction')).toBe('Transaction date');
+    for (const b of ['unknown', null, undefined, '', 'other']) expect(dateLabel(b as never)).toBe('Date');
   });
   it('confirmation labels: one source, keyed by the server codes', () => {
     expect(CONFIRMATION_LABELS).toEqual({
