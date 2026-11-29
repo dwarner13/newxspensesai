@@ -917,9 +917,10 @@ const docSealPayload = (documentId: string, userId: string, textHash: string, pa
 // ocrspace_ocr stays EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
 // 'tesseract' REMOVED (owner GO "BYTE SPATIAL OCR VERIFICATION"): only the browser runs Tesseract today, and
 // browser output is customer-supplied; it returns only with a server path and a pinned model.
-// 'google_vision_rows' (spatially reconstructed rows) is deliberately NOT listed: it stays outside the trusted
-// allowlist until the owner accepts its measured run (a one-line change; until then it reads as same-source → held).
-export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text']);
+// 'google_vision_rows' (spatially reconstructed rows, signed with its reconstruction version) is admitted ONLY by
+// this activation commit, after the owner's acceptance of the measured run. Removing it again is the kill switch
+// (its documents then read as same-source → held).
+export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'google_vision_rows']);
 export const SPATIAL_ROWS_TEXT_CHANNEL = 'google_vision_rows';
 export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
   const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];
