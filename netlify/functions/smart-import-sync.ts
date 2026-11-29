@@ -17,11 +17,12 @@ console.log('[smart-import-sync] MODULE LOADED', new Date().toISOString());
  * - smart-import-init.ts: Creates doc record, returns signed URL
  * - smart-import-finalize.ts: Routes by file type, triggers OCR/parse (async)
  * - smart-import-ocr.ts: Runs OCR, calls normalize-transactions (async)
- * - smart-import-parse-csv.ts: Parses CSV, calls normalize-transactions (async)
+ * - smart-import-parse-csv.ts: reads the stored CSV through the shared spreadsheet reader (section 9; signed)
  * - normalize-transactions.ts: Extracts transactions, saves to staging, sets status='parsed'
  * - commit-import.ts: Moves from staging to final table, categorizes with Tag
  */
 
+import { evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
 import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { getInternalBaseUrl } from './_shared/internalBaseUrl.js';
@@ -978,7 +979,9 @@ export const handler: Handler = async (event) => {
     // The caller's verified JWT, forwarded to normalize-transactions, commit-import and Tag.
     const inboundAuthorization = String(event.headers?.authorization || event.headers?.Authorization || '') || undefined;
     const requestImportRunId = String(body?.importRunId || body?.requestId || '').trim();
-    const autoCommit = true;
+    // Owner GO "SHARED IMPORT APPROVAL", Step 0 (design section 8.2): sync NEVER commits and never approves on the
+    // customer's behalf. Ready imports stop at 'waiting for your approval' with their evaluation recorded.
+    const autoCommit: boolean = false;
     const traceId: string = body?.traceId || event.headers['x-trace-id'] || event.headers['X-Trace-Id'] || `trace_${Date.now()}`;
     const syncDebug = process.env.SMART_IMPORT_SYNC_DEBUG === '1';
     const waitForOcrMsRaw = Number(body?.waitForOcrMs);
@@ -1619,6 +1622,28 @@ export const handler: Handler = async (event) => {
       if (syncDebug) {
         console.log('[smart-import-sync][debug] autoCommit=false, returning ready imports only', { readyImportIds });
       }
+      // Record each ready import's evaluation (what the approval card shows). Fresh read per import,
+      // and only importReadiness is written (never a customerApproval, never approved_at).
+      const importReadiness: Record<string, unknown> = {};
+      for (const importId of readyImportIds) {
+        try {
+          const loaded = await loadReadinessInputs(sb, importId, userId);
+          if (!loaded.ok) { importReadiness[importId] = { state: 'unavailable', reason: loaded.error }; continue; }
+          const inputs = await refreshSealIfRowsChanged(sb, loaded.inputs, importId, userId);
+          const readiness = evaluateReadinessFromInputs({
+            extractedData: inputs.extractedData, sbd: inputs.importRow.statement_breakdown_json, stagedRows: inputs.stagedRows, importId, userId,
+            documentId: inputs.importRow.document_id, stagedFetch: inputs.stagedFetch, stagedTotals: inputs.stagedTotals,
+          });
+          importReadiness[importId] = readiness;
+          const { data: fresh } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();
+          const freshSbd = (fresh?.statement_breakdown_json && typeof fresh.statement_breakdown_json === 'object' ? fresh.statement_breakdown_json : {}) as Record<string, unknown>;
+          await sb.from('imports')
+            .update({ statement_breakdown_json: { ...freshSbd, importReadiness: readiness }, updated_at: new Date().toISOString() })
+            .eq('id', importId).eq('user_id', userId);
+        } catch {
+          importReadiness[importId] = { state: 'unavailable', reason: 'evaluation_failed' };
+        }
+      }
       const noCommitResult: SmartImportSyncResult & Record<string, any> = {
         docIds,
         importIds: readyImportIds,
@@ -1627,6 +1652,7 @@ export const handler: Handler = async (event) => {
         pendingApprovalImportIds: readyImportIds,
         committedImportIds: [],
         approvalRequired: readyImportIds.length > 0,
+        importReadiness,
       };
       return {
         statusCode: 200,
@@ -1642,83 +1668,9 @@ export const handler: Handler = async (event) => {
     const issuesByImport: Record<string, any> = {};
     const committedImportIds: string[] = [];
     
-    console.log('[smart-import-sync] commit loop start', { readyImportIds, count: readyImportIds.length });
-    for (const importId of readyImportIds) {
-      // Check if already committed
-      const { data: importRecord } = await sb
-        .from('imports')
-        .select('status')
-        .eq('id', importId)
-        .eq('user_id', userId)
-        .maybeSingle();
-      
-      console.log('[smart-import-sync] commit loop item', { importId, status: importRecord?.status || 'NOT_FOUND' });
-      if (importRecord?.status === 'committed') {
-        const { count: committedCount } = await sb
-          .from('transactions')
-          .select('id', { count: 'exact', head: true })
-          .eq('import_id', importId)
-          .eq('user_id', userId);
-        totalTransactionCount += committedCount || 0;
-        continue;
-      }
-      
-      // Commit this import
-      try {
-        // Auto-commit path must persist approval server-side before commit gate.
-        const { data: approvalRow } = await sb
-          .from('imports')
-          .select('approved_at')
-          .eq('id', importId)
-          .eq('user_id', userId)
-          .maybeSingle();
-        if (!approvalRow?.approved_at) {
-          const nowIso = new Date().toISOString();
-          await sb
-            .from('imports')
-            .update({ approved_at: nowIso, updated_at: nowIso })
-            .eq('id', importId)
-            .eq('user_id', userId)
-            .eq('status', 'parsed');
-          console.log('[APPROVAL] Auto-approved import for autoCommit', { importId, userId });
-        }
+    // Step 0: the commit loop (with its server-side self-approval) was removed. Commits happen only
+    // through approve-statement + commit-import after the customer's approval.
 
-        const commitRes = await fetchWithTimeout(`${netlifyUrl}/.netlify/functions/commit-import`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            // P0-C1c: commit-import verifies this JWT; x-user-id is only a must-match hint.
-            ...(inboundAuthorization ? { authorization: inboundAuthorization } : {}),
-            'x-user-id': userId,
-            'x-trace-id': traceId,
-          },
-          body: JSON.stringify({ importId }),
-        }, SYNC_DOWNSTREAM_TIMEOUT_MS);
-        
-        if (commitRes.ok) {
-          const commitData = await commitRes.json();
-          const committed = commitData.committed || commitData.insertedCount || 0;
-          totalTransactionCount += committed;
-          committedImportIds.push(importId);
-          if (commitData?.summary) {
-            // Tag as analytics-only data so consumers know this is NOT a display narrative.
-            // Display narratives are rendered exclusively by prime-summary (the sole renderer of
-            // StatementBreakdown written by commit-import). See: prime-summary.ts.
-            summaries[importId] = { ...commitData.summary, _source: 'commit_analytics' };
-          }
-          if (commitData?.issues) {
-            issuesByImport[importId] = commitData.issues;
-          }
-          console.log('[smart-import-sync] Committed import', { importId, committed });
-        } else {
-          const errorText = await commitRes.text();
-          console.error('[smart-import-sync] commit-import failed:', errorText);
-        }
-      } catch (err: any) {
-        console.error('[smart-import-sync] Error calling commit-import:', err);
-      }
-    }
-    
     // ??? TAG AUTO-CATEGORIZE: Fire-and-forget after commit
     // Catches any rows commit-import missed — rule + vendor-memory, no AI
     if (committedImportIds.length > 0) {

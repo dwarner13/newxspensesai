@@ -31,9 +31,12 @@ import { getFirstMoney } from './_shared/money.js';
 import { authenticateUser, claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { currencyHold, type StatementCurrency } from './_shared/statementCurrency.js';
-import { decideReconciliation, type ReconciliationBasis } from './_shared/accountReconciliation.js';
-import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from './_shared/statementPeriodCheck.js';
+import { approvalCheck, commitIsIncome, evaluateReadinessFromInputs, loadDocumentEvidence, pageCoverageHold, readStagedRows, reconciliationGateDecision, stagedTotalsFor, type ReconciliationGateResult, type StagedRow } from './_shared/importReadiness.js';
+// Re-exported: existing callers and tests use commit-import's pageCoverageHold.
+export { pageCoverageHold, type PageCoverageHold } from './_shared/importReadiness.js';
 import { getInternalBaseUrl, InternalBaseUrlError } from './_shared/internalBaseUrl.js';
+import { runPostCommitHandoff } from './_shared/postCommitHandoff.js';
+import { NO_STATEMENT_TOTALS_SENTENCE, ROWS_OUTSIDE_PERIOD_SENTENCE } from '../../src/shared/importHoldSentences';
 import { resolveStatementPeriod } from '../../src/shared/statement-period.js';
 
 const STAGED_ROWS_WAIT_MS = 12000;
@@ -551,12 +554,9 @@ export async function buildStatementBreakdown(args: {
     const needsReview = Boolean(row?.needs_review ?? row?.metadata?.needs_review ?? false);
     const confidence = toNum(row?.confidence ?? row?.metadata?.confidence);
 
-    // Use merchant patterns to detect income (mirrors getTxDirection from frontend)
-    const INCOME_EXACT_BD = /^(PAYMENT|CREDIT|REFUND|DEPOSIT|CASHBACK|REWARD|REBATE|REIMBURSEMENT)$/;
-    const INCOME_CONTAINS_BD = /\b(PAYMENT RECEIVED|PAYMENT THANK YOU|CREDIT ADJUSTMENT|REFUND|DEPOSIT|E-TRANSFER IN|PAYROLL)\b/;
-    const merchantUpper = String(row?.merchant || row?.description || '').toUpperCase().trim();
-    const isIncomeTx = typeText === 'income' || typeText === 'credit' ||
-                       INCOME_EXACT_BD.test(merchantUpper) || INCOME_CONTAINS_BD.test(merchantUpper);
+    // AR-1b (Prime HQ P5): ONE income rule. The breakdown uses commit's own rule (importReadiness.commitIsIncome)
+    // instead of its former copy of the same patterns; a committed row's type was set by that rule at commit.
+    const isIncomeTx = typeText === 'credit' || commitIsIncome({ merchant: row?.merchant, description: row?.description, type: row?.type });
     const isDebitTx = !isIncomeTx;
     if (isIncomeTx) totalCredits += absAmount;
     if (isDebitTx) totalDebits += absAmount;
@@ -787,64 +787,12 @@ async function reconcileAgainstPrintedTotals(
   }
 }
 
-export type PageCoverageHold = {
-  reason: string;
-  pagesRead: number;
-  pagesTotal: number;
-  message: string;
-};
-
-/**
- * Hold when the OCR pass recorded that it did not read every page of the statement
- * (extracted_data.pageCoverage.incomplete: page cap, early stop or failed pages; AR-1c §C6 'partial',
- * extraction confidence 'partial_pages'). Returns null when complete or when no coverage was
- * recorded: the main path reads every page, and the totals gate still applies to it.
- */
-export function pageCoverageHold(extractedData: unknown): PageCoverageHold | null {
-  const cov = (extractedData as { pageCoverage?: Record<string, unknown> } | null | undefined)?.pageCoverage;
-  if (!cov || cov.incomplete !== true) return null;
-  const pagesRead = Number(cov.pagesRead) || 0;
-  const pagesTotal = Number(cov.pagesTotal) || 0;
-  const reason = String(cov.reason || 'incomplete');
-  // Only real options: while coverage is incomplete every commit of this import is refused, and no path
-  // merges separately uploaded pages, so the customer's action is a fresh upload of the whole statement.
-  // (Importing what was read, with the missing pages acknowledged, would be an owner decision.)
-  const message =
-    reason === 'pages_failed' || pagesRead >= pagesTotal
-      ? `Only ${pagesRead} of ${pagesTotal} pages of this statement could be read, so it wasn't imported. You can upload a clearer copy of the full statement to try reading every page.`
-      : pagesTotal === pagesRead + 1
-        ? `Page ${pagesTotal} of this statement wasn't read, so it wasn't imported. You can upload the full statement again to try reading every page.`
-        : `Pages ${pagesRead + 1}–${pagesTotal} of this statement weren't read, so it wasn't imported. You can upload the full statement again to try reading every page.`;
-  return { reason, pagesRead, pagesTotal, message };
-}
-
 async function runReconciliationGate(
   sb: any,
   importId: string,
   userIdText: string,
   transactionsToInsert: Array<{ amount?: number | string | null }>
-): Promise<{
-  gated: boolean;
-  reason: string;
-  /** independent | same_source | limited | failed (absent on other early holds). */
-  verification?: 'independent' | 'same_source' | 'limited' | 'failed';
-  /** What the decision used (recorded with the verification state; never changes the decision). */
-  evidence?: { decidedBy: string; method: string | null; totalsComparison: string | null; periodCheck?: string };
-  details?: {
-    bank_total_deducted: number;
-    bank_total_added: number;
-    row_total_deducted: number;
-    row_total_added: number;
-    delta_deducted: number;
-    delta_added: number;
-    tolerance: number;
-    source: string;
-    /** Batch 2: 'totals' or 'balance_identity'. */
-    method?: string;
-  };
-}> {
-  const TOLERANCE = 0.05;
-
+): Promise<ReconciliationGateResult> {
   const { data: importRow, error: readErr } = await sb
     .from('imports')
     .select('statement_breakdown_json')
@@ -857,179 +805,7 @@ async function runReconciliationGate(
     return { gated: true, reason: 'sbd_read_failed' };
   }
 
-  const sbd = importRow?.statement_breakdown_json;
-  const stmtTotals =
-    sbd && typeof sbd === 'object' ? (sbd as Record<string, unknown>).statementTotals : null;
-
-  if (!stmtTotals || typeof stmtTotals !== 'object') {
-    // Check for user-attested balances stored as a sibling key
-    const attested = sbd && typeof sbd === 'object' ? (sbd as Record<string, unknown>).attestedBalances : null;
-    if (attested && typeof attested === 'object') {
-      const ab = attested as Record<string, unknown>;
-      const opening = Number(ab.openingBalance);
-      const closing = Number(ab.closingBalance);
-      if (Number.isFinite(opening) && Number.isFinite(closing)) {
-        // Derive expected totals from rows + attested balances using identity:
-        //   opening - totalDeducted + totalAdded = closing
-        // We have rows, so compute row sums here (same logic as the normal gate path below)
-        let rowDed = 0;
-        let rowAdd = 0;
-        for (const tx of transactionsToInsert) {
-          const amt = Number((tx as any)?.amount);
-          if (!Number.isFinite(amt)) continue;
-          if (amt < 0) rowDed += Math.abs(amt);
-          else if (amt > 0) rowAdd += amt;
-        }
-        rowDed = round2(rowDed);
-        rowAdd = round2(rowAdd);
-        const expectedClosing = round2(opening - rowDed + rowAdd);
-        const discrepancy = Math.abs(expectedClosing - closing);
-        const reconciled = discrepancy <= TOLERANCE;
-        console.log('[CommitImport][Gate] Attested-balance reconciliation', {
-          importId, opening, closing, rowDed, rowAdd,
-          expectedClosing, discrepancy, reconciled,
-          attestedBy: ab.attestedBy, attestedAt: ab.attestedAt,
-        });
-        return {
-          gated: !reconciled,
-          reason: reconciled ? 'attested_reconciled' : 'attested_discrepancy',
-          details: {
-            bank_total_deducted: rowDed,
-            bank_total_added: rowAdd,
-            row_total_deducted: rowDed,
-            row_total_added: rowAdd,
-            delta_deducted: round2(discrepancy),
-            delta_added: 0,
-            tolerance: TOLERANCE,
-            source: `user_attested:${String(ab.attestedBy || 'unknown')}`,
-          },
-        };
-      }
-    }
-    console.warn('[CommitImport][Gate] HELD — no statementTotals and no attested balances', { importId });
-    return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
-  }
-
-  const totalsObj = stmtTotals as Record<string, unknown>;
-  // Batch 1 (owner 2026-11-28): a total that is not printed is null (normalize records only figures
-  // found in the statement's own text), never 0.
-  const absent = (v: unknown) => v === null || v === undefined;
-  const dRaw = totalsObj.totalDeducted;
-  const aRaw = totalsObj.totalAdded;
-  if ((!absent(dRaw) && !Number.isFinite(Number(dRaw))) || (!absent(aRaw) && !Number.isFinite(Number(aRaw)))) {
-    console.warn('[CommitImport][Gate] statementTotals present but values non-finite, blocking commit (data problem)', { importId });
-    return {
-      gated: true,
-      reason: 'invalid_statement_totals',
-      details: {
-        bank_total_deducted: 0,
-        bank_total_added: 0,
-        row_total_deducted: 0,
-        row_total_added: 0,
-        delta_deducted: 0,
-        delta_added: 0,
-        tolerance: TOLERANCE,
-        source: 'invalid_statement_totals',
-      },
-    };
-  }
-  const bankDeducted = absent(dRaw) ? null : Number(dRaw);
-  const bankAdded = absent(aRaw) ? null : Number(aRaw);
-
-  let rowDeducted = 0;
-  let rowAdded = 0;
-  for (const tx of transactionsToInsert) {
-    const amt = Number((tx as any)?.amount);
-    if (!Number.isFinite(amt)) continue;
-    if (amt < 0) rowDeducted += Math.abs(amt);
-    else if (amt > 0) rowAdded += amt;
-  }
-  rowDeducted = round2(rowDeducted);
-  rowAdded = round2(rowAdded);
-  const source = String(totalsObj.source || 'unknown');
-
-  // Batch 2 (owner 2026-11-28): account-specific reconciliation (_shared/accountReconciliation.ts).
-  // Claude's totals are oriented by the statement's own arithmetic for owed accounts (card / line of
-  // credit); statements that print only opening and closing balances are checked with the balance
-  // identity, using label-anchored balances only. Orientation applies only to Claude's own totals.
-  const rawBasis = (sbd as Record<string, unknown>)?.reconciliationBasis as ReconciliationBasis | undefined;
-  const basis: ReconciliationBasis | null = rawBasis && typeof rawBasis === 'object'
-    ? { ...rawBasis, totalsOrientation: source === 'claude_vision' ? rawBasis.totalsOrientation : 'as_named' }
-    : null;
-  // Step 4 (owner GO 2026-11-28): when totals read from the statement's OWN text (a channel different
-  // from the rows: printedTotalsSources.ocr_text, e.g. the universal reader) exist, they decide. A match
-  // is 'independent'; a mismatch holds, even if the same-source totals agree (AR-1c §C5: independent
-  // disagreement holds). Their orientation comes from the labels, so no swap is ever applied.
-  const check = (sbd as Record<string, unknown>)?.printedTotalsCheck as { rowsSource?: string } | undefined;
-  const indSrc = ((sbd as Record<string, unknown>)?.printedTotalsSources as Record<string, Record<string, unknown> | undefined> | undefined)?.ocr_text;
-  const indD = indSrc && typeof indSrc.totalDeducted === 'number' && Number.isFinite(indSrc.totalDeducted) ? indSrc.totalDeducted : null;
-  const indA = indSrc && typeof indSrc.totalAdded === 'number' && Number.isFinite(indSrc.totalAdded) ? indSrc.totalAdded : null;
-  const useIndependent = Boolean(check?.rowsSource && check.rowsSource !== 'ocr_text' && indD !== null && indA !== null);
-  const chosenSource = useIndependent ? String(indSrc?.source || 'ocr_text') : source;
-  const decision = useIndependent
-    ? decideReconciliation({ totalDeducted: indD, totalAdded: indA }, basis ? { ...basis, totalsOrientation: 'as_named' } : null, rowDeducted, rowAdded)
-    : decideReconciliation({ totalDeducted: bankDeducted, totalAdded: bankAdded }, basis, rowDeducted, rowAdded);
-  if (decision.state === 'limited') {
-    console.warn('[CommitImport][Gate] HELD — no printed totals or anchored balances to check against (limited verification)', { importId });
-    return { gated: true, reason: 'no_statement_totals', verification: 'limited' };
-  }
-  const expected = decision.expected && 'out' in decision.expected ? decision.expected : null;
-  const deltaDeducted = expected ? Math.abs(rowDeducted - expected.out) : 0;
-  const deltaAdded = expected ? Math.abs(rowAdded - expected.in) : 0;
-
-  console.log('[CommitImport][Gate] Reconciliation check', {
-    importId,
-    method: decision.method,
-    accountClass: basis?.accountClass ?? null,
-    orientation: basis?.totalsOrientation ?? null,
-    bank: { deducted: bankDeducted, added: bankAdded, source, decidedBy: chosenSource },
-    row: { deducted: rowDeducted, added: rowAdded },
-    tolerance: TOLERANCE,
-  });
-
-  // Step 6 (E4), first check: every row inside the statement's printed period (read from its own text
-  // by normalize). Totals cannot see a wrong date (adversarial A4). Unavailable → recorded, no effect.
-  const periodCheck = checkRowsWithinPeriod(
-    (sbd as Record<string, unknown>)?.printedPeriodFromText as PrintedPeriod | undefined,
-    transactionsToInsert.map((tx) => (tx as { date?: unknown })?.date),
-    { owedAccount: basis?.accountClass === 'owed' },
-  );
-  const outsidePeriod = decision.state === 'reconciled' && periodCheck.status === 'rows_outside_period';
-  const failed = decision.state === 'failed' || outsidePeriod;
-  // Recorded separately from the gate decision (owner: keep extraction accuracy, independent
-  // verification and import readiness apart). 'independent' only when the printed totals came from a
-  // different channel than the rows (AR-1c §C5); totals read by the same reader as the rows are
-  // 'same_source', never called independent.
-  const totalsChannel = chosenSource === 'claude_vision' ? 'claude_vision' : 'ocr_text';
-  const verification = failed
-    ? 'failed'
-    : check?.rowsSource && check.rowsSource !== totalsChannel ? 'independent' : 'same_source';
-
-  return {
-    gated: failed,
-    reason: outsidePeriod ? 'rows_outside_period' : failed ? 'reconciliation_failed' : 'reconciled',
-    verification,
-    // Prime HQ P5 note on Step 4: when Claude's totals and the independent reading disagree but the rows
-    // match the independent one, Claude misread its totals, not its rows. That is recorded, not held.
-    evidence: {
-      decidedBy: chosenSource,
-      method: decision.method,
-      totalsComparison: ((sbd as Record<string, unknown>)?.printedTotalsCheck as { comparison?: string } | undefined)?.comparison ?? null,
-      // Owner: distinguish a printed period from the estimated 45-day window; 'unavailable' is never a pass.
-      periodCheck: describePeriodCheck(periodCheck),
-    },
-    details: {
-      bank_total_deducted: expected ? expected.out : (bankDeducted ?? 0),
-      bank_total_added: expected ? expected.in : (bankAdded ?? 0),
-      row_total_deducted: rowDeducted,
-      row_total_added: rowAdded,
-      delta_deducted: round2(deltaDeducted),
-      delta_added: round2(deltaAdded),
-      tolerance: TOLERANCE,
-      source,
-      method: decision.method ?? undefined,
-    },
-  };
+  return reconciliationGateDecision(importRow?.statement_breakdown_json, transactionsToInsert, importId);
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -1255,6 +1031,11 @@ export const handler: Handler = async (event, context) => {
         importId,
         status: importRecord.status,
       });
+      // Retry-safe post-commit handoff: re-runs only the parts not yet finished (Byte notice, Tag).
+      const postCommit = await runPostCommitHandoff({
+        sb, importId, userId: userIdText, authorization: inboundAuthorization,
+        documentId: importRecord?.document_id ? String(importRecord.document_id) : null, committedCount: 0, durationMs: 0,
+      }).catch(() => null);
       return {
         statusCode: 200,
         headers,
@@ -1262,7 +1043,9 @@ export const handler: Handler = async (event, context) => {
           ok: true,
           idempotent: true,
           status: 'committed',
+          error: 'already_committed',
           importId,
+          postCommit,
           message: 'Import already committed; no action needed.',
         }),
       };
@@ -1507,12 +1290,12 @@ export const handler: Handler = async (event, context) => {
     // 4. Read staged transactions for this import
     // SECURITY: Always filter by user_id from auth header to prevent cross-user access
     console.log('[CommitImport] Fetching staged transactions', { importId });
-    const { data: stagedRows, error: stagingError } = await sb
-      .from('transactions_staging')
-      .select('id, user_id, import_id, data_json, hash, parsed_at')
-      .eq('import_id', importId)
-      .eq('user_id', userIdText) // Critical: Use userId from auth header, not from client
-      .order('parsed_at', { ascending: true });
+    // Prime HQ P5 note 3: every staged row, paged (no silent 1,000-row cap). The SAME read is evaluated,
+    // fingerprinted and inserted; an incomplete read is never committed.
+    const stagedRead = await readStagedRows(sb, importId, userIdText);
+    const stagedRows = stagedRead.ok ? stagedRead.rows : null;
+    const stagingError = stagedRead.ok ? null : { message: 'staged_rows_read_failed' };
+    const stagedFetch = stagedRead.ok ? stagedRead.fetch : { complete: false, truncated: false, rowsFetched: 0 };
     
     console.log('[CommitImport] Staged transactions fetched', { 
       count: stagedRows?.length || 0,
@@ -1556,6 +1339,67 @@ export const handler: Handler = async (event, context) => {
       };
     }
 
+    // P4: a LIMITED statement (owner section 3 evidence + the customer's acknowledgement) that passed the approval
+    // check below. Only then does the legacy gate's 'no_statement_totals' hold not apply; every other hold does.
+    let limitedApproved = false;
+    // Owner GO "SHARED IMPORT APPROVAL" (design §8.4 / §8.10): commit only what the customer approved.
+    // The evaluation runs on the SAME staged-row read that is transformed and inserted below (one read),
+    // with the document's page coverage and the import's evidence read fresh. A statement the gate would
+    // hold falls through to the existing hold responses (unchanged). A ready statement needs the
+    // customer's signed approval of THIS evaluation of THESE rows, or nothing is inserted.
+    {
+      const { data: apprImport, error: apprImportErr } = await sb
+        .from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userIdText).maybeSingle();
+      let apprExtracted: unknown = null;
+      let apprDocErr = false;
+      if (documentId) {
+        const { data: apprDoc, error: e } = await sb
+          .from('user_documents').select('extracted_data').eq('id', String(documentId)).eq('user_id', userIdText).maybeSingle();
+        apprDocErr = Boolean(e);
+        // Plan 8.14: with the server-only authoritative run attached (absent → not verified).
+        apprExtracted = await loadDocumentEvidence(sb, String(documentId), userIdText, apprDoc?.extracted_data ?? null);
+      }
+      if (apprImportErr || apprDocErr) {
+        return { statusCode: 503, headers, body: JSON.stringify({ ok: false, error: 'approval_check_unavailable', retryable: true, importId }) };
+      }
+      const apprSbd = (apprImport?.statement_breakdown_json || {}) as Record<string, unknown>;
+      const stagedTotals = await stagedTotalsFor(stagedRows as StagedRow[], stagedFetch);
+      const readiness = evaluateReadinessFromInputs({
+        extractedData: apprExtracted, sbd: apprSbd, stagedRows: stagedRows as StagedRow[], importId, userId: userIdText,
+        documentId: documentId ? String(documentId) : null, stagedFetch, stagedTotals,
+      });
+      if (readiness.reason === 'read_incomplete') {
+        return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'read_incomplete', importId, readiness }) };
+      }
+      const LEGACY_GATE_HOLDS = new Set(['pages_not_read', 'currency_not_supported', 'currency_unclear', 'reconciliation_failed', 'no_statement_totals', 'rows_outside_period', 'invalid_statement_totals', 'sbd_read_failed', 'no_staged_rows']);
+      if (readiness.state !== 'ready' && !(readiness.state === 'limited' && readiness.approvable) && readiness.reason !== 'evidence_unverified' && !LEGACY_GATE_HOLDS.has(readiness.reason) && readiness.evidence.held?.code !== 'no_statement_totals') {
+        console.warn('[CommitImport][Approval] HELD — not approvable', { importId, code: readiness.evidence.held?.code });
+        return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: readiness.evidence.held?.code || 'not_approvable', importId, status: 'parsed_unreconciled', readiness }) };
+      }
+      if (readiness.reason === 'evidence_unverified') {
+        // Owner decision 3: missing / invalid / modified / stale evidence is never committed. The legacy
+        // gate below does not know about the seal, so this hold is returned here.
+        console.warn('[CommitImport][Evidence] HELD — evidence not server-verified', { importId, seal: (readiness.evidence.held?.details as { seal?: string } | null)?.seal });
+        return { statusCode: 422, headers, body: JSON.stringify({ ok: false, success: false, error: 'evidence_unverified', importId, status: 'parsed_unreconciled', readiness }) };
+      }
+      if (readiness.state === 'ready' || (readiness.state === 'limited' && readiness.approvable)) {
+        const check = approvalCheck(apprSbd.customerApproval, readiness, { importId, userId: userIdText });
+        if (!check.ok) {
+          console.warn('[CommitImport][Approval] refused', { importId, code: check.code });
+          return {
+            statusCode: 409,
+            headers,
+            body: JSON.stringify({ ok: false, success: false, error: check.code, importId, readiness }),
+          };
+        }
+        // A statement limited on section 3 evidence, or a customer-attested spreadsheet (section 9): neither has printed
+        // totals, so only the legacy 'no_statement_totals' hold is lifted for them; every other hold still applies.
+        limitedApproved = readiness.state === 'limited' && (
+          (readiness.limitedApproval === 'limited' && readiness.reason === 'no_statement_totals')
+          || (readiness.limitedApproval === 'customer_attested' && readiness.reason === 'customer_confirmation_required'));
+      }
+    }
+
     // 4. Transform and categorize transactions
     // Use Tag learning to categorize transactions that don't have a category yet
     console.log('[CommitImport] Transforming and categorizing transactions', { count: stagedRows.length });
@@ -1565,29 +1409,8 @@ export const handler: Handler = async (event, context) => {
         
         // Determine transaction type (income vs expense)
         const amount = Number(tx.amount) || 0;
-        const merchant = String(tx.merchant || tx.vendor || tx.vendor_normalized || '').toUpperCase().trim();
-        const description = String(tx.description || tx.memo || '').toUpperCase().trim();
-        const INCOME_EXACT = /^(PAYMENT|CREDIT|REFUND|DEPOSIT|CASHBACK|REWARD|REBATE|REIMBURSEMENT)$/;
-        const INCOME_CONTAINS = /\b(PAYMENT RECEIVED|PAYMENT THANK YOU|CREDIT ADJUSTMENT|REFUND|DEPOSIT|E-TRANSFER IN|PAYROLL)\b/;
-        // For credit card statements, positive amounts are PURCHASES (expenses), not income.
-        // Only treat as income if: merchant matches income pattern, or type is explicitly 'income',
-        // or direction is 'in'. Never use type='Credit' or type='credit' as income indicator —
-        // those are credit card transaction labels, not income signals.
-        const isCreditCardStatement = tx.statementType === 'credit_card';
-        const isIncome = !isCreditCardStatement && (
-          INCOME_EXACT.test(merchant) ||
-          INCOME_CONTAINS.test(merchant) ||
-          INCOME_CONTAINS.test(description)
-        ) ||
-          tx.type === 'income' ||
-          tx.direction === 'in' ||
-          tx.is_credit === true ||
-          // Bank statements: normalize-transactions sets type='Credit' for any
-          // row with rawAmount >= 0 (its line 1137). That IS the income signal
-          // for bank rows. The !isCreditCardStatement guard above already
-          // scopes this - credit-card statements label purchases as 'Credit',
-          // which we correctly ignore in that branch.
-          (tx.type === 'Credit' && !isCreditCardStatement);
+        // Moved unchanged to importReadiness.commitIsIncome (the approval card's preview uses the same rule).
+        const isIncome = commitIsIncome(tx);
         
         // If transaction doesn't have a category, use Tag learning to categorize it
         let category = tx.category || tx.category_suggested;
@@ -1715,7 +1538,7 @@ export const handler: Handler = async (event, context) => {
     // PATCH2: Reconciliation gate. Runs BEFORE insert so failed parses
     // do not pollute the transactions table.
     const gateResult = await runReconciliationGate(sb, importId, userIdText, transactionsToInsert);
-    if (gateResult.gated) {
+    if (gateResult.gated && !(limitedApproved && gateResult.reason === 'no_statement_totals')) {
       const gateNow = new Date().toISOString();
       console.warn('[CommitImport][Gate] BLOCKED commit, marking import parsed_unreconciled', {
         importId,
@@ -1751,9 +1574,9 @@ export const handler: Handler = async (event, context) => {
           reason: gateResult.reason,
           verification: gateResult.verification ?? null,
           message: gateResult.reason === 'no_statement_totals'
-            ? "We couldn't check this statement against printed totals because none were found on it, so it wasn't imported."
+            ? NO_STATEMENT_TOTALS_SENTENCE
             : gateResult.reason === 'rows_outside_period'
-              ? "Some transactions read from this statement are dated outside its statement period, so it's on hold and hasn't been added to your account."
+              ? ROWS_OUTSIDE_PERIOD_SENTENCE
               : 'Row totals do not match printed statement totals. Import marked parsed_unreconciled.',
           importId,
           status: 'parsed_unreconciled',
@@ -2171,6 +1994,13 @@ export const handler: Handler = async (event, context) => {
       committedCount,
     });
 
+    // Owner "SHARED IMPORT APPROVAL FOLLOW-UP": after THIS successful, customer-approved commit only: Byte's
+    // import-completed notice and Tag's categorization of this import (retry-safe; recorded on the import).
+    const postCommit = await runPostCommitHandoff({
+      sb, importId, userId: userIdText, authorization: inboundAuthorization,
+      documentId: documentId ? String(documentId) : null, committedCount, durationMs: 0,
+    }).catch(() => null);
+
     // Return success response with inserted transaction details, summary, issues, and deterministic breakdown
     return {
       statusCode: 200,
@@ -2179,6 +2009,7 @@ export const handler: Handler = async (event, context) => {
         success: true,
         ok: true, // Keep for backward compatibility
         importId,
+        postCommit,
         insertedCount: committedCount,
         committed: committedCount, // Keep for backward compatibility
         documentId: documentId || null,

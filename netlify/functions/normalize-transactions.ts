@@ -10,9 +10,11 @@
 import type { Handler } from '@netlify/functions';
 import { mergePrintedTotals, recordRowsSource, rowsSourceFromViaMethod } from './_shared/printedTotals.js';
 import { classifyTotalsProvenance } from './_shared/totalsEvidence.js';
-import { buildReconciliationBasis } from './_shared/accountReconciliation.js';
+import { buildReconciliationBasis, detectAccountClass } from './_shared/accountReconciliation.js';
+import { matchTransactions } from './_shared/transactionMatch.js';
 import { readPrintedTotalsUniversal } from './_shared/universalTotalsReader.js';
 import { readPrintedPeriodFromText } from './_shared/statementPeriodCheck.js';
+import { documentTextVerified, EVIDENCE_SBD_KEYS, loadDocumentEvidence, pickEvidence, writeEvidenceSeal } from './_shared/importReadiness.js';
 import { createHash } from 'crypto';
 import { admin } from './_shared/supabase.js';
 import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
@@ -728,7 +730,7 @@ async function processNormalizationInBackground(
   userId: string,
   documentId: string,
   importRunId?: string,
-  options?: { includeAllAccounts?: boolean; transientOcrText?: string; transientOcrTextHash?: string | null; transientOcrTextLength?: number }
+  options?: { includeAllAccounts?: boolean; transientOcrText?: string; transientOcrTextHash?: string | null; transientOcrTextLength?: number; callerVia?: 'job_token' | 'user_jwt' }
 ): Promise<NormalizationResult> {
   const sb = admin();
   const userIdText = String(userId);
@@ -777,6 +779,12 @@ async function processNormalizationInBackground(
     const transientText = String(options?.transientOcrText || '');
     const transientTextPathActive = transientText.trim().length > 0;
     const ocrInputText = transientText || doc?.ocr_text || "";
+    // Owner decision 3 / Prime HQ P5: the text the evidence is derived from must be server-written. Text
+    // passed in the request counts only from an internal job (OCR worker / CSV parser); stored text only
+    // with the OCR worker's signature. Otherwise the evidence is not sealed (held, 'evidence_unverified').
+    let documentTextTrusted = transientTextPathActive
+      ? options?.callerVia === 'job_token'
+      : documentTextVerified(String(documentId), userIdText, doc?.ocr_text, await loadDocumentEvidence(sb, String(documentId), userIdText, doc?.extracted_data));
     const guardrailedInput = await sanitizePreCategorizationText(ocrInputText, userIdText, documentId);
     let guardedOcrInputText = guardrailedInput.text;
     let hasOcrText = guardedOcrInputText.trim().length > 0;
@@ -1075,10 +1083,12 @@ async function processNormalizationInBackground(
       try {
         const { data: freshDoc } = await sb
           .from('user_documents')
-          .select('ocr_text, ocr_text_length')
+          .select('ocr_text, ocr_text_length, extracted_data')
           .eq('id', documentId)
           .maybeSingle();
         const persistedOcrText = String(freshDoc?.ocr_text || '').trim();
+        // The recovered text is trusted only with the OCR worker's signature over exactly this text.
+        documentTextTrusted = documentTextVerified(String(documentId), userIdText, freshDoc?.ocr_text, await loadDocumentEvidence(sb, String(documentId), userIdText, freshDoc?.extracted_data));
         if (persistedOcrText.length > 0) {
           console.log('[normalize-transactions] Recovered persisted OCR text after lock acquisition', {
             documentId,
@@ -1095,6 +1105,42 @@ async function processNormalizationInBackground(
           error: e?.message || String(e),
         });
       }
+    }
+
+    // Owner decision 3 (AI Architecture HQ seal review): this run writes the verification evidence from
+    // scratch and seals ONLY what it wrote. Evidence already stored (an earlier run, or written by anyone
+    // else) is cleared first; each of this run's writes is recorded in memory; the seal at the end is made
+    // only if the stored evidence equals that record exactly (otherwise no seal → held).
+    // AI Architecture HQ (required fix): evidence keys come ONLY from this run's memory, never from a read-back.
+    // Each write is { read-back WITHOUT any evidence key, ...evidenceWritten, <this step's computed key> }, so
+    // evidence injected into the stored JSON between the reset and any write is overwritten (or dropped) at
+    // that write, and anything injected after the last write makes the seal comparison fail (held).
+    const evidenceWritten: Record<string, unknown> = {};
+    const memBase = (readBack: Record<string, unknown>): Record<string, unknown> => {
+      const out: Record<string, unknown> = { ...readBack };
+      for (const k of EVIDENCE_SBD_KEYS) delete out[k];
+      return { ...out, ...evidenceWritten };
+    };
+    const noteEvidence = (sbdWritten: unknown) => {
+      for (const [k, v] of Object.entries(pickEvidence(sbdWritten))) if (v !== null && v !== undefined) evidenceWritten[k] = v;
+    };
+    // Safe reprocessing (plan 8.15): a customer re-read re-stages THIS import's rows. Honoured only on the
+    // job-token path (the OCR worker after a fresh read) and only while this run holds the normalizing lock,
+    // which a committed import can never be in.
+    let rereadRestage = false;
+    try {
+      const { data: resetRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();
+      const resetSbd = { ...((resetRow?.statement_breakdown_json || {}) as Record<string, unknown>) };
+      rereadRestage = options?.callerVia === 'job_token' && (resetSbd.reread as { pending?: unknown } | undefined)?.pending === true;
+      if (rereadRestage) {
+        delete resetSbd.customerApproval;
+        resetSbd.reread = { pending: false, restagedAt: new Date().toISOString() };
+      }
+      for (const k of EVIDENCE_SBD_KEYS) delete resetSbd[k];
+      delete resetSbd.evidenceSeal;
+      await sb.from('imports').update({ statement_breakdown_json: resetSbd }).eq('id', importRecord.id);
+    } catch {
+      // If the reset fails, stale evidence stays and the seal comparison below refuses to seal (held).
     }
 
     // Capture bank-printed statement totals from raw OCR text BEFORE any extraction
@@ -1114,9 +1160,11 @@ async function processNormalizationInBackground(
         const periodSbd = periodSbdRow?.statement_breakdown_json && typeof periodSbdRow.statement_breakdown_json === 'object'
           ? (periodSbdRow.statement_breakdown_json as Record<string, unknown>)
           : {};
+        const periodPayload = { ...memBase(periodSbd), printedPeriodFromText: printedPeriodEarly };
         await sb.from('imports')
-          .update({ statement_breakdown_json: { ...periodSbd, printedPeriodFromText: printedPeriodEarly }, updated_at: new Date().toISOString() })
+          .update({ statement_breakdown_json: periodPayload, updated_at: new Date().toISOString() })
           .eq('id', importRecord.id);
+        noteEvidence(periodPayload);
       }
       if (bmoTotalsEarly) {
         const { data: importSbdRowEarly } = await sb
@@ -1131,7 +1179,7 @@ async function processNormalizationInBackground(
         // Architecture A' + AR-1c §C5 (owner GO 2026-11-26): every printed-total source is kept
         // (printedTotalsSources / flatTextTotals); flat-text totals never overwrite Vision totals.
         const mergedSbdEarly: Record<string, unknown> = {
-          ...mergePrintedTotals(existingSbdEarly, bmoTotalsEarly),
+          ...mergePrintedTotals(memBase(existingSbdEarly), bmoTotalsEarly),
           ...(printedPeriodEarly ? { printedPeriodFromText: printedPeriodEarly } : {}),
         };
         const totalsKey = (mergedSbdEarly.statementTotals as { source?: unknown } | undefined)?.source === bmoTotalsEarly.source
@@ -1144,6 +1192,7 @@ async function processNormalizationInBackground(
             updated_at: new Date().toISOString(),
           })
           .eq('id', importRecord.id);
+        noteEvidence(mergedSbdEarly);
         console.log('[normalize-transactions] Captured BMO statement totals (early)', {
           importId: importRecord.id,
           totalDeducted: bmoTotalsEarly.totalDeducted,
@@ -1174,13 +1223,15 @@ async function processNormalizationInBackground(
         importSbdRowCur?.statement_breakdown_json && typeof importSbdRowCur.statement_breakdown_json === 'object'
           ? (importSbdRowCur.statement_breakdown_json as Record<string, unknown>)
           : {};
+      const currencyPayload = { ...memBase(existingSbdCur), statementCurrency };
       await sb
         .from('imports')
         .update({
-          statement_breakdown_json: { ...existingSbdCur, statementCurrency },
+          statement_breakdown_json: currencyPayload,
           updated_at: new Date().toISOString(),
         })
         .eq('id', importRecord.id);
+      noteEvidence(currencyPayload);
       console.log('[normalize-transactions] Statement currency', {
         importId: importRecord.id,
         code: statementCurrency.code,
@@ -1199,7 +1250,7 @@ async function processNormalizationInBackground(
       .select('id', { count: 'exact', head: true })
       .eq('import_id', importRecord.id);
 
-    if ((existingStagingCount || 0) > 0) {
+    if ((existingStagingCount || 0) > 0 && !rereadRestage) {
       console.log('[normalize-transactions] Staging already populated, skipping', {
         importId: importRecord.id,
         stagedCount: existingStagingCount,
@@ -1387,10 +1438,12 @@ async function processNormalizationInBackground(
                 .select('statement_breakdown_json')
                 .eq('id', importRecord.id)
                 .maybeSingle();
-              const existingSbd =
+              // Evidence (printedTotalsSources, totalsProvenance, calculatedTotals …) from this run's memory only.
+              const existingSbd = memBase(
                 sbdRow?.statement_breakdown_json && typeof sbdRow.statement_breakdown_json === 'object'
                   ? (sbdRow.statement_breakdown_json as Record<string, unknown>)
-                  : {};
+                  : {},
+              );
               const withEvidence: Record<string, unknown> = {
                 ...(anyPrinted ? mergePrintedTotals(existingSbd, visionTotals) : existingSbd),
                 totalsProvenance: {
@@ -1415,6 +1468,7 @@ async function processNormalizationInBackground(
                   updated_at: new Date().toISOString(),
                 })
                 .eq('id', importRecord.id);
+              noteEvidence(withEvidence);
               console.log('[normalize-transactions] Vision statementTotals persisted', {
                 importId: importRecord.id,
                 totalDeducted: visionTotals.totalDeducted,
@@ -1632,10 +1686,12 @@ async function processNormalizationInBackground(
           sbdRowRows?.statement_breakdown_json && typeof sbdRowRows.statement_breakdown_json === 'object'
             ? (sbdRowRows.statement_breakdown_json as Record<string, unknown>)
             : {};
+        const rowsSourcePayload = recordRowsSource(memBase(existingSbdRows), rowsSourceFromViaMethod(viaMethod));
         await sb
           .from('imports')
-          .update({ statement_breakdown_json: recordRowsSource(existingSbdRows, rowsSourceFromViaMethod(viaMethod)), updated_at: new Date().toISOString() })
+          .update({ statement_breakdown_json: rowsSourcePayload, updated_at: new Date().toISOString() })
           .eq('id', importRecord.id);
+        noteEvidence(rowsSourcePayload);
       } catch (rowsSourceErr: unknown) {
         console.warn('[normalize-transactions] Failed to record rows source (non-fatal)', {
           importId: importRecord.id,
@@ -1766,6 +1822,15 @@ async function processNormalizationInBackground(
     });
 
     // 5. Save to transactions_staging
+    if (rereadRestage) {
+      // Replace ONLY this uncommitted import's staged rows with the fresh read's (never transactions, never
+      // another import). A failure here leaves no seal (held), and the customer can re-read again.
+      const { error: clearErr } = await sb.from('transactions_staging').delete().eq('import_id', importRecord.id).eq('user_id', userIdText);
+      if (clearErr) {
+        await releaseNormalizationLock();
+        return { ok: false, error: { code: 'restage_clear_failed', message: clearErr.message }, importId: importRecord.id };
+      }
+    }
     if (dedupedStagingRows.length > 0) {
       const { error: stagingError } = await sb
         .from('transactions_staging')
@@ -1958,6 +2023,40 @@ async function processNormalizationInBackground(
     }
 
     console.log(`[normalize-transactions] Successfully normalized ${stagingRows.length} transactions for import ${importRecord.id}`);
+    // E4 (Step 6; joint review 9.9): every staged row found again, one-to-one, in the statement's own text (a
+    // channel other than the row extractor). Evidence from memory (memBase), sealed with the rest; hashes only.
+    try {
+      const tm = matchTransactions({
+        rows: dedupedStagingRows.map((r) => r.data_json),
+        statementText: guardedOcrInputText,
+        rowsSource: rowsSourceFromViaMethod(viaMethod),
+        accountClass: detectAccountClass(guardedOcrInputText),
+      });
+      if (tm) {
+        const { data: tmRow } = await sb.from('imports').select('statement_breakdown_json').eq('id', importRecord.id).maybeSingle();
+        const tmPayload = {
+          ...memBase(tmRow?.statement_breakdown_json && typeof tmRow.statement_breakdown_json === 'object' ? (tmRow.statement_breakdown_json as Record<string, unknown>) : {}),
+          transactionMatch: tm,
+        };
+        await sb.from('imports').update({ statement_breakdown_json: tmPayload, updated_at: new Date().toISOString() }).eq('id', importRecord.id);
+        noteEvidence(tmPayload);
+      }
+    } catch (tmErr: unknown) {
+      // Unavailable is never a pass: without the record E4 stays 'unavailable'.
+      console.warn('[normalize-transactions] transaction match not recorded (non-fatal)', { importId: importRecord.id, code: (tmErr as { code?: string } | null)?.code || null });
+    }
+    // Owner decision 3 (option B): the server writer signs the verification evidence it wrote, bound to the
+    // customer, the import, the exact staged rows and the rules version. Missing secret → unsealed → held.
+    try {
+      // The text this run derived its evidence from must itself be server-written (OCR worker's signature),
+      // unless it came straight from the internal caller; otherwise nothing is sealed (held).
+      const sealed = !documentTextTrusted
+        ? 'document_text_unsigned'
+        : await writeEvidenceSeal(sb, String(importRecord.id), userIdText, 'normalize', evidenceWritten);
+      if (sealed !== 'sealed') console.warn('[normalize-transactions] evidence not sealed', { importId: importRecord.id, result: sealed });
+    } catch {
+      console.warn('[normalize-transactions] evidence seal failed (statement stays held)', { importId: importRecord.id });
+    }
     return { ok: true, stagedCount: stagingRows.length, importId: importRecord.id };
   } catch (error: any) {
     try {
@@ -2119,6 +2218,7 @@ export const handler: Handler = async (event, context) => {
       transientOcrText: typeof ocrText === 'string' ? ocrText : '',
       transientOcrTextHash: typeof ocrTextHash === 'string' ? ocrTextHash : null,
       transientOcrTextLength: Number.isFinite(Number(ocrTextLength)) ? Number(ocrTextLength) : undefined,
+      callerVia: authz.via,
     });
     const result = isNetlifyDev
       ? await Promise.race<NormalizationResult>([

@@ -222,7 +222,9 @@ async function logPdfUploadProbe(input: SmartImportPipelineInput): Promise<void>
 async function runViaPrimeRouter(input: SmartImportPipelineInput): Promise<SmartImportPipelineResult | null> {
   // Prime Router mode A requires multipart/form-data; keep legacy path for base64 callers.
   if (!input.file) return null;
-  const autoCommit = true;
+  // Owner GO "SHARED IMPORT APPROVAL", Step 0: the pipeline never commits. Statements stop at
+  // "ready for your approval"; the approval card commits only after the customer approves.
+  const autoCommit = false;
   await logPdfUploadProbe(input);
 
   input.onProgress?.(10);
@@ -584,7 +586,7 @@ async function runWithInit(input: SmartImportPipelineInput, init: any, fileSize:
           // Keep reuse path aligned with canonical flow so OCR has time to finish.
           waitForOcrMs: 60000,
           pollForOcrMs: 500,
-          autoCommit: true,
+          autoCommit: false,
         }),
       });
       if (syncRes.ok) {
@@ -748,7 +750,7 @@ async function runWithInit(input: SmartImportPipelineInput, init: any, fileSize:
       // Too-short waits cause "nothing happened" stalls in Prime narration.
       waitForOcrMs: 60000,
       pollForOcrMs: 500,
-      autoCommit: true,
+      autoCommit: false,
     }),
   });
   let syncData = syncRes.ok ? await syncRes.json() : null;
@@ -770,7 +772,7 @@ async function runWithInit(input: SmartImportPipelineInput, init: any, fileSize:
           docIds: [docId],
           waitForOcrMs: 60000,
           pollForOcrMs: 500,
-          autoCommit: true,
+          autoCommit: false,
         }),
       });
       if (retrySyncRes.ok) {
@@ -781,31 +783,8 @@ async function runWithInit(input: SmartImportPipelineInput, init: any, fileSize:
     }
   }
   console.log('[pipeline] syncData at commit point:', JSON.stringify({ importIds: syncData?.importIds, keys: syncData ? Object.keys(syncData) : null }));
-  const allImportIds = Array.isArray(syncData?.importIds) ? syncData.importIds : [];
-  if (allImportIds.length > 0) {
-    for (const importId of allImportIds) {
-      try {
-        await fetch('/.netlify/functions/approve-import', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(input.authToken ? { Authorization: `Bearer ${input.authToken}` } : {}),
-          },
-          body: JSON.stringify({ importId, userId: input.userId }),
-        });
-        await fetch('/.netlify/functions/commit-import', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(input.authToken ? { Authorization: `Bearer ${input.authToken}` } : {}),
-          },
-          body: JSON.stringify({ importId, userId: input.userId }),
-        });
-      } catch {
-        // Best effort — sync autoCommit may have already handled this.
-      }
-    }
-  }
+  // Step 0: the former approve-import + commit-import loop was removed. Nothing here approves or
+  // commits on the customer's behalf; the server would refuse it anyway (no signed customer approval).
   input.onProgress?.(100);
   return {
     docId,
@@ -814,6 +793,9 @@ async function runWithInit(input: SmartImportPipelineInput, init: any, fileSize:
     reused: init?.status === 'reused',
     reuseReason: init?.status === 'reused' ? String(skipDecision.reason || 'reused') : undefined,
     ...finalized,
+    // What the approval card shows (server evaluation per import), and that approval is needed.
+    importReadiness: syncData?.importReadiness,
+    approvalRequired: Boolean(syncData?.approvalRequired),
     transactionCount:
       syncData?.transactionCount ??
       finalized?.normalizedTransactionCount ??
@@ -898,3 +880,21 @@ export function runSmartImportPipeline(rawInput: SmartImportPipelineInput): Prom
   return promise;
 }
 
+
+/**
+ * Upload a file to storage ONLY (UI/UX Studio; joint review 9.9 C1): smart-import-init + the signed upload, the
+ * same steps runSmartImportPipeline uses (including the init 'reused' + hasFileRef skip), with NO finalize and NO
+ * sync. For spreadsheets: the page then calls process-spreadsheet { document_id } and the server reads the stored
+ * original. Nothing is processed, approved or committed here.
+ */
+export async function uploadStoredOriginal(rawInput: SmartImportPipelineInput): Promise<{ documentId: string; reused: boolean }> {
+  const input = await withSessionAuthToken(rawInput);
+  const { init } = await initializePipeline(input);
+  const documentId = String(init?.document_id || init?.docId || '');
+  if (!documentId) throw new Error('Init did not return a document id');
+  const reused = init?.status === 'reused';
+  if (init?.uploadUrl) await putBytesToSignedUrl(input, init.uploadUrl);
+  else if (!(reused && init?.hasFileRef)) throw new Error('Init did not return uploadUrl');
+  input.onProgress?.(70);
+  return { documentId, reused };
+}

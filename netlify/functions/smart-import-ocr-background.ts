@@ -10,7 +10,7 @@
 
 import { Handler } from '@netlify/functions';
 import { localDebugEnabled } from './_shared/isDev.js';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { admin, markDocStatus } from './_shared/upload.js';
 import { authorizeJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
 import { dispatchNormalize } from './_shared/normalizeHandoff.js';
@@ -24,10 +24,15 @@ import { safeTextMetrics } from './_shared/textHash.js';
 import { callGoogleVisionOnImage, callGoogleVisionOnPdf } from './_shared/vision/googleVisionClient.js';
 // AI Fluency: Event logging
 import { logUserEvent, recalcFluency } from '../../src/lib/ai/userActivity.js';
-import { extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
+import { countPdfPagesWithText, extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
 import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
+import {
+  authoritativeRunIs, documentSealValid, loadDocumentEvidence, pathPageCoverage, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence,
+  textChannelFor,
+} from './_shared/importReadiness.js';
+import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
 import {
   ocrPageImage,
   retryOcrPageFallback,
@@ -2350,6 +2355,8 @@ export const handler: Handler = async (event, context) => {
     // signed into the token.
     const isRetry = jobAuth.proof.retryAllowed;
     const isExplicitRecovery = isRetry;
+    // Safe reprocessing (Prime HQ P5): ONLY a token from the customer's reread-statement request bypasses caches.
+    const customerReread = isCustomerReread(jobAuth.claims, jobAuth.proof.retryAllowed);
     const logPrefix = `[OCR][${traceId}]`;
     const isOrphanInvocation = !importRunId;
 
@@ -2461,7 +2468,10 @@ export const handler: Handler = async (event, context) => {
       Boolean(existingTextHash) ||
       Boolean(doc?.extracted_data?.rawText);
     const alreadyProcessed = Boolean(doc.ocr_completed_at || doc.extracted_data);
-    if (alreadyProcessed && hasUsableCachedEvidence) {
+    if (skipAsAlreadyProcessed({
+      alreadyProcessed, hasUsableCachedEvidence, customerReread,
+      documentSealValid: documentSealValid(String(docId), String(effectiveUserId), await loadDocumentEvidence(sb, String(docId), String(effectiveUserId), doc?.extracted_data)),
+    })) {
       const existingMetrics = existingTextLength;
       await markCachedDocReady(sb, docId, doc?.metadata);
       
@@ -2490,6 +2500,8 @@ export const handler: Handler = async (event, context) => {
         }),
       };
     }
+    // Plan 8.14 CAS step 1: the authoritative run as it is BEFORE this run's paid read.
+    const runBaseline = await readRunBaseline(sb, String(docId), String(effectiveUserId));
     if (alreadyProcessed && !hasUsableCachedEvidence) {
       console.warn('[OCR] Reprocessing cached document with missing OCR evidence', {
         docId,
@@ -2785,7 +2797,9 @@ export const handler: Handler = async (event, context) => {
       existingJob = insertedJob as OcrJobRow | null;
     }
 
-    if (existingJob?.status === 'done' && existingJob.normalized_json) {
+    // Cache (2) is never applied to a statement document: its text would have to be re-signed for this
+    // document (plan 8.15); a same-file statement upload does a fresh read instead.
+    if (existingJob?.status === 'done' && existingJob.normalized_json && mayApplyOcrJobCache({ isChatDocument: isChatDocumentRow(doc) })) {
       await applyCachedOcrToDocument(sb, docId, existingJob.normalized_json);
       return {
         statusCode: 200,
@@ -2900,6 +2914,9 @@ export const handler: Handler = async (event, context) => {
     let ocrText: string;
     let ocrPageTexts: string[] | null = null;
     let ocrProvider: OCRProvider | null = null;
+    // Arch HQ (E4 review): the channel that PRODUCED the stored text, signed into the document seal. Only
+    // non-model OCR / embedded text counts as independent evidence (E1, E4, 'independent' totals).
+    let textChannel: string | null = null;
     let ocrDurationMs: number | null = null;
     let ocrPages: number | undefined;
     let ocrPageLimitReached = false;
@@ -2938,6 +2955,7 @@ export const handler: Handler = async (event, context) => {
       ocrText = ocrResult.text;
       ocrPageTexts = ocrResult.pageTexts ?? null;
       ocrProvider = ocrResult.provider;
+      textChannel = textChannelFor(ocrProvider);
       ocrDurationMs = ocrResult.durationMs;
       ocrPages = ocrResult.pages;
       ocrPageLimitReached = !!ocrResult.pageLimitReached;
@@ -2990,6 +3008,7 @@ export const handler: Handler = async (event, context) => {
             : scannedPdfMerged.engineUsed.includes('vision')
               ? 'vision'
               : 'ocrspace';
+          textChannel = textChannelFor(ocrProvider, scannedPdfMerged.engineUsed);
           ocrPages = scannedPdfMerged.pages;
           fallbackUsed = true;
           handoffSource = 'scanned_pdf_fallback';
@@ -3042,6 +3061,7 @@ export const handler: Handler = async (event, context) => {
               if (gvText.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(gvText)) {
                 ocrText = gvText;
                 ocrProvider = 'vision';
+                textChannel = textChannelFor(ocrProvider);
                 ocrPages = undefined;
                 fallbackUsed = true;
                 handoffSource = 'google_vision_pdf_direct';
@@ -3147,8 +3167,9 @@ export const handler: Handler = async (event, context) => {
               );
               if (claudeResult.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(claudeResult)) {
                 ocrText = claudeResult;
-                ocrProvider = 'openai_vision'; // closest existing provider type
+                ocrProvider = 'openai_vision'; // provider type only; the TEXT channel is recorded truthfully below
                 ocrPages = undefined;
+                textChannel = 'claude_pdf_text'; // Arch HQ: a model transcription, never independent evidence
                 fallbackUsed = true;
                 handoffSource = 'claude_vision_pdf_direct';
                 recoveredViaClaudeVisionPdf = true;
@@ -3208,6 +3229,7 @@ export const handler: Handler = async (event, context) => {
                 : emergencyPass.engineUsed.includes('openai_vision')
                   ? 'openai_vision'
                   : 'ocrspace';
+              textChannel = textChannelFor(ocrProvider, emergencyPass.engineUsed);
               ocrPages = emergencyPass.pages;
               fallbackUsed = true;
               handoffSource = 'emergency_scanned_provider_pass';
@@ -3240,6 +3262,7 @@ export const handler: Handler = async (event, context) => {
               scannedPdfMerged = imageOnly;
               ocrText = imageOnlyText;
               ocrProvider = 'vision';
+              textChannel = textChannelFor(ocrProvider);
               ocrPages = imageOnly.pages;
               fallbackUsed = true;
               handoffSource = 'strict_structure_image_only_ocr';
@@ -3318,6 +3341,7 @@ export const handler: Handler = async (event, context) => {
             ocrText = readableIslands;
             rescuedTextForHandoff = readableIslands;
             ocrProvider = 'embedded_pdf_parse';
+            textChannel = textChannelFor(ocrProvider);
             ocrPages = undefined;
             fallbackUsed = true;
             handoffSource = 'raw_stream_compat_rescue';
@@ -3358,6 +3382,7 @@ export const handler: Handler = async (event, context) => {
             ocrText = rawStreamText;
             rescuedTextForHandoff = rawStreamText;
             ocrProvider = 'embedded_pdf_parse';
+            textChannel = textChannelFor(ocrProvider);
             ocrPages = undefined;
             fallbackUsed = true;
             handoffSource = 'raw_stream_fallback';
@@ -3483,6 +3508,7 @@ export const handler: Handler = async (event, context) => {
           : scannedPdfMerged.engineUsed.includes('vision')
             ? 'vision'
             : 'ocrspace';
+        textChannel = textChannelFor(ocrProvider, scannedPdfMerged.engineUsed);
         ocrPages = scannedPdfMerged.pages;
         fallbackUsed = Boolean(scannedPdfMerged.fallbackUsed);
         handoffSource = 'scanned_pdf_fallback';
@@ -3572,6 +3598,7 @@ export const handler: Handler = async (event, context) => {
         if (fallbackNormalized.confidence.overall > normalizedPreGuard.confidence.overall) {
           ocrText = fallbackResult.text;
           ocrProvider = fallbackResult.provider;
+          textChannel = textChannelFor(ocrProvider);
           ocrDurationMs = (ocrDurationMs || 0) + fallbackResult.durationMs;
           ocrPages = fallbackResult.pages || ocrPages;
           fallbackUsed = true;
@@ -4057,6 +4084,37 @@ export const handler: Handler = async (event, context) => {
       provider: ocrProvider || null,
       status: 'ready',
     });
+    // Owner (2026-11-28): real page coverage on every path (the scanned path records its own above).
+    if (!normalizedForStorage.pageCoverage) {
+      try {
+        const isPdfDoc = effectiveMimeType === 'application/pdf';
+        const pageCount = isPdfDoc ? await readPdfPageCount(binaryBuffer).catch(() => null) : null;
+        const pagesWithText = isPdfDoc && ocrProvider === 'embedded_pdf_parse'
+          ? (await countPdfPagesWithText(binaryBuffer).catch(() => null))?.pagesWithText ?? null
+          : null;
+        normalizedForStorage.pageCoverage = pathPageCoverage({
+          isPdf: isPdfDoc, pageCount, visionUsed: Boolean(normalizedForStorage.claude_vision),
+          visionMaxPages: CLAUDE_VISION_MAX_PDF_PAGES, provider: ocrProvider || null, pagesWithText,
+          textLength: String(sanitizedText || '').trim().length,
+        });
+      } catch {
+        normalizedForStorage.pageCoverage = null; // unavailable → the statement is never 'ready'
+      }
+    }
+    // Plan 8.14: one run id per read; the authoritative run record is written BEFORE the sealed document, so
+    // concurrent reads of one document fail closed (a record and a seal from different runs never verify).
+    const docSealForRun = signDocumentEvidence(
+      String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
+      `${ocrJobId ?? 'run'}:${randomUUID()}`,
+      textChannel ?? textChannelFor(ocrProvider),
+    );
+    const runRecord = await recordAuthoritativeRun(sb, String(docId), String(effectiveUserId), docSealForRun, runBaseline);
+    // CAS steps 3-4: a run superseded by a newer one writes nothing to the document and starts no normalize.
+    if (runRecord === 'superseded' || (runRecord === 'recorded' && !(await authoritativeRunIs(sb, String(docId), String(effectiveUserId), docSealForRun?.runId)))) {
+      console.warn('[smart-import-ocr] superseded_by_newer_run', { traceId });
+      return { statusCode: 200, body: JSON.stringify({ ok: true, superseded: true, docId, traceId }) };
+    }
+    if (runRecord !== 'recorded') console.warn('[smart-import-ocr] authoritative run not recorded; the import will hold', { code: runRecord, traceId });
     const baseUpdatePayload: Record<string, any> = {
       ocr_text: sanitizedText,
       ocr_status: 'ready',
@@ -4066,7 +4124,12 @@ export const handler: Handler = async (event, context) => {
       text_hash: redactedTextHash,
       ocr_provider: ocrProvider || null,
       pii_types: guardrailResult.signals?.piiTypes || [],
-      extracted_data: normalizedForStorage,
+      // The writer seals the text AND the page coverage it stores, together (absent coverage signed as null),
+      // so neither can be edited, swapped or deleted afterwards (Prime HQ P5, owner decision 3).
+      extracted_data: {
+        ...normalizedForStorage,
+        docSeal: docSealForRun,
+      },
       metadata: proofMetadata,
       status: normalized.needsUserConfirmation ? 'needs_review' : (guardrailResult.ok ? 'ready' : 'needs_review'),
       updated_at: new Date().toISOString()

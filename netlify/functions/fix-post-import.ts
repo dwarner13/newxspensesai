@@ -72,45 +72,9 @@ export const handler: Handler = async (event) => {
       }
     }
 
-    // Bug 2: Auto-commit parsed imports that have staging rows ready
-    const { data: parsedImports } = await sb
-      .from('imports')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('status', 'parsed');
-
-    if (parsedImports && parsedImports.length > 0) {
-      for (const imp of parsedImports) {
-        // Check if staging rows exist
-        const { count } = await sb
-          .from('transactions_staging')
-          .select('id', { count: 'exact', head: true })
-          .eq('import_id', imp.id);
-        if (count && count > 0) {
-          // Trigger commit via the commit-import function
-          try {
-            const baseUrl = process.env.URL || process.env.DEPLOY_PRIME_URL || 'http://localhost:8888';
-            const authHeader = event.headers?.authorization || event.headers?.Authorization || '';
-            // First approve
-            await fetch(`${baseUrl}/.netlify/functions/approve-import`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-              body: JSON.stringify({ importIds: [imp.id] }),
-            });
-            // Then commit
-            const commitRes = await fetch(`${baseUrl}/.netlify/functions/commit-import`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-              body: JSON.stringify({ importId: imp.id }),
-            });
-            if (commitRes.ok) fixes.push(`auto-committed: ${imp.id} (${count} staging rows)`);
-            else fixes.push(`commit failed: ${imp.id} - ${commitRes.status}`);
-          } catch (e: any) {
-            fixes.push(`commit error: ${imp.id} - ${e.message}`);
-          }
-        }
-      }
-    }
+    // Owner GO "SHARED IMPORT APPROVAL" (Step 0; owner decision 3, no bypass via legacy endpoints): the
+    // former 'Bug 2' block approved and committed every 'parsed' import with no customer approval. Removed.
+    // Imports are committed only through approve-statement + commit-import after the customer approves.
 
     // Bug 4: Trigger Tag sweep for uncategorized transactions
     try {
