@@ -15,7 +15,9 @@ import type { Handler } from '@netlify/functions';
 import { admin } from './_shared/supabase.js';
 import { verifyAuth } from './_shared/verifyAuth.js';
 import { claimedUserIdMatches, JOB_TOKEN_HEADER } from './_shared/internalJobAuth.js';
-import { evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged } from './_shared/importReadiness.js';
+import {
+  evaluateReadinessFromInputs, loadReadinessInputs, refreshSealIfRowsChanged, signRereadDecisions, verifiedRereadDecisions, type RereadDecision,
+} from './_shared/importReadiness.js';
 import { rowMatchKey, type RereadSuggestion } from './_shared/transactionMatch.js';
 
 const headers = {
@@ -60,34 +62,47 @@ export const handler: Handler = async (event) => {
   const suggestions = ((sbd.transactionMatch as { suggestions?: RereadSuggestion[] } | undefined)?.suggestions) || [];
   const sug = suggestions.find((x) => x.id === suggestionId);
   if (!sug) return reply(409, { ok: false, error: 'suggestion_stale', readiness });
-  const decisions = (sbd.rereadDecisions && typeof sbd.rereadDecisions === 'object' ? sbd.rereadDecisions : {}) as Record<string, unknown>;
-  if (decisions[suggestionId]) return reply(409, { ok: false, error: 'already_decided', readiness });
+  // Only the SIGNED decision record counts (a forged or deleted one is treated as empty, never as a decision).
+  if (verifiedRereadDecisions(sbd.rereadDecisions, importId, userId).some((d) => d.suggestionId === suggestionId)) {
+    return reply(409, { ok: false, error: 'already_decided', readiness });
+  }
 
   const now = new Date().toISOString();
+  let afterKey: string | null = null;
   if (decision === 'accept') {
     const marker = { correctedFrom: { suggestionId, kind: sug.kind, source: 'statement_text', beforeKey: sug.rowKey }, acceptedBy: userId, acceptedAt: now, secondReadingAgreed: false };
     if (sug.kind === 'correction') {
       const targets = stagedRows.filter((r) => sug.rowKey && rowMatchKey((r.data_json || {}) as Record<string, unknown>) === sug.rowKey);
       if (targets.length !== 1) return reply(409, { ok: false, error: 'suggestion_stale', readiness });
       const dj = (targets[0].data_json || {}) as Record<string, unknown>;
+      const applied = { ...dj, amount: sug.amount, type: sug.type, ...marker };
       const { error } = await sb.from('transactions_staging')
-        .update({ data_json: { ...dj, amount: sug.amount, type: sug.type, ...marker } })
+        .update({ data_json: applied })
         .eq('id', targets[0].id).eq('import_id', importId).eq('user_id', userId);
       if (error) return reply(503, { ok: false, error: 'suggestion_not_applied', retryable: true });
+      afterKey = rowMatchKey(applied);
     } else {
       const currency = ((stagedRows[0]?.data_json || {}) as { currency?: unknown }).currency ?? 'CAD';
-      const { error } = await sb.from('transactions_staging').insert({
-        import_id: importId, user_id: userId, hash: `reread-${suggestionId}`,
-        data_json: { date: sug.date, posted_at: new Date(`${sug.date}T00:00:00Z`).toISOString(), merchant: sug.description, description: sug.description, amount: sug.amount, type: sug.type, currency, category: null, ...marker },
-      });
+      const added = { date: sug.date, posted_at: new Date(`${sug.date}T00:00:00Z`).toISOString(), merchant: sug.description, description: sug.description, amount: sug.amount, type: sug.type, currency, category: null, ...marker };
+      // Idempotent (Arch / Prime: double-accept race): one row per suggestion via the existing (import_id, hash) key.
+      const { error } = await sb.from('transactions_staging').upsert(
+        { import_id: importId, user_id: userId, hash: `reread-${suggestionId}`, data_json: added },
+        { onConflict: 'import_id,hash', ignoreDuplicates: true },
+      );
       if (error) return reply(503, { ok: false, error: 'suggestion_not_applied', retryable: true });
+      afterKey = rowMatchKey(added);
     }
   }
-  // Record the decision (fresh read; only rereadDecisions is set) so the same suggestion is never applied twice.
+  // Record the decision in the SERVER-SIGNED record (fresh read; only rereadDecisions is set).
   const { data: fresh } = await sb.from('imports').select('statement_breakdown_json').eq('id', importId).eq('user_id', userId).maybeSingle();
   const freshSbd = (fresh?.statement_breakdown_json && typeof fresh.statement_breakdown_json === 'object' ? fresh.statement_breakdown_json : {}) as Record<string, unknown>;
-  const freshDecisions = (freshSbd.rereadDecisions && typeof freshSbd.rereadDecisions === 'object' ? freshSbd.rereadDecisions : {}) as Record<string, unknown>;
-  await sb.from('imports').update({ statement_breakdown_json: { ...freshSbd, rereadDecisions: { ...freshDecisions, [suggestionId]: { decision, at: now } } }, updated_at: now })
+  const entries: RereadDecision[] = [
+    ...verifiedRereadDecisions(freshSbd.rereadDecisions, importId, userId).filter((d) => d.suggestionId !== suggestionId),
+    { suggestionId, decision, beforeKey: sug.rowKey, afterKey, at: now },
+  ];
+  const signedRecord = signRereadDecisions(importId, userId, entries);
+  if (!signedRecord) return reply(503, { ok: false, error: 'suggestion_unavailable', retryable: false });
+  await sb.from('imports').update({ statement_breakdown_json: { ...freshSbd, rereadDecisions: signedRecord }, updated_at: now })
     .eq('id', importId).eq('user_id', userId);
 
   // The server re-binds its own (untouched) evidence to the edited rows; then the new evaluation is served.

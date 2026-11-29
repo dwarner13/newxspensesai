@@ -10,7 +10,7 @@ import { checkRowsWithinPeriod, describePeriodCheck, type PrintedPeriod } from '
 import { currencyHold, type StatementCurrency } from './statementCurrency.js';
 import { pagesNotReadSentence } from '../../../src/shared/importHoldSentences';
 import { readFlag } from '../../../src/shared/env-flags';
-import { transactionMatchHolds, unmatchedCurrentRows, type MatchableRow } from './transactionMatch.js';
+import { rowMatchKey, transactionMatchHolds, unmatchedCurrentRows, type MatchableRow } from './transactionMatch.js';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -381,6 +381,34 @@ export function statementLimitedEvidence(input: { sbd: Record<string, unknown>; 
   return { e3: input.coverageComplete, e1, e2, e4, sufficient };
 }
 
+/**
+ * E5 decisions (AI Architecture HQ, required before the Q3 flag): the server's SIGNED record of each accepted /
+ * kept suggestion { suggestionId, decision, beforeKey, afterKey }. The gate counts a row as a customer
+ * correction from the statement text ONLY when its CURRENT key equals an accepted afterKey (as a multiset);
+ * the correctedFrom marker in the staged row is a display label only (the browser may be able to write it).
+ */
+export type RereadDecision = { suggestionId: string; decision: 'accept' | 'keep'; beforeKey: string | null; afterKey: string | null; at: string };
+export type RereadDecisionRecord = { entries: RereadDecision[]; sig: string };
+const DECISIONS_CONTEXT = 'xspensesai/reread-decisions/v1';
+function decisionsKey(): Buffer | null {
+  const secret = process.env.INTERNAL_JOB_SIGNING_SECRET;
+  if (!secret || secret.length < 32) return null;
+  return createHmac('sha256', secret).update(DECISIONS_CONTEXT).digest();
+}
+const decisionsPayload = (importId: string, userId: string, entries: RereadDecision[]) => stable({ i: importId, u: userId, e: entries });
+export function signRereadDecisions(importId: string, userId: string, entries: RereadDecision[]): RereadDecisionRecord | null {
+  const key = decisionsKey();
+  if (!key) return null;
+  return { entries, sig: hmacHex(key, decisionsPayload(importId, userId, entries)) };
+}
+/** The entries of a VALID record for this import and customer; [] when missing, forged or edited. */
+export function verifiedRereadDecisions(record: unknown, importId: string, userId: string): RereadDecision[] {
+  const key = decisionsKey();
+  const r = record as Partial<RereadDecisionRecord> | null | undefined;
+  if (!key || !r || !Array.isArray(r.entries) || typeof r.sig !== 'string') return [];
+  return eqHex(r.sig, hmacHex(key, decisionsPayload(importId, userId, r.entries as RereadDecision[]))) ? (r.entries as RereadDecision[]) : [];
+}
+
 /** A sorted set of confirmation codes (unique, strings only). */
 export function confirmationSet(list: unknown): string[] {
   if (!Array.isArray(list)) return [];
@@ -469,9 +497,20 @@ export function evaluateReadinessFromInputs(input: {
         // E5 (plan 10.7-10.8): rows the CUSTOMER corrected / added from the statement text have one reading only
         // (text_only). They are never 'matched'. When they are the only unmatched rows → held
         // rows_corrected_from_text (joint default), or LIMITED only if the owner turns the Q3 variant on.
-        const current = input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow & { correctedFrom?: unknown });
+        const current = input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow);
         const unmatchedIdx = unmatchedCurrentRows(sbd.transactionMatch, current);
-        const onlyCorrections = unmatchedIdx.length > 0 && unmatchedIdx.every((i) => Boolean(current[i]?.correctedFrom));
+        // Only the SIGNED decisions count (Arch): each unmatched row's CURRENT key must be an accepted afterKey.
+        const pool = new Map<string, number>();
+        for (const d of verifiedRereadDecisions(sbd.rereadDecisions, input.importId, input.userId)) {
+          if (d.decision === 'accept' && d.afterKey) pool.set(d.afterKey, (pool.get(d.afterKey) || 0) + 1);
+        }
+        const onlyCorrections = unmatchedIdx.length > 0 && unmatchedIdx.every((i) => {
+          const k = rowMatchKey(current[i]);
+          const n = pool.get(k) || 0;
+          if (n === 0) return false;
+          pool.set(k, n - 1);
+          return true;
+        });
         if (onlyCorrections && readFlag('IMPORT_TEXT_CORRECTIONS_LIMITED') && verification === 'independent' && textIndependent && Boolean(cov) && !coverage) {
           state = 'limited'; reason = 'transactions_resolved_by_customer'; held = { code: 'transactions_resolved_by_customer', details: { corrected: unmatchedIdx.length } };
           correctionsLimited = true;

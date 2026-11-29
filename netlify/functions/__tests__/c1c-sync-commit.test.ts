@@ -1307,6 +1307,44 @@ describe('shared import approval: one signed customer approval per statement (ow
       expect((await current()).evidence.held?.code).toBe('reconciliation_failed'); // unchanged: the normal gate decides
     });
 
+    it('Arch (required before Q3): a FORGED correctedFrom on a customer-edited row never counts, even with the flag ON', async () => {
+      await setMisread();
+      const row = db.transactions_staging.find((x) => x.id === 's-a1')!;
+      row.data_json = { ...row.data_json, amount: -13.5, correctedFrom: { suggestionId: 'f'.repeat(32), source: 'statement_text' }, secondReadingAgreed: false };
+      // As the readiness read does: the server re-binds its untouched evidence to the customer-edited rows.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      const l = await readinessLib.loadReadinessInputs(fakeClient as any, IMP_A, USER_A);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- fake client
+      if (l.ok) await readinessLib.refreshSealIfRowsChanged(fakeClient as any, l.inputs, IMP_A, USER_A);
+      process.env.IMPORT_TEXT_CORRECTIONS_LIMITED = '1';
+      try {
+        const c = await current();
+        expect(c.state).toBe('held');
+        expect(c.evidence.held?.code).toBe('rows_not_found_in_statement_text');
+        expect(c.approvable).toBe(false);
+      } finally { delete process.env.IMPORT_TEXT_CORRECTIONS_LIMITED; }
+    });
+
+    it('a forged (unsigned) or deleted decision record has no effect: the row is an ordinary unmatched row again', async () => {
+      const tm = await setMisread();
+      const c0 = await current();
+      expect((await call({ importId: IMP_A, suggestionId: tm.suggestions![0].id, decision: 'accept', evaluationId: c0.evaluationId })).statusCode).toBe(200);
+      expect((await current()).evidence.held?.code).toBe('rows_corrected_from_text');
+      const imp = db.imports.find((i) => i.id === IMP_A)!;
+      const genuine = imp.statement_breakdown_json.rereadDecisions;
+      imp.statement_breakdown_json = { ...imp.statement_breakdown_json, rereadDecisions: { entries: genuine.entries, sig: 'e'.repeat(64) } };
+      expect((await current()).evidence.held?.code).toBe('rows_not_found_in_statement_text');
+      const { rereadDecisions: _gone, ...rest } = imp.statement_breakdown_json;
+      void _gone;
+      imp.statement_breakdown_json = rest;
+      expect((await current()).evidence.held?.code).toBe('rows_not_found_in_statement_text');
+      // An edit AFTER acceptance changes the row's key: it no longer equals the signed afterKey.
+      imp.statement_breakdown_json = { ...rest, rereadDecisions: genuine };
+      const row = db.transactions_staging.find((x) => x.id === 's-a1')!;
+      row.data_json = { ...row.data_json, amount: -14.5 };
+      expect((await current()).evidence.held?.code).not.toBe('rows_corrected_from_text');
+    });
+
     it('Q3 variant (flag ON only): corrected rows → LIMITED with corrections_confirmed + transactions_reviewed, never verified', async () => {
       const tm = await setMisread();
       const c = await current();
