@@ -3,7 +3,7 @@
  * Synthetic layouts only (generic merchants, invented amounts).
  */
 import { describe, expect, it } from 'vitest';
-import { parseScanAmount, readScan, scanDateLine, chooseDateColumn } from '../_shared/scanLayout';
+import { parseScanAmount, readScan, scanDateLine } from '../_shared/scanLayout';
 import { readPrintedTotalsWithScan, readScanPairedTotals } from '../_shared/universalTotalsReader';
 import { matchTransactions } from '../_shared/transactionMatch';
 
@@ -178,13 +178,34 @@ describe('plan 11 Q4: card scans (two date columns, single-marker convention)', 
       expect(r.scan).toMatchObject({ dateColumns: 2, dateColumnUsed: 0, markerConvention: true });
     }
   });
-  it('one date column per statement: a row carrying its POSTED date while the column chosen is the transaction date → fail', () => {
+  it('one date column per statement: a row carrying its POSTED date → fail (the transaction column is required)', () => {
     const rows = cardRows((t) => (t.desc === 'SUMMIT HARDWARE' ? t.pmd : t.md));
     const r = e4(rows, cardScan(), 'owed');
     expect(r.status).toBe('fail');
     expect(r.matched).toBe(CARD_TX.length - 1);
-    expect(chooseDateColumn([3, 3])).toBe(0);
-    expect(chooseDateColumn([2, 5])).toBe(1);
+  });
+  it('OWNER REGRESSION (Option B): clean scan, Claude uses POSTING dates for EVERY row → E4 FAIL; never chosen by matches', () => {
+    const r = e4(cardRows((t) => t.pmd), cardScan(), 'owed');
+    expect(r.status).toBe('fail');
+    expect(r.matched).toBe(0);
+    expect(r.dateBasis).toBe('transaction');
+    expect(r.scan?.dateColumnUsed).toBe(0);
+  });
+  it('the column follows the header order: POSTED printed before TRANS → the transaction date is the SECOND column', () => {
+    const text = cardScan().replace('TRANS\nPOSTED', 'POSTED\nTRANS');
+    expect(readScan(text).transactionDateColumn).toBe(1);
+    // the rows' first printed date is now the posting column, so transaction-dated rows (first date) fail
+    expect(e4(cardRows(), text, 'owed').status).toBe('fail');
+    expect(e4(cardRows((t) => t.pmd), text, 'owed').status).toBe('pass');
+  });
+  it('an unlabelled two-date scan (no TRANS / POSTED header) → transaction column unknown → held (fail, not unavailable)', () => {
+    const text = cardScan().replace('TRANS\nPOSTED\n', '');
+    const s = readScan(text);
+    expect(s.dateColumns).toBe(2);
+    expect(s.transactionDateColumn).toBeNull();
+    const r = e4(cardRows(), text, 'owed');
+    expect(r.status).toBe('fail');
+    expect(r.dateBasis).toBe('unknown');
   });
   it('the swap trap on a card scan: direction-swapped rows contradict the text → never pass', () => {
     const swapped = cardRows().map((r) => ({ ...r, type: r.type === 'Purchase' ? 'Payment' : 'Purchase' }));

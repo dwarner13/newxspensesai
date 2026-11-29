@@ -134,6 +134,13 @@ export type ScanReading = {
   totals: ScanTotals | null;
   /** Q4b: the single-marker convention, only with paired totals (else null = unconfirmed). */
   unmarkedMeans: 'in' | 'out' | null;
+  /**
+   * Owner "FINAL DATE CORRECTION" (Option B): on a two-date statement, the TRANSACTION-date column by the header's
+   * printed order (TRANS … POSTED or the reverse); null when it cannot be identified (→ no candidate dates).
+   */
+  transactionDateColumn: 0 | 1 | null;
+  /** One date column: 'posted' when its header labels it as the posting date only; else 'transaction' / 'unknown'. */
+  singleDateBasis: 'transaction' | 'posted' | 'unknown';
 };
 
 function permutations(n: number): number[][] {
@@ -141,15 +148,6 @@ function permutations(n: number): number[][] {
   const rec = (p: number[], rest: number[]) => { if (!rest.length) { out.push(p); return; } rest.forEach((x, i) => rec([...p, x], [...rest.slice(0, i), ...rest.slice(i + 1)])); };
   rec([], Array.from({ length: n }, (_, i) => i));
   return out;
-}
-
-/** The ONE place the date column is chosen (joint Q4a): per statement, never per row. */
-export function chooseDateColumn(matchedPerColumn: number[]): number {
-  // Claude's extraction prompt does not define which date it returns, so: the column with more one-to-one
-  // matches; ties → the transaction date (the first printed column).
-  let best = 0;
-  matchedPerColumn.forEach((m, i) => { if (m > matchedPerColumn[best]) best = i; });
-  return best;
 }
 
 const signedOf = (a: ScanAmount) => (a.marker === 'neg' ? -a.cents : a.cents);
@@ -182,9 +180,19 @@ export function readScan(text: string): ScanReading {
   const blockLayout = raw.filter((b) => b.descs.length > 0).length >= 3;
 
   // ---- date columns (Q4a): header words TRANS + POSTED, or >= 90 % of (>= 3) row blocks with exactly two dates
-  const hasTrans = lines.some((l) => headerLine(l) && /\btrans(action)?\b/i.test(l)) && lines.some((l) => headerLine(l) && /\bposted\b/i.test(l));
+  // Option B: the transaction-date column comes from the header labels' printed order only (lines, then position
+  // within a line); never from matches against Claude's rows.
+  const labelAt = (re: RegExp) => {
+    for (let i = 0; i < lines.length; i++) { if (!headerLine(lines[i])) continue; const m = re.exec(lines[i]); if (m) return i * 100000 + (m.index ?? 0); }
+    return -1;
+  };
+  const transAt = labelAt(/\btrans(action)?\b/i);
+  const postedAt = labelAt(/\bpost(ed|ing)\b/i);
+  const hasTrans = transAt >= 0 && postedAt >= 0;
   const rowish = raw.filter((b) => !b.header && b.descs.length > 0);
   const dateColumns: 1 | 2 = hasTrans || (rowish.length >= 3 && rowish.filter((b) => b.dates.length === 2).length / rowish.length >= 0.9) ? 2 : 1;
+  const transactionDateColumn: 0 | 1 | null = dateColumns === 2 && hasTrans ? (transAt < postedAt ? 0 : 1) : null;
+  const singleDateBasis: ScanReading['singleDateBasis'] = postedAt >= 0 && transAt < 0 ? 'posted' : transAt >= 0 ? 'transaction' : 'unknown';
 
   // ---- classification (Q2) --------------------------------------------------------------------------------
   const kind: Kind[] = raw.map((b) => {
@@ -248,7 +256,7 @@ export function readScan(text: string): ScanReading {
   return {
     blockLayout, layout: !raw.length ? 'none' : running ? 'running_balance' : 'single_amount', dateColumns,
     blocks: raw.length, mergedBlocks: kind.filter((k) => k === 'merged').length, headerBlocks: kind.filter((k) => k === 'header').length,
-    noCandidateBlocks: noCandidate, correctedAmounts: corrected, candidates, totals, unmarkedMeans,
+    noCandidateBlocks: noCandidate, correctedAmounts: corrected, candidates, totals, unmarkedMeans, transactionDateColumn, singleDateBasis,
   };
 }
 

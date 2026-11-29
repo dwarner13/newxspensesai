@@ -181,9 +181,18 @@ describe('spatial rows: card with two date columns (joint Q4a: one column per st
     const mixed = rows((c) => (c.d === 'SUMMIT HARDWARE' ? c.piso : c.iso));
     const m = e4(mixed, text, 'owed');
     expect(m.matched + m.directionUnconfirmed).toBe(CARD.length - 1);
-    // The plain text path (not spatial rows) is unchanged: either printed date still matches there.
+    // Option B applies on EVERY text path: the plain path no longer accepts either printed date.
     const plain = e4(mixed, text, 'owed', 'google_vision_ocr');
-    expect(plain.matched + plain.directionUnconfirmed).toBe(CARD.length);
+    expect(plain.matched + plain.directionUnconfirmed).toBe(CARD.length - 1);
+  });
+  it('OWNER REGRESSION (Option B): clean spatial OCR, Claude uses POSTING dates for EVERY row → E4 FAIL; transaction dates → not failed by dates', () => {
+    const text = reconstructRows([cardPage()]).text;
+    const posted = e4(rows((c) => c.piso), text, 'owed');
+    expect(posted.status).toBe('fail');
+    expect(posted.matched + posted.directionUnconfirmed).toBe(0);
+    expect(posted.dateBasis).toBe('transaction');
+    const tx = e4(rows(), text, 'owed');
+    expect(tx.matched + tx.directionUnconfirmed).toBe(CARD.length);
   });
   it('the mw-card-scan-blind pattern on spatial rows: amounts read one row off → E4 FAIL (held)', () => {
     const good = rows();
