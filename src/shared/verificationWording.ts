@@ -246,3 +246,33 @@ export function spreadsheetConfirmationDetail(
   }
   return null;
 }
+
+/**
+ * E5 correction panel, Option 1 (owner-approved 2026-11-28, direct): the panel, individual choices and
+ * this wording. Customer-made changes are held until a second reading agrees; the hold sentence itself
+ * is served (rows_corrected_from_text). No Accept-all.
+ */
+export const CORRECTION_TEXT = {
+  heading: (n: number) => `Byte noticed ${n} difference${n === 1 ? '' : 's'} with the statement text`,
+  note: 'Choose which to keep. Byte needs to confirm the changes you make with another reading before this statement can be added.',
+  amountTitle: (statement: string) => `The statement shows ${statement} here`,
+  amountByte: (byte: string) => `Byte read ${byte}`,
+  missingTitle: "The statement shows a transaction Byte didn't read",
+  acceptAmount: "Use the statement's value",
+  keepAmount: "Keep Byte's reading",
+  acceptMissing: 'Add this transaction',
+  keepMissing: 'Leave it out',
+  accepted: 'You changed this from the statement text',
+  kept: "You kept Byte's reading",
+  /** Error text for a choice that couldn't be saved (no state change). */
+  notSaved: "Couldn't save your choice right now. Try again.",
+} as const;
+
+/**
+ * Re-read recovery (owner GO 2026-11-28 via Prime HQ; this wording awaits the owner's DIRECT
+ * confirmation): the warning before the tap, and the served remaining count.
+ */
+export const REREAD_TEXT = {
+  discardsCorrections: 'Reading this statement again replaces the changes you accepted. Byte will check the new reading against the statement text.',
+  remaining: (n: number) => `${n} of 3 re-reads left today`,
+} as const;

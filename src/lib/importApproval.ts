@@ -41,6 +41,8 @@ export interface ImportReadiness {
     stagedTotals: unknown;
     /** E4 (Attachments HQ d51d44cd): one-to-one transaction matching against an independent reading. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' } | null;
+    /** E5 (Attachments HQ 08bc09c6): Byte's suggestions from the statement text; description masked. */
+    rereadSuggestions?: RereadSuggestion[] | null;
     /** Section 9 (Attachments HQ baac89a1), from the sealed evidence; header and description text masked. */
     spreadsheet?: SpreadsheetDetail | null;
   };
@@ -81,7 +83,19 @@ export interface ReadinessItem {
   accountLast4?: string | null;
   period?: { start: string | null; end: string | null } | null;
   uploadedAt?: string | null;
+  /** Plan 10.9 (Attachments HQ 0239711e): the same decision reread-statement accepts. */
+  reread?: { action: 'reread' | 'retry' | 'upload_again' | 'none'; allowed: boolean; reason: string | null } | null;
+  rereadsRemaining?: number | null;
 }
+
+export type RereadSuggestion = {
+  id: string;
+  kind: 'amount' | 'missing_row';
+  statementValue: number;
+  byteValue: number | null;
+  row: { date: string | null; description: string; amount: number | null };
+  decision: 'accept' | 'keep' | null;
+};
 
 const FN = '/.netlify/functions';
 const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
@@ -196,10 +210,10 @@ export async function commitApproved(importId: string, token: string): Promise<C
 }
 
 export type RereadResult =
-  | { kind: 'started' }
+  | { kind: 'started'; rereadsRemaining?: number | null }
   /** The server's message: the original is gone or the daily limit is reached; upload again instead. */
   | { kind: 'upload_again'; message: string | null }
-  | { kind: 'limit'; message: string | null }
+  | { kind: 'limit'; message: string | null; rereadsRemaining?: number | null }
   | { kind: 'in_progress' }
   | { kind: 'not_needed' }
   | { kind: 'already_committed' }
@@ -216,12 +230,45 @@ export async function rereadStatement(importId: string, token: string): Promise<
     });
     const b = await body(res);
     const message = typeof b.message === 'string' ? b.message : null;
-    if (res.status === 202 || (res.ok && b.started === true)) return { kind: 'started' };
+    const rereadsRemaining = Number.isInteger(b.rereadsRemaining) ? (b.rereadsRemaining as number) : null;
+    if (res.status === 202 || (res.ok && b.started === true)) return { kind: 'started', rereadsRemaining };
     if (res.status === 410) return { kind: 'upload_again', message };
-    if (res.status === 429) return { kind: 'limit', message };
+    if (res.status === 429) return { kind: 'limit', message, rereadsRemaining };
     if (res.status === 409 && b.error === 'reread_in_progress') return { kind: 'in_progress' };
     if (res.status === 409 && b.error === 'reread_not_needed') return { kind: 'not_needed' };
     if (res.status === 409 && b.error === 'already_committed') return { kind: 'already_committed' };
+    if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
+    return { kind: 'error', code: String(b.error || res.status) };
+  } catch { return { kind: 'unavailable', retryable: true }; }
+}
+
+export type SuggestionResult =
+  | { kind: 'applied'; readiness: ImportReadiness | null }
+  /** The card showed an older evaluation, or the choice was already made: re-read and show what's served. */
+  | { kind: 'stale'; readiness: ImportReadiness | null }
+  | { kind: 'already_committed' }
+  | { kind: 'unavailable'; retryable: boolean }
+  | { kind: 'error'; code: string };
+
+/**
+ * E5: the customer's choice on ONE suggestion, sent only from an explicit tap. Only the suggestion id
+ * goes to the server; it applies the value from the sealed evidence for the evaluation the card showed.
+ */
+export async function applySuggestion(
+  args: { importId: string; suggestionId: string; decision: 'accept' | 'keep'; evaluationId: string },
+  token: string,
+): Promise<SuggestionResult> {
+  try {
+    const res = await fetch(`${FN}/apply-reread-suggestion`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth(token) },
+      body: JSON.stringify(args),
+    });
+    const b = await body(res);
+    const r = (b.readiness && typeof b.readiness === 'object' ? b.readiness : null) as ImportReadiness | null;
+    if (res.ok && b.ok === true) return { kind: 'applied', readiness: r };
+    if (res.status === 409 && b.error === 'already_committed') return { kind: 'already_committed' };
+    if (res.status === 409) return { kind: 'stale', readiness: r };
     if (res.status === 503) return { kind: 'unavailable', retryable: b.retryable === true };
     return { kind: 'error', code: String(b.error || res.status) };
   } catch { return { kind: 'unavailable', retryable: true }; }

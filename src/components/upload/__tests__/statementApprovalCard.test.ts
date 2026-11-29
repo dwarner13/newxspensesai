@@ -6,7 +6,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { CARD_TEXT, subtitleOf } from '../StatementApprovalCard';
-import { containsBannedVerificationWord } from '@/shared/verificationWording';
+import { containsBannedVerificationWord, CORRECTION_TEXT, REREAD_TEXT } from '@/shared/verificationWording';
+import { suggestionLines } from '../CorrectionPanel';
 import { holdSentence, HOLD_CODES, HOLD_ACTION_LABELS } from '@/shared/importHoldSentences';
 import { CONFIRMATION_LABELS } from '@/shared/verificationWording';
 import { displayableSecondReading } from '@/lib/importApproval';
@@ -14,6 +15,7 @@ import { rereadStatement } from '@/lib/importApproval';
 
 const LIMITED_VERIFICATION_ACK = "I understand Byte couldn't check each transaction against independent statement evidence, so this statement's checks are limited";
 const card = fs.readFileSync(path.resolve(__dirname, '../StatementApprovalCard.tsx'), 'utf8');
+const panel = fs.readFileSync(path.resolve(__dirname, '../CorrectionPanel.tsx'), 'utf8');
 
 describe('approval card wording', () => {
   it('contains no banned verification words', () => {
@@ -96,6 +98,37 @@ describe('approval card wording', () => {
   });
   it('shows whether the currency was read from the statement or assumed', () => {
     expect(card).toMatch(/currencyLine\(readiness\.evidence\.currency\)/);
+  });
+  it('E5: the correction panel mounts only for a re-read hold with a REAL served recovery action', () => {
+    expect(card).toMatch(/const CORRECTION_HOLDS: readonly string\[\] = \["rows_not_found_in_statement_text", "rows_corrected_from_text"\];/);
+    expect(card).toMatch(/\(shownHold\.action === "reread" \|\| shownHold\.action === "retry" \|\| \(shownHold\.action === "upload_again" && !!onUploadAgain\)\)/);
+    expect(card).toMatch(/const showCorrections = servedRecovery && suggestions\.length > 0 && !!token;/);
+    expect(card).toMatch(/\{showCorrections && \(\s*<CorrectionPanel/);
+  });
+  it('E5: each choice is one explicit tap, sent with the shown evaluation, then the served state', () => {
+    expect((card.match(/applySuggestion\(/g) || []).length).toBe(1);
+    expect(card).toMatch(/applySuggestion\(\{ importId, suggestionId, decision, evaluationId: readiness\.evaluationId \}, token\)/);
+    expect(card).toMatch(/await refresh\(\);\n    setChoosing\(false\);/);
+    expect(panel.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/accept.?all|apply.?all/i);
+  });
+  it('E5: re-read warning before the tap once a change was accepted; count only as served', () => {
+    expect(card).toMatch(/shownHold\?\.action === "reread" && suggestions\.some\(s => s\.decision === "accept"\) && \(/);
+    expect(card).toMatch(/rereadsLeft != null && \(/);
+    expect(card).toMatch(/setRereadsLeft\(Number\.isInteger\(r\.item\.rereadsRemaining\)/);
+  });
+  it('E5: suggestion wording is the approved Option 1 text, from served values only', () => {
+    const money = (n: number) => `$${n.toFixed(2)}`;
+    const base = { id: 'c'.repeat(32), decision: null, row: { date: 'Oct 14', description: 'COSTCO WHOLESALE #59', amount: 88.4 } };
+    expect(suggestionLines({ ...base, kind: 'amount', statementValue: 88.4, byteValue: 84.8 }, money))
+      .toEqual({ title: 'The statement shows $88.40 here', sub: 'Byte read $84.80' });
+    expect(suggestionLines({ ...base, kind: 'missing_row', statementValue: 88.4, byteValue: null }, money))
+      .toEqual({ title: "The statement shows a transaction Byte didn't read", sub: 'Oct 14 \u00b7 COSTCO WHOLESALE #59 \u00b7 $88.40' });
+    expect(suggestionLines({ ...base, kind: 'amount', statementValue: 88.4, byteValue: null }, money)).toBeNull();
+    expect(CORRECTION_TEXT.heading(1)).toBe('Byte noticed 1 difference with the statement text');
+    expect(CORRECTION_TEXT.heading(3)).toBe('Byte noticed 3 differences with the statement text');
+    for (const v of Object.values(CORRECTION_TEXT)) expect(containsBannedVerificationWord(typeof v === 'function' ? v(2 as never) : v)).toBe(false);
+    for (const v of Object.values(REREAD_TEXT)) expect(containsBannedVerificationWord(typeof v === 'function' ? v(2) : v)).toBe(false);
+    expect(REREAD_TEXT.remaining(2)).toBe('2 of 3 re-reads left today');
   });
   it('card titles come from the server', () => {
     expect(subtitleOf({ institution: 'RBC', accountLast4: '4821', period: { start: '2026-09-27', end: '2026-10-26' } }))

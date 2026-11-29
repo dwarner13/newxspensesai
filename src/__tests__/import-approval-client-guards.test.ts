@@ -42,6 +42,13 @@ describe('approve / commit calls in the browser', () => {
     expect(callers).toEqual(['lib/importApproval.ts']);
   });
 
+  it('only the shared client sends correction choices, and only the approval card uses it (E5)', () => {
+    const endpoint = files.filter(f => /apply-reread-suggestion/.test(f.text)).map(f => f.path);
+    expect(endpoint).toEqual(['lib/importApproval.ts']);
+    const users = files.filter(f => /\bapplySuggestion\(/.test(f.text)).map(f => f.path).filter(p => p !== 'lib/importApproval.ts');
+    expect(users).toEqual(['components/upload/StatementApprovalCard.tsx']);
+  });
+
   it('nobody calls the legacy approve-import outside unreachable legacy files', () => {
     const callers = files.filter(f => /functions\/approve-import/.test(f.text)).map(f => f.path);
     for (const c of callers) expect(UNREACHABLE_LEGACY).toContain(c);

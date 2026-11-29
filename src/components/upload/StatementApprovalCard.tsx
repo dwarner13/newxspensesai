@@ -15,16 +15,20 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { formatMoney } from "@/components/finance/FinancialState";
 import {
-  approveStatement, commitApproved, displayableSecondReading, displayableStagedTotals, getReadiness, rereadStatement, tagFinished, tagFollowUp,
+  applySuggestion, approveStatement, commitApproved, displayableSecondReading, displayableStagedTotals, getReadiness, rereadStatement, tagFinished, tagFollowUp,
   MAX_TAG_FOLLOW_UPS, type HoldSentence, type ImportReadiness, type PostCommit,
 } from "@/lib/importApproval";
 import {
   verificationHeadline, pagesReadLine, secondReadingLine, periodLine, transactionCheckLine, currencyLine, CONFIRMATION_LABELS, CONFIRMATIONS_NEEDING_DETAIL, spreadsheetConfirmationDetail,
-  APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER,
+  APPROVE_ACTION, LIMITED_VERIFICATION, VERIFICATION_FOOTER, CORRECTION_TEXT, REREAD_TEXT,
 } from "@/shared/verificationWording";
 // Checkbox wording for the server's required confirmations: the single source in verificationWording
 // (Prime HQ). A code not listed there can't be confirmed, so the card offers no Approve (fails closed).
 import { holdSentence, HOLD_ACTION_LABELS } from "@/shared/importHoldSentences";
+import { CorrectionPanel } from "./CorrectionPanel";
+
+/** The holds whose recovery is a re-read (plan 10.9); only these show the correction panel. */
+const CORRECTION_HOLDS: readonly string[] = ["rows_not_found_in_statement_text", "rows_corrected_from_text"];
 
 const TEAL = "#2dd4bf";
 const T = { surface: "#0f1729", surface2: "#0b1424", border: "#1c2a45", text: "#e8ecf4", muted: "#c8d0e0", dim: "#8fa0bd", amber: "#fbbf24", red: "#f87171", in: "#34d399", out: "#f8a4a4" };
@@ -75,11 +79,13 @@ export interface StatementApprovalCardProps {
   /** After import: true when Tag finished; false when it hadn't after the card's checks. */
   onTagSettled?: (importId: string, finished: boolean) => void;
   onReadinessChange?: (importId: string, readiness: ImportReadiness) => void;
+  /** import-readiness's rereadsRemaining (plan 10.9), or null when not served. */
+  rereadsRemaining?: number | null;
 }
 
 export function StatementApprovalCard({
   importId, title, subtitle, readiness: initial, hold: initialHold = null, onUploadAgain, originalWithinRetention = false, reviewHref, currency = "CAD",
-  defaultExpanded = false, onImported, onTagSettled, onReadinessChange,
+  defaultExpanded = false, onImported, onTagSettled, onReadinessChange, rereadsRemaining: initialRemaining = null,
 }: StatementApprovalCardProps) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
@@ -93,9 +99,12 @@ export function StatementApprovalCard({
   const [inserted, setInserted] = useState<number | null>(null);
   const [tagLine, setTagLine] = useState<string | null>(null);
   const tagRunRef = useRef(false);
+  const [rereadsLeft, setRereadsLeft] = useState<number | null>(initialRemaining);
+  const [choosing, setChoosing] = useState(false);
 
   useEffect(() => { setReadiness(initial); }, [initial]);
   useEffect(() => { setHold(initialHold); }, [initialHold]);
+  useEffect(() => { setRereadsLeft(initialRemaining); }, [initialRemaining]);
   const update = (r: ImportReadiness | undefined) => { if (r) { setReadiness(r); onReadinessChange?.(importId, r); } };
 
   // A fresh server read: readiness AND its served hold sentence/action.
@@ -104,6 +113,7 @@ export function StatementApprovalCard({
     const r = await getReadiness(importId, token);
     if (r.kind !== "ok") return null;
     update(r.item.readiness);
+    setRereadsLeft(Number.isInteger(r.item.rereadsRemaining) ? (r.item.rereadsRemaining as number) : null);
     setHold(r.item.hold ?? null);
     return r.item.status;
   };
@@ -113,6 +123,7 @@ export function StatementApprovalCard({
     setNotice(null);
     setPhase("rereading");
     const r = await rereadStatement(importId, token);
+    if ((r.kind === "started" || r.kind === "limit") && Number.isInteger(r.rereadsRemaining)) setRereadsLeft(r.rereadsRemaining as number);
     if (r.kind === "started" || r.kind === "in_progress") {
       setNotice(CARD_TEXT.rereading);
       for (let i = 0; i < REREAD_POLL_MAX; i++) {
@@ -129,6 +140,18 @@ export function StatementApprovalCard({
     if (r.kind === "not_needed") { await refresh(); return; }
     if (r.kind === "already_committed") { setPhase("imported"); onImported?.(importId, null); onTagSettled?.(importId, true); return; }
     setNotice(CARD_TEXT.rereadUnavailable);
+  };
+
+  // E5: one customer choice on one suggestion, then the served state (never assumed).
+  const choose = async (suggestionId: string, decision: "accept" | "keep") => {
+    if (!token || choosing || phase !== "idle") return;
+    setChoosing(true);
+    setNotice(null);
+    const r = await applySuggestion({ importId, suggestionId, decision, evaluationId: readiness.evaluationId }, token);
+    if (r.kind === "already_committed") { setChoosing(false); setPhase("imported"); onImported?.(importId, null); onTagSettled?.(importId, true); return; }
+    if (r.kind === "unavailable" || r.kind === "error") setNotice(CORRECTION_TEXT.notSaved);
+    await refresh();
+    setChoosing(false);
   };
 
   const onHoldAction = () => {
@@ -202,6 +225,12 @@ export function StatementApprovalCard({
   const imported = phase === "imported";
   const totals = displayableStagedTotals(readiness);
   const shownHold = held ? hold : null;
+  // E5 (owner Option 1): the correction panel only for a re-read hold that carries a REAL served
+  // recovery action (re-read, try again, or upload again where the page can), never a dead end.
+  const suggestions = readiness.evidence.rereadSuggestions ?? [];
+  const servedRecovery = !!shownHold && CORRECTION_HOLDS.includes(shownHold.code)
+    && (shownHold.action === "reread" || shownHold.action === "retry" || (shownHold.action === "upload_again" && !!onUploadAgain));
+  const showCorrections = servedRecovery && suggestions.length > 0 && !!token;
   // A limited statement's served sentence (import-readiness `hold` carries it, e.g.
   // transaction_check_unavailable: "The totals match your statement's printed totals, but Byte couldn't
   // check the individual transactions…"). It replaces the card's generic limited lines, which could
@@ -291,6 +320,16 @@ export function StatementApprovalCard({
           {tagLine && <div style={{ color: T.dim, marginTop: 4 }}>{tagLine}</div>}
         </div>
       ) : held ? (
+        <>
+        {showCorrections && (
+          <CorrectionPanel suggestions={suggestions} money={n => formatMoney(n, currency)} busy={choosing || phase !== "idle"} onChoose={(id, d) => { void choose(id, d); }} />
+        )}
+        {showCorrections && shownHold?.action === "reread" && suggestions.some(s => s.decision === "accept") && (
+          <div style={{ padding: "0 14px 8px", fontSize: 13, color: T.amber, lineHeight: 1.5 }}>{REREAD_TEXT.discardsCorrections}</div>
+        )}
+        {showCorrections && (shownHold?.action === "reread" || shownHold?.action === "retry") && rereadsLeft != null && (
+          <div style={{ padding: "0 14px 8px", fontSize: 12.5, color: T.dim }}>{REREAD_TEXT.remaining(rereadsLeft)}</div>
+        )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", padding: "0 14px 14px" }}>
           {shownHold && shownHold.action !== "none" && shownHold.actionLabel && (
             shownHold.action !== "review_again" || reviewHref) && (shownHold.action !== "upload_again" || onUploadAgain) && (
@@ -300,6 +339,7 @@ export function StatementApprovalCard({
             <button type="button" onClick={onUploadAgain} style={btn("ghost")}>{HOLD_ACTION_LABELS.upload_again}</button>
           )}
         </div>
+        </>
       ) : (
         <div style={{ padding: "0 14px 14px" }}>
           {!serverAllows ? (
@@ -366,7 +406,7 @@ function btn(kind: "primary" | "ghost", disabled = false): React.CSSProperties {
 export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "readiness" | "hold"> & { initialReadiness?: ImportReadiness | null }) {
   const { session } = useAuth();
   const token: string | undefined = session?.access_token;
-  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null; title: string | null; subtitle: string | null; retention: boolean } | null>(null);
+  const [item, setItem] = useState<{ readiness: ImportReadiness; hold: HoldSentence | null; title: string | null; subtitle: string | null; retention: boolean; rereadsRemaining: number | null } | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let cancelled = false;
@@ -376,6 +416,7 @@ export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "read
       if (r.kind === "ok") setItem({
         readiness: r.item.readiness, hold: r.item.hold ?? null,
         title: r.item.fileName ?? null, subtitle: subtitleOf(r.item), retention: r.item.originalWithinRetention === true,
+        rereadsRemaining: Number.isInteger(r.item.rereadsRemaining) ? (r.item.rereadsRemaining as number) : null,
       });
       else setFailed(true);
     });
@@ -390,6 +431,7 @@ export function ImportApprovalCard(props: Omit<StatementApprovalCardProps, "read
         readiness={item.readiness}
         hold={item.hold}
         originalWithinRetention={item.retention}
+        rereadsRemaining={item.rereadsRemaining}
       />
     );
   }
