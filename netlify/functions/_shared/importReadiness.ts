@@ -330,6 +330,8 @@ export type ImportReadiness = {
     }> | null;
     /** E4 for the card line "N of M transactions matched to a separate reading" (counts only), or null. */
     transactionMatch?: { rows: number; matched: number; current: 'pass' | 'fail' | 'unavailable' | 'missing' } | null;
+    /** The printed date the rows were checked against, from the SEALED E4 record only (null when not sealed). */
+    dateBasis?: 'transaction' | 'posted' | 'unknown' | null;
   };
   rowsFingerprint: string;
   evaluationId: string;
@@ -650,6 +652,10 @@ export function evaluateReadinessFromInputs(input: {
     evidence.transactionMatch = tm && seal === 'ok'
       ? { rows: Number(tm.rows) || 0, matched: Number(tm.matched) || 0, current: textIndependent ? transactionMatchHolds(tm, input.stagedRows.map((r) => (r?.data_json || {}) as MatchableRow)) : 'unavailable' as const }
       : null;
+    // Owner "FINAL DATE CORRECTION": which printed date the rows carry, ONLY from the sealed E4 record (never from the
+    // staged rows' display copy). 'posted' → the card and Byte say "Posting date"; 'unknown' → no claim.
+    const basis = (sbd.transactionMatch as { dateBasis?: unknown } | undefined)?.dateBasis;
+    evidence.dateBasis = seal === 'ok' && (basis === 'transaction' || basis === 'posted' || basis === 'unknown') ? basis : null;
   }
   const evaluationId = sha256(stable({
     v: READINESS_VERSION, fp, state, verification, reason, seal, tot: input.stagedTotals ?? null,
@@ -897,18 +903,24 @@ function documentSealKey(): Buffer | null {
  * import evidence + import seal) reinstates an earlier genuine server state; the gate still re-checks the
  * current rows against it and the customer's approval binds the current evaluation.
  */
-export type DocumentSeal = { textHash: string; runId: string | null; textChannel?: string | null; sig: string };
-const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null, textChannel: string | null) =>
-  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null, t: textChannel ?? null });
+export type DocumentSeal = { textHash: string; runId: string | null; textChannel?: string | null; readingVersion?: string | null; sig: string };
+// Owner GO "BYTE SPATIAL OCR VERIFICATION": the spatial reconstruction version is signed with the channel. It is in
+// the payload ONLY when present, so every seal made before it verifies exactly as before.
+const docSealPayload = (documentId: string, userId: string, textHash: string, pageCoverage: unknown, runId: string | null, textChannel: string | null, readingVersion: string | null = null) =>
+  stable({ d: documentId, u: userId, h: textHash, c: pageCoverage ?? null, r: runId ?? null, t: textChannel ?? null, ...(readingVersion ? { v: readingVersion } : {}) });
 
 /**
  * Arch HQ (E4 review, REQUIRED): the channel that PRODUCED the stored text. Only non-model OCR / embedded text is
  * independent of the AI row extractor (E1, E4, 'independent' totals). Any model transcription (the Claude PDF
  * fallback, OpenAI vision text, or text mixed from them) is never independent. Unknown → not independent.
  */
-// 'tesseract' is listed for a future server path; textChannelFor does not produce it today. ocrspace_ocr stays
-// EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
-export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text', 'tesseract']);
+// ocrspace_ocr stays EXCLUDED (Arch HQ) until the owner confirms OCR.space is a current, disclosed processor.
+// 'tesseract' REMOVED (owner GO "BYTE SPATIAL OCR VERIFICATION"): only the browser runs Tesseract today, and
+// browser output is customer-supplied; it returns only with a server path and a pinned model.
+// 'google_vision_rows' (spatially reconstructed rows) is deliberately NOT listed: it stays outside the trusted
+// allowlist until the owner accepts its measured run (a one-line change; until then it reads as same-source → held).
+export const INDEPENDENT_TEXT_CHANNELS: ReadonlySet<string> = new Set(['google_vision_ocr', 'embedded_pdf_text']);
+export const SPATIAL_ROWS_TEXT_CHANNEL = 'google_vision_rows';
 export function textChannelFor(provider: unknown, engineUsed?: unknown): string | null {
   const engines = Array.isArray(engineUsed) ? engineUsed.map(String) : [];
   if (engines.some((e) => /openai|claude|anthropic|gpt/i.test(e))) return 'openai_vision_text';
@@ -924,11 +936,15 @@ export function textChannelFor(provider: unknown, engineUsed?: unknown): string 
 /** Signed by the OCR worker when it stores the text and page coverage; null without the secret. */
 export function signDocumentEvidence(
   documentId: string, userId: string, text: string, pageCoverage: unknown, runId: string | null = null, textChannel: string | null = null,
+  readingVersion: string | null = null,
 ): DocumentSeal | null {
   const key = documentSealKey();
   if (!key) return null;
   const textHash = sha256(String(text ?? ''));
-  return { textHash, runId: runId ?? null, textChannel: textChannel ?? null, sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null, textChannel ?? null)) };
+  return {
+    textHash, runId: runId ?? null, textChannel: textChannel ?? null, ...(readingVersion ? { readingVersion } : {}),
+    sig: hmacHex(key, docSealPayload(documentId, userId, textHash, pageCoverage, runId ?? null, textChannel ?? null, readingVersion)),
+  };
 }
 
 // ── Authoritative reading run (plan 8.14; migration 20261128_document_evidence_runs) ───────────────────────
@@ -1035,7 +1051,8 @@ export function documentSealValid(documentId: string | null | undefined, userId:
   const seal = ed.docSeal;
   if (!key || !documentId || !seal || typeof seal.textHash !== 'string' || !/^[0-9a-f]{64}$/.test(seal.textHash)) return false;
   if (!eqHex(seal.sig, hmacHex(key, docSealPayload(String(documentId), userId, seal.textHash, ed.pageCoverage,
-    typeof seal.runId === 'string' ? seal.runId : null, typeof seal.textChannel === 'string' ? seal.textChannel : null)))) return false;
+    typeof seal.runId === 'string' ? seal.runId : null, typeof seal.textChannel === 'string' ? seal.textChannel : null,
+    typeof seal.readingVersion === 'string' ? seal.readingVersion : null)))) return false;
   return runMatches(String(documentId), userId, seal, ed[AUTHORITATIVE_RUN]);
 }
 

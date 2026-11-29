@@ -1461,6 +1461,46 @@ describe('shared import approval: one signed customer approval per statement (ow
     expect(totals.deposits.count + totals.withdrawals.count).toBe(committed.length);
   });
 
+  // Owner "FINAL DATE CORRECTION": posting-date provenance on the transactions (Prime HQ + Arch HQ design).
+  const commitWithBasis = async (basis: 'transaction' | 'posted' | 'unknown' | null, stagedCopy?: string) => {
+    seed();
+    const imp = db.imports.find((i) => i.id === IMP_A)!;
+    imp.statement_breakdown_json = JSON.parse(JSON.stringify(READY));
+    addE4(IMP_A); // the real E4 record for these rows (basis 'unknown' from the plain text)
+    if (basis) imp.statement_breakdown_json.transactionMatch = { ...imp.statement_breakdown_json.transactionMatch, dateBasis: basis };
+    else delete imp.statement_breakdown_json.transactionMatch.dateBasis;
+    if (stagedCopy) db.transactions_staging.filter((r) => r.import_id === IMP_A).forEach((r) => { r.data_json = { ...r.data_json, dateBasis: stagedCopy }; });
+    await sealAsServer(IMP_A);
+    const c = await current();
+    await invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint });
+    const r = await invoke(commit.handler, userA, { importId: IMP_A });
+    return { c, r, rows: db.transactions.filter((t) => t.import_id === IMP_A) };
+  };
+  it('date basis: readiness serves it ONLY from the sealed E4 record; the staged display copy never decides', async () => {
+    expect((await commitWithBasis('posted')).c.evidence.dateBasis).toBe('posted');
+    // no basis in the sealed record, staged rows claiming 'transaction' → nothing served, nothing written
+    const none = await commitWithBasis(null, 'transaction');
+    expect(none.c.evidence.dateBasis).toBeNull();
+    for (const t of none.rows) expect('transaction_date' in t).toBe(false);
+  });
+  it('date basis: transaction_date is written ONLY for the transaction basis and ONLY equal to date; posted_at / date unchanged', async () => {
+    const tx = await commitWithBasis('transaction');
+    expect(tx.r.statusCode, `${JSON.stringify(tx.r.json?.error)} ${tx.c.state} ${JSON.stringify(tx.c.evidence.held)}`).toBe(200);
+    expect(tx.rows.length).toBeGreaterThan(0);
+    for (const t of tx.rows) expect(t.transaction_date).toBe(t.date);
+    for (const basis of ['posted', 'unknown', null] as const) {
+      const o = await commitWithBasis(basis, basis === null ? 'transaction' : undefined);
+      expect(o.r.statusCode, `${String(basis)} ${JSON.stringify(o.r.json?.error)} ${JSON.stringify(o.c.evidence.held)}`).toBe(200);
+      for (const t of o.rows) expect('transaction_date' in t, String(basis)).toBe(false);
+    }
+  });
+  it('date basis: period totals and every date field are identical whichever basis (provenance added, never substituted)', async () => {
+    const view = (rows: Record<string, unknown>[]) => rows.map((t) => ({ date: t.date, posted_at: t.posted_at, amount: t.amount, type: t.type })).sort((a, b) => String(a.date).localeCompare(String(b.date)) || Number(a.amount) - Number(b.amount));
+    const base = view((await commitWithBasis(null)).rows);
+    expect(view((await commitWithBasis('posted')).rows)).toEqual(base);
+    expect(view((await commitWithBasis('transaction')).rows)).toEqual(base);
+  });
+
   // Owner "SHARED IMPORT APPROVAL FOLLOW-UP": after a successful customer commit, Byte's notice + Tag, once.
   it('an approved commit triggers Tag for THIS import with the customer JWT and logs Byte\'s notice once; a retry does not repeat them', async () => {
     await setReady();

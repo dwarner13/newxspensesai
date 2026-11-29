@@ -30,8 +30,9 @@ import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
 import {
   authoritativeRunIs, documentSealValid, loadDocumentEvidence, pathPageCoverage, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence,
-  textChannelFor,
+  SPATIAL_ROWS_TEXT_CHANNEL, textChannelFor,
 } from './_shared/importReadiness.js';
+import { reconstructRows, SPATIAL_ROWS_VERSION, visionPages, type OcrPage } from './_shared/spatialRows.js';
 import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
 import {
   ocrPageImage,
@@ -644,6 +645,9 @@ type OcrResult = {
   fallbackUsed?: boolean;
   needsUserConfirmation?: boolean;
   debug?: any;
+  /** Spatial OCR (owner GO): 'spatial_rows' only when the text is Google's words in reconstructed row order. */
+  readingOrder?: 'spatial_rows';
+  readingVersion?: string;
 };
 
 type OcrJobRow = {
@@ -1229,12 +1233,16 @@ async function runEmergencyScannedProviderPass(params: {
   );
 }
 
-async function callGoogleVisionOnImageBuffer(
+/**
+ * One DOCUMENT_TEXT_DETECTION call on a page image, returning the text and Google's fullTextAnnotation (word boxes). The
+ * annotation is used IN MEMORY only (spatial row reconstruction) and is never stored or logged.
+ */
+async function callGoogleVisionOnImageBufferWithLayout(
   imageBuffer: Buffer,
   timeoutMs: number
-): Promise<string> {
+): Promise<{ text: string; annotation: unknown }> {
   const key = String(process.env.GOOGLE_VISION_API_KEY || '').trim();
-  if (!key) return '';
+  if (!key) return { text: '', annotation: null };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1252,7 +1260,7 @@ async function callGoogleVisionOnImageBuffer(
       }),
     });
     if (!res.ok) {
-      return '';
+      return { text: '', annotation: null };
     }
     const payload = await res.json();
     const text = String(
@@ -1260,7 +1268,7 @@ async function callGoogleVisionOnImageBuffer(
       payload?.responses?.[0]?.textAnnotations?.[0]?.description ||
       ''
     ).trim();
-    return text;
+    return { text, annotation: payload?.responses?.[0]?.fullTextAnnotation ?? null };
   } finally {
     clearTimeout(timer);
   }
@@ -1280,14 +1288,20 @@ async function performImageOnlyOcr(params: {
   if (!rendered.pages.length) return null;
 
   const perPageTexts: string[] = [];
+  // Owner GO "BYTE SPATIAL OCR VERIFICATION": Google's word boxes per page, in memory only (never stored).
+  const layoutPages: OcrPage[][] = [];
+  let everyPageHasLayout = true;
   for (const page of rendered.pages) {
     try {
-      const text = await callGoogleVisionOnImageBuffer(page.imageBuffer, imageOnlyVisionTimeoutMs);
+      const { text, annotation } = await callGoogleVisionOnImageBufferWithLayout(page.imageBuffer, imageOnlyVisionTimeoutMs);
       const cleaned = cleanupOcrText(text);
       if (cleaned && cleaned.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(cleaned)) {
         perPageTexts.push(cleaned);
       }
+      const pagesOfLayout = visionPages(annotation);
+      if (pagesOfLayout.length) layoutPages.push(pagesOfLayout); else everyPageHasLayout = false;
     } catch {
+      everyPageHasLayout = false;
       // keep scanning other pages
     }
   }
@@ -1295,17 +1309,25 @@ async function performImageOnlyOcr(params: {
   if (!mergedText || mergedText.length < OCR_EMPTY_MIN_LEN || isUselessOcrResponseText(mergedText)) {
     return null;
   }
+  // Spatial rows (design section 11): ONE deterministic reconstruction from Google's geometry and words only —
+  // never Claude's rows. Pages stay separate. Every page must have its layout; otherwise, or when the
+  // reconstruction refuses too many rows, Google's own block text is kept (never a mix of the two orders).
+  const spatial = everyPageHasLayout && layoutPages.length === rendered.pages.length ? reconstructRows(layoutPages.flat()) : null;
+  const useRows = Boolean(spatial?.text && spatial.text.length >= OCR_EMPTY_MIN_LEN);
   console.log('[OCR] pdfjs rendering bypassed stream errors -> images generated -> Google Vision Image OCR successful', {
     pagesRendered: rendered.pages.length,
     textLength: mergedText.length,
+    readingOrder: useRows ? 'spatial_rows' : 'google_blocks',
+    spatial: spatial ? { ...spatial.counts, fallbackReason: spatial.fallbackReason } : null, // counts only
   });
-  return buildNormalizedResult({
-    text: mergedText,
+  const result = buildNormalizedResult({
+    text: useRows ? String(spatial!.text) : mergedText,
     provider: 'vision',
     pages: rendered.pages.length,
     originalName: params.originalName || '',
     fallbackUsed: true,
   });
+  return useRows ? { ...result, readingOrder: 'spatial_rows', readingVersion: SPATIAL_ROWS_VERSION } : result;
 }
 
 function inferMimeTypeFromName(name?: string | null): string | null {
@@ -2917,6 +2939,8 @@ export const handler: Handler = async (event, context) => {
     // Arch HQ (E4 review): the channel that PRODUCED the stored text, signed into the document seal. Only
     // non-model OCR / embedded text counts as independent evidence (E1, E4, 'independent' totals).
     let textChannel: string | null = null;
+    // Owner GO "BYTE SPATIAL OCR VERIFICATION": the reconstruction version, signed with the channel.
+    let readingVersion: string | null = null;
     let ocrDurationMs: number | null = null;
     let ocrPages: number | undefined;
     let ocrPageLimitReached = false;
@@ -3262,7 +3286,9 @@ export const handler: Handler = async (event, context) => {
               scannedPdfMerged = imageOnly;
               ocrText = imageOnlyText;
               ocrProvider = 'vision';
-              textChannel = textChannelFor(ocrProvider);
+              // Spatial rows carry their own provenance label + version (outside the trusted allowlist until accepted).
+              textChannel = imageOnly.readingOrder === 'spatial_rows' ? SPATIAL_ROWS_TEXT_CHANNEL : textChannelFor(ocrProvider);
+              readingVersion = imageOnly.readingOrder === 'spatial_rows' ? (imageOnly.readingVersion ?? SPATIAL_ROWS_VERSION) : null;
               ocrPages = imageOnly.pages;
               fallbackUsed = true;
               handoffSource = 'strict_structure_image_only_ocr';
@@ -4107,6 +4133,7 @@ export const handler: Handler = async (event, context) => {
       String(docId), String(effectiveUserId), String(sanitizedText ?? ''), normalizedForStorage.pageCoverage ?? null,
       `${ocrJobId ?? 'run'}:${randomUUID()}`,
       textChannel ?? textChannelFor(ocrProvider),
+      textChannel === SPATIAL_ROWS_TEXT_CHANNEL ? readingVersion : null,
     );
     const runRecord = await recordAuthoritativeRun(sb, String(docId), String(effectiveUserId), docSealForRun, runBaseline);
     // CAS steps 3-4: a run superseded by a newer one writes nothing to the document and starts no normalize.
