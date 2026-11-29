@@ -41,8 +41,6 @@
   "netlify/functions/normalize-transactions.ts|R1|isCreditCardStatement",
   "netlify/functions/normalize-transactions.ts|R1|isExpenseType",
   "netlify/functions/prime-summary.ts|R4|transactions .limit(",
-  "netlify/functions/process-spreadsheet.ts|R1|isIncome",
-  "netlify/functions/process-spreadsheet.ts|R2|reduce(amount)",
   "netlify/functions/tag-action.ts|R4|transactions .limit(",
   "netlify/functions/tag-background-sweep.ts|R2|total",
   "netlify/functions/tag-categorize-committed.ts|R4|transactions .limit(",

@@ -1366,6 +1366,37 @@ describe('shared import approval: one signed customer approval per statement (ow
     });
   });
 
+  // Section 9 / joint review 9.9: spreadsheets are never verified; customer_attested only, with exact confirmations.
+  describe('spreadsheets: customer_attested via the gate', () => {
+    const SE = (extra: Record<string, unknown> = {}) => ({ spreadsheetEvidence: { version: 'spreadsheet-rules/v1', kind: 'spreadsheet', holds: [], requiredConfirmations: ['currency_confirmed', 'transactions_reviewed'], counts: { rowsInFile: 2, rowsParsed: 2 }, ...extra } });
+    const setSheet = async (extra?: Record<string, unknown>) => { db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json = SE(extra); await sealAsServer(IMP_A); };
+
+    it('rules passed → LIMITED customer_attested (never ready); approve needs EXACTLY the confirmations; commit succeeds', async () => {
+      await setSheet();
+      const c = await current();
+      expect(c).toMatchObject({ state: 'limited', verification: 'customer_attested', limitedApproval: 'customer_attested', approvable: true, requiredConfirmations: ['currency_confirmed', 'transactions_reviewed'] });
+      const ap = (confirms?: string[]) => invoke(approveStatement.handler, userA, { importId: IMP_A, evaluationId: c.evaluationId, rowsFingerprint: c.rowsFingerprint, ...(confirms ? { acknowledgement: { kind: 'limited_verification', confirms } } : {}) });
+      expect((await ap()).json.error).toBe('confirmations_required');
+      expect((await ap(['transactions_reviewed'])).statusCode).toBe(409);
+      const ok = await ap(['currency_confirmed', 'transactions_reviewed']);
+      expect(ok.statusCode).toBe(200);
+      expect(ok.json.kind).toBe('customer_attested');
+      expect((await invoke(commit.handler, userA, { importId: IMP_A })).statusCode).toBe(200);
+    });
+
+    it('a failed rule (e.g. rows_unparsed) → held with that code, not approvable', async () => {
+      await setSheet({ holds: ['rows_unparsed'] });
+      const c = await current();
+      expect(c).toMatchObject({ state: 'held', reason: 'rows_unparsed', approvable: false, verification: 'customer_attested' });
+    });
+
+    it('spreadsheet evidence edited after sealing (holds removed) → evidence_unverified, never limited', async () => {
+      await setSheet({ holds: ['direction_unconfirmed'] });
+      db.imports.find((i) => i.id === IMP_A)!.statement_breakdown_json.spreadsheetEvidence.holds = [];
+      expect(await current()).toMatchObject({ state: 'held', reason: 'evidence_unverified', approvable: false });
+    });
+  });
+
   it('balances the CUSTOMER typed in (attestedBalances) never make a statement approvable', async () => {
     const imp = db.imports.find((i) => i.id === IMP_A)!;
     imp.statement_breakdown_json = { attestedBalances: { openingBalance: 100, closingBalance: 387.5, attestedBy: 'customer' } };

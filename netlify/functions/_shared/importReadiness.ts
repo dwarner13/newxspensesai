@@ -291,7 +291,7 @@ export function rowsFingerprint(rows: readonly StagedRow[]): string {
 export type ReadinessState = 'ready' | 'limited' | 'held';
 export type ImportReadiness = {
   state: ReadinessState;
-  verification: 'independent' | 'same_source' | 'limited' | 'failed' | null;
+  verification: 'independent' | 'same_source' | 'limited' | 'customer_attested' | 'failed' | null;
   /** The hold code ('pages_not_read', 'currency_not_supported', 'reconciliation_failed', 'no_statement_totals', 'rows_outside_period', …) or 'reconciled'. */
   reason: string;
   evidence: {
@@ -457,6 +457,7 @@ export function evaluateReadinessFromInputs(input: {
   let e4Status: 'pass' | 'fail' | 'unavailable' | 'missing' | null = null;
   let unavailableLimited = false;
   let correctionsLimited = false;
+  let spreadsheetAttested: string[] | null = null;
   const currency = seal !== 'ok' || coverage ? null : currencyHold(cur);
   const readIncomplete = input.stagedFetch ? !(input.stagedFetch.complete && !input.stagedFetch.truncated) : false;
   if (seal !== 'ok') {
@@ -473,6 +474,19 @@ export function evaluateReadinessFromInputs(input: {
     state = 'held'; reason = currency.reason; held = { code: currency.reason, details: { message: currency.message } };
   } else if (input.stagedRows.length === 0) {
     state = 'held'; reason = 'no_staged_rows'; held = { code: 'no_staged_rows', details: null };
+  } else if (sbd.spreadsheetEvidence && (sbd.spreadsheetEvidence as { kind?: unknown }).kind === 'spreadsheet') {
+    // Section 9 / joint review 9.9: a spreadsheet is never verified. Its own structural rules decide; when they all
+    // pass it is LIMITED, verification 'customer_attested', approvable only with the server's confirmations.
+    const se = sbd.spreadsheetEvidence as { holds?: unknown; requiredConfirmations?: unknown; counts?: unknown };
+    const holds = Array.isArray(se.holds) ? (se.holds as unknown[]).filter((x): x is string => typeof x === 'string') : ['spreadsheet_evidence_invalid'];
+    verification = 'customer_attested';
+    decidedBy = 'spreadsheet_rules';
+    if (holds.length) {
+      state = 'held'; reason = holds[0]; held = { code: holds[0], details: { holds, counts: se.counts ?? null } };
+    } else {
+      state = 'limited'; reason = 'customer_confirmation_required'; held = { code: 'customer_confirmation_required', details: { counts: se.counts ?? null } };
+      spreadsheetAttested = confirmationSet(se.requiredConfirmations);
+    }
   } else {
     const gate = reconciliationGateDecision(input.sbd, input.stagedRows.map(gateRowOf), input.importId);
     verification = gate.verification ?? null;
@@ -549,7 +563,11 @@ export function evaluateReadinessFromInputs(input: {
   const requiredConfirmations: string[] = [];
   let limitedEvidence: LimitedEvidence | null = null;
   if (state === 'limited') {
-    if (correctionsLimited) {
+    if (spreadsheetAttested) {
+      limitedApproval = 'customer_attested';
+      // transactions_reviewed is always required; never fewer than the rules asked for.
+      requiredConfirmations.push(...new Set(['transactions_reviewed', ...spreadsheetAttested]));
+    } else if (correctionsLimited) {
       limitedApproval = 'limited';
       requiredConfirmations.push('transactions_reviewed', 'corrections_confirmed');
       if ((cur as { basis?: string } | undefined)?.basis === 'assumed_default') requiredConfirmations.push('currency_confirmed');
@@ -786,6 +804,7 @@ export async function loadReadinessInputs(sb: Sb, importId: string, userId: stri
 export const EVIDENCE_SBD_KEYS = [
   'statementTotals', 'printedTotalsSources', 'printedTotalsCheck', 'reconciliationBasis', 'printedPeriodFromText',
   'statementCurrency', 'totalsProvenance', 'calculatedTotals', 'attestedBalances', 'flatTextTotals', 'transactionMatch',
+  'spreadsheetEvidence',
 ] as const;
 const EVIDENCE_CONTEXT = 'xspensesai/import-evidence/v1';
 
