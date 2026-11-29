@@ -162,16 +162,17 @@ export function periodLine(periodCheck: string | null | undefined): string | nul
 
 /**
  * Checkbox wording for the server's required confirmations (import-readiness requiredConfirmations),
- * keyed by the server's exact codes. The single source (Prime HQ, 2026-11-28); goes to the owner as
- * one wording list. A code not listed here can't be confirmed, so the card offers no Approve.
- * Spreadsheet confirmations (mapping / direction / excluded rows) are added when the server serves them.
+ * keyed by the server's exact codes. The single source (Prime HQ, 2026-11-28). Every label below is
+ * owner-approved (direct to UI/UX, 2026-11-28: "Use the proposed plain-language checkbox wording").
+ * A code not listed here can't be confirmed, so the card offers no Approve.
+ * Customer-corrected limited approval (E5 corrections_confirmed) remains disabled (owner 2026-11-28):
+ * it has no label here, so the card can never offer Approve for it.
  */
 export const CONFIRMATION_LABELS: Readonly<Record<string, string>> = {
   transactions_reviewed: LIMITED_VERIFICATION.acknowledgement,
   limited_verification_confirmed: LIMITED_VERIFICATION.evidenceUnavailableAcknowledgement,
-  // Owner-approved 2026-11-28.
   currency_confirmed: 'These amounts are in Canadian dollars (CAD)',
-  // Spreadsheets (section 9, Attachments HQ 9c9c18d0). UI/UX proposals, awaiting the owner.
+  // Spreadsheets (section 9, Attachments HQ 9c9c18d0).
   mapping_confirmed: "I've checked the columns Byte matched in this file",
   direction_confirmed: "I've checked which amounts are money in and which are money out",
   excluded_rows_confirmed: "I've checked the rows Byte left out as totals or summaries",

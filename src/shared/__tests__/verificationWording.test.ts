@@ -120,6 +120,9 @@ describe('verification wording (§16A + plan §4)', () => {
       for (const l of spreadsheetConfirmationDetail(c, withExamples, money) ?? []) expect(containsBannedVerificationWord(l)).toBe(false);
     }
   });
+  it('customer-corrected limited approval stays disabled: corrections_confirmed has no label (owner 2026-11-28)', () => {
+    expect(CONFIRMATION_LABELS.corrections_confirmed).toBeUndefined();
+  });
   it('confirmation labels: one source, keyed by the server codes', () => {
     expect(CONFIRMATION_LABELS).toEqual({
       transactions_reviewed: "I've looked over these transactions",
