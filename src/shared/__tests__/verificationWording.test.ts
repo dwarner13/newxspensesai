@@ -97,7 +97,9 @@ describe('verification wording (§16A + plan §4)', () => {
       excludedTotals: [{ sheet: 'Oct', row: 41, date: '2026-10-31', amount: 1234.5, description: 'Total' }],
     };
     expect(spreadsheetConfirmationDetail('mapping_confirmed', sheet, money)).toEqual(['Columns: Date \u2190 \u201cPosted Date\u201d, Description \u2190 \u201cPayee\u201d, Amount \u2190 \u201cAmount\u201d']);
-    expect(spreadsheetConfirmationDetail('direction_confirmed', sheet, money)).toEqual(['Byte treated every amount as money out']);
+    // no served example rows -> unconfirmable (Prime HQ: shown with the customer's own rows)
+    expect(spreadsheetConfirmationDetail('direction_confirmed', sheet, money)).toBeNull();
+    expect(spreadsheetConfirmationDetail('direction_confirmed', { ...sheet, examples: [{ date: null, description: 'X', amount: null, direction: 'out' as const }] }, money)).toBeNull();
     expect(spreadsheetConfirmationDetail('excluded_rows_confirmed', sheet, money)).toEqual(['Byte left out 1 row that looks like totals:', 'row 41 \u00b7 2026-10-31 \u00b7 Total \u00b7 $1234.50']);
     expect(spreadsheetConfirmationDetail('mapping_confirmed', { ...sheet, mapping: null }, money)).toBeNull();
     expect(spreadsheetConfirmationDetail('mapping_confirmed', { ...sheet, mapping: { method: 'model', columns: [{ role: 'mystery', header: 'X' }] } }, money)).toBeNull();
@@ -105,7 +107,7 @@ describe('verification wording (§16A + plan §4)', () => {
     expect(spreadsheetConfirmationDetail('excluded_rows_confirmed', { ...sheet, excludedTotals: [] }, money)).toBeNull();
     expect(spreadsheetConfirmationDetail('mapping_confirmed', null, money)).toBeNull();
     const withExamples = { ...sheet, examples: [{ date: 'Oct 2', description: 'COFFEE', amount: -4.5, direction: 'out' as const }] };
-    expect(spreadsheetConfirmationDetail('direction_confirmed', withExamples, money)).toEqual(['Byte treated every amount as money out', 'Oct 2 \u00b7 COFFEE \u00b7 $4.50 out']);
+    expect(spreadsheetConfirmationDetail('direction_confirmed', withExamples, money)).toEqual(['Byte treated every amount as money out, for example:', 'Oct 2 \u00b7 COFFEE \u00b7 $4.50 out']);
     for (const c of ['mapping_confirmed', 'direction_confirmed', 'excluded_rows_confirmed']) {
       for (const l of spreadsheetConfirmationDetail(c, withExamples, money) ?? []) expect(containsBannedVerificationWord(l)).toBe(false);
     }

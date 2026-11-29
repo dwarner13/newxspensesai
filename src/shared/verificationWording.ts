@@ -217,12 +217,14 @@ export function spreadsheetConfirmationDetail(
   if (code === 'direction_confirmed') {
     const c = sheet.direction?.convention;
     if (c !== 'all_out' && c !== 'all_in') return null;
-    const lines = [c === 'all_out' ? 'Byte treated every amount as money out' : 'Byte treated every amount as money in'];
-    for (const e of (sheet.examples ?? []).slice(0, 3)) {
-      if (typeof e.amount !== 'number') continue;
-      lines.push([e.date, e.description, `${money(Math.abs(e.amount))} ${e.direction === 'in' ? 'in' : 'out'}`].filter(Boolean).join(' \u00b7 '));
-    }
-    return lines;
+    // Prime HQ (agreed Q2 rule): the convention is shown WITH the customer's own rows; without served
+    // example rows it can't be checked, so it stays unconfirmable.
+    const examples = (sheet.examples ?? []).filter(e => typeof e.amount === 'number' && (e.direction === 'in' || e.direction === 'out')).slice(0, 3);
+    if (examples.length === 0) return null;
+    return [
+      c === 'all_out' ? 'Byte treated every amount as money out, for example:' : 'Byte treated every amount as money in, for example:',
+      ...examples.map(e => [e.date, e.description || null, `${money(Math.abs(e.amount as number))} ${e.direction}`].filter(Boolean).join(' \u00b7 ')),
+    ];
   }
   if (code === 'excluded_rows_confirmed') {
     const rows = sheet.excludedTotals ?? [];
