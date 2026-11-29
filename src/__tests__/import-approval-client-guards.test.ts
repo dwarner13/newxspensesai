@@ -49,6 +49,11 @@ describe('approve / commit calls in the browser', () => {
     expect(users).toEqual(['components/upload/StatementApprovalCard.tsx']);
   });
 
+  it('the date basis is read only from sealed readiness evidence, never the staged-row copy', () => {
+    const offenders = files.filter(f => /data_json\??\.dateBasis|\.data_json\[['"]dateBasis['"]\]/.test(f.text)).map(f => f.path);
+    expect(offenders).toEqual([]);
+  });
+
   it('nobody calls the legacy approve-import outside unreachable legacy files', () => {
     const callers = files.filter(f => /functions\/approve-import/.test(f.text)).map(f => f.path);
     for (const c of callers) expect(UNREACHABLE_LEGACY).toContain(c);
