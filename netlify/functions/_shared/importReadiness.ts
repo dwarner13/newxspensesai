@@ -942,6 +942,21 @@ export function textChannelFor(provider: unknown, engineUsed?: unknown): string 
   }
 }
 
+/**
+ * Design §4 (scan routing, owner GO 2026-12-01): plain Google text read from RENDERED PAGE IMAGES of a PDF (a scan:
+ * the spatial reader's block-text fallback, the scanned / emergency page passes, the strict-structure plain text).
+ * A NEW LABEL ONLY — not a provider — and deliberately ABSENT from INDEPENDENT_TEXT_CHANNELS: plain block text from a
+ * scan can merge rows and was never measured as an independent scan channel, so such statements are held. Google
+ * text from page images of a PDF is independent ONLY as 'google_vision_rows' with an admitted reading version.
+ */
+export const SCAN_TEXT_CHANNEL = 'google_vision_scan_text';
+
+/** The channel for text read from rendered page images of a PDF: plain Google text → the scan label (never independent). */
+export function pageImageTextChannelFor(provider: unknown, engineUsed?: unknown): string | null {
+  const ch = textChannelFor(provider, engineUsed);
+  return ch === 'google_vision_ocr' ? SCAN_TEXT_CHANNEL : ch;
+}
+
 /** Signed by the OCR worker when it stores the text and page coverage; null without the secret. */
 export function signDocumentEvidence(
   documentId: string, userId: string, text: string, pageCoverage: unknown, runId: string | null = null, textChannel: string | null = null,

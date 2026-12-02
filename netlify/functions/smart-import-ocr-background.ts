@@ -30,7 +30,7 @@ import { pdfToImages } from './lib/pdf/pdfToImages.js';
 import { parseClaudeVisionReply } from './_shared/visionReply.js';
 import {
   authoritativeRunIs, documentSealValid, loadDocumentEvidence, pathPageCoverage, readRunBaseline, recordAuthoritativeRun, signDocumentEvidence,
-  SPATIAL_ROWS_TEXT_CHANNEL, textChannelFor,
+  pageImageTextChannelFor, SCAN_TEXT_CHANNEL, SPATIAL_ROWS_TEXT_CHANNEL, textChannelFor,
 } from './_shared/importReadiness.js';
 import { reconstructRows, SPATIAL_ROWS_VERSION, visionPages, type OcrPage } from './_shared/spatialRows.js';
 import { isCustomerReread, mayApplyOcrJobCache, skipAsAlreadyProcessed } from './_shared/rereadPolicy.js';
@@ -629,6 +629,13 @@ type OCRRunResult = {
   pageLimitReached?: boolean;
   /** Attachments B1: raw per-page text when the provider returns page boundaries. */
   pageTexts?: string[];
+  /**
+   * Design §3 (scan route): a scanned statement read by the existing spatial reader inside runOCR. The full result
+   * (rows or Google block text, with its page coverage) is consumed exactly like the strict-structure image-only
+   * result; null when Google returned nothing usable (→ held, never re-read by another provider).
+   */
+  scanRoute?: boolean;
+  imageOnly?: OcrResult | null;
 };
 
 type OcrResult = {
@@ -1302,6 +1309,7 @@ async function performImageOnlyOcr(params: {
   // Owner GO "BYTE SPATIAL OCR VERIFICATION": Google's word boxes per page, in memory only (never stored).
   const layoutPages: OcrPage[][] = [];
   let everyPageHasLayout = true;
+  let pagesRead = 0;
   for (const page of rendered.pages) {
     try {
       const { text, annotation } = await callGoogleVisionOnImageBufferWithLayout(page.imageBuffer, imageOnlyVisionTimeoutMs);
@@ -1310,7 +1318,7 @@ async function performImageOnlyOcr(params: {
         perPageTexts.push(cleaned);
       }
       const pagesOfLayout = visionPages(annotation);
-      if (pagesOfLayout.length) layoutPages.push(pagesOfLayout); else everyPageHasLayout = false;
+      if (pagesOfLayout.length) { layoutPages.push(pagesOfLayout); pagesRead += 1; } else everyPageHasLayout = false;
     } catch {
       everyPageHasLayout = false;
       // keep scanning other pages
@@ -1320,16 +1328,32 @@ async function performImageOnlyOcr(params: {
   if (!mergedText || mergedText.length < OCR_EMPTY_MIN_LEN || isUselessOcrResponseText(mergedText)) {
     return null;
   }
+  // Design §4 (page completeness): coverage from the DOCUMENT's page count vs the pages Google actually read. The
+  // page cap (SCANNED_PDF_MAX_PAGES), a page that failed to render (continueOnPageError) or a page Google could not
+  // read makes it incomplete → the statement is never ready ("pages not read").
+  const pagesTotal = Math.max(Number(rendered.totalPages) || 0, rendered.pages.length);
+  const coverage = scannedPageCoverage({
+    pagesTotal,
+    pagesRead,
+    truncated: Boolean(rendered.truncated),
+    earlyStopped: false,
+    earlyStopReason: null,
+    docMode: 'statement',
+  });
   // Spatial rows (design section 11): ONE deterministic reconstruction from Google's geometry and words only —
   // never Claude's rows. Pages stay separate. Every page must have its layout; otherwise, or when the
   // reconstruction refuses too many rows, Google's own block text is kept (never a mix of the two orders).
-  const spatial = everyPageHasLayout && layoutPages.length === rendered.pages.length ? reconstructRows(layoutPages.flat()) : null;
+  // Design §4: rows built from FEWER pages than the document has are never admitted (incomplete → block text).
+  const spatial = everyPageHasLayout && layoutPages.length === rendered.pages.length && !coverage.incomplete
+    ? reconstructRows(layoutPages.flat())
+    : null;
   const useRows = Boolean(spatial?.text && spatial.text.length >= OCR_EMPTY_MIN_LEN);
   console.log('[OCR] pdfjs rendering bypassed stream errors -> images generated -> Google Vision Image OCR successful', {
     pagesRendered: rendered.pages.length,
     textLength: mergedText.length,
     readingOrder: useRows ? 'spatial_rows' : 'google_blocks',
     spatial: spatial ? { ...spatial.counts, fallbackReason: spatial.fallbackReason } : null, // counts only
+    coverage: { pagesTotal: coverage.pagesTotal, pagesRead: coverage.pagesRead, reason: coverage.reason },
   });
   const result = buildNormalizedResult({
     text: useRows ? String(spatial!.text) : mergedText,
@@ -1338,7 +1362,20 @@ async function performImageOnlyOcr(params: {
     originalName: params.originalName || '',
     fallbackUsed: true,
   });
-  return useRows ? { ...result, readingOrder: 'spatial_rows', readingVersion: SPATIAL_ROWS_VERSION } : result;
+  const withCoverage = Object.assign(result, { pageCoverage: coverage }) as OcrResult & { pageCoverage: ScannedPageCoverage };
+  if (coverage.incomplete) withCoverage.needsUserConfirmation = true;
+  return useRows ? { ...withCoverage, readingOrder: 'spatial_rows', readingVersion: SPATIAL_ROWS_VERSION } : withCoverage;
+}
+
+/**
+ * Design §3/§4 — ONE labelling rule for the spatial reader's result, used by BOTH the scan route and the
+ * strict-structure branch so they can never label differently: complete spatial rows → 'google_vision_rows' with
+ * the signed reconstruction version; anything else (Google block text) → the scan label, never independent.
+ */
+function imageOnlyReadingLabel(imageOnly: OcrResult): { textChannel: string; readingVersion: string | null } {
+  return imageOnly.readingOrder === 'spatial_rows'
+    ? { textChannel: SPATIAL_ROWS_TEXT_CHANNEL, readingVersion: imageOnly.readingVersion ?? SPATIAL_ROWS_VERSION }
+    : { textChannel: SCAN_TEXT_CHANNEL, readingVersion: null };
 }
 
 function inferMimeTypeFromName(name?: string | null): string | null {
@@ -1651,7 +1688,7 @@ async function runOCR(
   docId?: string,
   docMode: 'statement' | 'receipt' = 'receipt',
   abortSignal?: AbortSignal,
-  opts: { disableOcrSpace?: boolean } = {}
+  opts: { disableOcrSpace?: boolean; scanRoute?: boolean; originalName?: string } = {}
 ): Promise<OCRRunResult> {
   const hasVision = !!process.env.GOOGLE_VISION_API_KEY;
   // Attachments B1: OCR.space is never used for chat documents (owner decision). Owner provider decision
@@ -1662,6 +1699,7 @@ async function runOCR(
   const isImage = normalizedMime.startsWith('image/') && !normalizedMime.includes('pdf');
   const isPdf = normalizedMime === 'application/pdf';
   let structuralPdfErrorDetected = false;
+  let embeddedNotAccepted = false;
   const timeoutMs = computeOcrTimeoutMs(expectedSize, normalizedMime);
   const embeddedDisabled =
     process.env.PDF_EMBEDDED_TEXT_DISABLED === '1' ||
@@ -1808,10 +1846,12 @@ async function runOCR(
         }
       }
       console.log('[OCR] No embedded text via pdf-parse (likely scanned PDF)');
+      embeddedNotAccepted = true;
     } catch (error: any) {
       if (isStrictPdfStructureError(error)) {
         structuralPdfErrorDetected = true;
       }
+      embeddedNotAccepted = true;
       if (isKnownMalformedPdfError(error) || isNoTextProviderError(error)) {
         console.warn('[OCR] embedded_pdf_parse_failed_fallback_attempt', {
           error: getErrorMessage(error),
@@ -1819,6 +1859,33 @@ async function runOCR(
       } else {
         console.warn('[OCR] PDF embedded text extraction failed, falling back to OCR:', getErrorMessage(error));
       }
+    }
+    // Design §3 (owner GO 2026-12-01): the SCAN ROUTE. A statement PDF whose embedded text was not accepted is read
+    // by the EXISTING spatial reader (Google images:annotate per rendered page → reconstructRows), before any other
+    // reader. The same decision step 1 already makes; no new classifier or threshold. A broken PDF structure keeps
+    // its existing recovery path (which ends in the same reader). Nothing usable from Google → held, not re-read.
+    if (embeddedNotAccepted && opts.scanRoute && docMode === 'statement' && hasVision && !structuralPdfErrorDetected) {
+      const scanStart = Date.now();
+      const buf = await getPdfBuffer(docId, signedUrl, timeoutMs);
+      const imageOnly = await performImageOnlyOcr({ pdfBuffer: buf, originalName: opts.originalName || '' }).catch((scanErr: unknown) => {
+        console.warn('[OCR] scan_route_image_ocr_failed', { error: trimErrorMessage(getErrorMessage(scanErr)) });
+        return null;
+      });
+      const imageOnlyText = String(imageOnly?.rawText || '').trim();
+      const usable = Boolean(imageOnly && imageOnlyText.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(imageOnlyText));
+      console.log('[OCR] scan_route', {
+        readingOrder: usable ? (imageOnly!.readingOrder ?? 'google_blocks') : 'none',
+        pages: imageOnly?.pages ?? 0,
+        coverage: (imageOnly as (OcrResult & { pageCoverage?: ScannedPageCoverage }) | null)?.pageCoverage?.reason ?? null,
+      });
+      return {
+        text: usable ? imageOnlyText : '',
+        provider: 'vision',
+        durationMs: Date.now() - scanStart,
+        pages: imageOnly?.pages,
+        scanRoute: true,
+        imageOnly: usable ? imageOnly : null,
+      };
     }
   } else if (isPdf) {
     // BYTE-LIVE-01 follow-up (owner GO 2026-11-26): log the provider order that actually runs.
@@ -2980,7 +3047,7 @@ export const handler: Handler = async (event, context) => {
     let scannedMetrics: OcrRunMetrics | null = null;
     let scannedPdfMerged: OcrResult | null = null;
     // Design §3: the scanned statement was read on the scan route (spatial reader inside runOCR).
-    const scanRouteUsed = false;
+    let scanRouteUsed = false;
     const docMode: 'statement' | 'receipt' =
       effectiveMimeType === 'application/pdf' || /statement|bank|account|invoice/i.test(doc.original_name || '')
         ? 'statement'
@@ -3000,6 +3067,9 @@ export const handler: Handler = async (event, context) => {
       const ocrResult = await withTimeout(
         runOCR(signed.signedUrl, effectiveMimeType, expectedSize, docId, docMode, ocrRunController.signal, {
           disableOcrSpace: isChatDocument,
+          // Design §3: the scan route is for the statement import flow (chat documents keep their own route).
+          scanRoute: !isChatDocument,
+          originalName: doc.original_name || '',
         }),
         OCR_STAGE_TIMEOUT_MS,
         'ocr_stage',
@@ -3013,6 +3083,20 @@ export const handler: Handler = async (event, context) => {
       ocrPages = ocrResult.pages;
       ocrPageLimitReached = !!ocrResult.pageLimitReached;
       handoffSource = String(ocrProvider || 'primary_ocr');
+      if (ocrResult.scanRoute) {
+        // Design §3: consumed exactly like the strict-structure image-only result — the spatial reader's own
+        // result (rows or Google block text, with its page coverage) and ONE labelling rule. Never re-read.
+        scanRouteUsed = true;
+        handoffSource = 'scan_route_image_ocr';
+        if (ocrResult.imageOnly) {
+          scannedPdfMerged = ocrResult.imageOnly;
+          ({ textChannel, readingVersion } = imageOnlyReadingLabel(ocrResult.imageOnly));
+          ocrPages = ocrResult.imageOnly.pages;
+          fallbackUsed = true;
+        } else {
+          textChannel = SCAN_TEXT_CHANNEL; // nothing usable from Google: empty text → the existing unreadable outcome
+        }
+      }
     } catch (ocrError: any) {
       if (ocrError instanceof OcrIntegrityError) {
         console.error(`${logPrefix} OCR INTEGRITY FAILURE — hard fail, no fallback`, {
@@ -3061,7 +3145,7 @@ export const handler: Handler = async (event, context) => {
             : scannedPdfMerged.engineUsed.includes('vision')
               ? 'vision'
               : 'ocrspace';
-          textChannel = textChannelFor(ocrProvider, scannedPdfMerged.engineUsed);
+          textChannel = pageImageTextChannelFor(ocrProvider, scannedPdfMerged.engineUsed); // design §4: PDF page images
           ocrPages = scannedPdfMerged.pages;
           fallbackUsed = true;
           handoffSource = 'scanned_pdf_fallback';
@@ -3282,7 +3366,7 @@ export const handler: Handler = async (event, context) => {
                 : emergencyPass.engineUsed.includes('openai_vision')
                   ? 'openai_vision'
                   : 'ocrspace';
-              textChannel = textChannelFor(ocrProvider, emergencyPass.engineUsed);
+              textChannel = pageImageTextChannelFor(ocrProvider, emergencyPass.engineUsed); // design §4: PDF page image
               ocrPages = emergencyPass.pages;
               fallbackUsed = true;
               handoffSource = 'emergency_scanned_provider_pass';
@@ -3315,9 +3399,9 @@ export const handler: Handler = async (event, context) => {
               scannedPdfMerged = imageOnly;
               ocrText = imageOnlyText;
               ocrProvider = 'vision';
-              // Spatial rows carry their own provenance label + version (outside the trusted allowlist until accepted).
-              textChannel = imageOnly.readingOrder === 'spatial_rows' ? SPATIAL_ROWS_TEXT_CHANNEL : textChannelFor(ocrProvider);
-              readingVersion = imageOnly.readingOrder === 'spatial_rows' ? (imageOnly.readingVersion ?? SPATIAL_ROWS_VERSION) : null;
+              // Spatial rows carry their own provenance label + version; block text the scan label (design §3/§4:
+              // the SAME helper as the scan route).
+              ({ textChannel, readingVersion } = imageOnlyReadingLabel(imageOnly));
               ocrPages = imageOnly.pages;
               fallbackUsed = true;
               handoffSource = 'strict_structure_image_only_ocr';
@@ -3534,7 +3618,9 @@ export const handler: Handler = async (event, context) => {
       }
     }
 
-    if (!scannedFallbackAttempted && shouldUseScannedPdfFallback({
+    // Design §3: a scan-route result is never re-read (sealed spatial rows are not replaced by plain page text, and
+    // Google is not called twice); short or empty scan-route text is held as unreadable, never upgraded.
+    if (!scanRouteUsed && !scannedFallbackAttempted && shouldUseScannedPdfFallback({
       mimeType: effectiveMimeType,
       provider: ocrProvider,
       text: ocrText,
@@ -3563,7 +3649,7 @@ export const handler: Handler = async (event, context) => {
           : scannedPdfMerged.engineUsed.includes('vision')
             ? 'vision'
             : 'ocrspace';
-        textChannel = textChannelFor(ocrProvider, scannedPdfMerged.engineUsed);
+        textChannel = pageImageTextChannelFor(ocrProvider, scannedPdfMerged.engineUsed); // design §4: PDF page images
         ocrPages = scannedPdfMerged.pages;
         fallbackUsed = Boolean(scannedPdfMerged.fallbackUsed);
         handoffSource = 'scanned_pdf_fallback';
@@ -3633,7 +3719,7 @@ export const handler: Handler = async (event, context) => {
       originalName: doc.original_name || '',
       fallbackUsed: fallbackUsed || Boolean(scannedPdfMerged),
     });
-    if (!scannedPdfMerged && normalizedPreGuard.confidence.overall < OCR_CONFIDENCE_THRESHOLD && ocrProvider) {
+    if (!scanRouteUsed && !scannedPdfMerged && normalizedPreGuard.confidence.overall < OCR_CONFIDENCE_THRESHOLD && ocrProvider) {
       const fallbackResult = await runLowConfidenceFallbackOCR({
         signedUrl: signed.signedUrl,
         mimeType: effectiveMimeType,
