@@ -67,7 +67,7 @@ export const FINANCIAL_EVIDENCE_REGISTRY: Readonly<Record<string, EvidenceClass>
   tag_document_findings: 'ineligible',
   get_document_by_id: 'ineligible',
   get_recent_documents: 'ineligible',
-  vision_ocr_light: 'ineligible',
+  // vision_ocr_light: unregistered (owner P0 privacy decision 2026-12-01) — no longer a tool, so no entry.
 });
 
 export function evidenceClassFor(tool: string | null | undefined): EvidenceClass {

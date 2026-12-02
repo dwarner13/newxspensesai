@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { TRANSACTION_MUTATION_TOOLS } from '../../shared/ai-action-safety';
+import { DOCUMENT_PROVIDER_RESTRICTED_TOOLS, TRANSACTION_MUTATION_TOOLS } from '../../shared/ai-action-safety';
 import * as deleteMyData from './impl/delete_my_data';
 import * as exportMyData from './impl/export_my_data';
 import * as ingestStatementEnhanced from './impl/ingest_statement_enhanced';
@@ -26,7 +26,6 @@ import * as tagCreateManualTransaction from './impl/tag_create_manual_transactio
 import * as requestEmployeeHandoff from './impl/request_employee_handoff';
 import * as analyticsForecast from './impl/analytics_forecast';
 import * as analyticsExtractPatterns from './impl/analytics_extract_patterns';
-import * as visionOcrLight from './impl/vision_ocr_light';
 import * as transactionsQuery from './impl/transactions_query';
 import * as transactionCategoryTotals from './impl/transaction_category_totals';
 import * as cashFlowSummary from './impl/cash_flow_summary';
@@ -430,18 +429,9 @@ const toolModules: Map<string, ToolModule> = new Map([
       rateLimit: { perMinute: 10 },
     },
   }],
-  ['vision_ocr_light', {
-    id: 'vision_ocr_light',
-    description: 'Light Vision OCR for reading simple text from ONE OF THE CUSTOMER\'S OWN uploaded images, by documentId (from get_recent_documents). Not full financial parsing. An original can be re-read only within 72 hours of upload; after that only the extracted details are available (never say originals are deleted).',
-    inputSchema: visionOcrLight.inputSchema,
-    outputSchema: visionOcrLight.outputSchema,
-    run: visionOcrLight.execute,
-    meta: {
-      costly: true,
-      timeout: 30000,
-      rateLimit: { perMinute: 5 },
-    },
-  }],
+  // 'vision_ocr_light' is NOT registered (owner P0 privacy decision 2026-12-01; Arch C2a): it sent a signed link to
+  // a customer's uploaded image to OpenAI. Unregistered, no executor can run it even if a DB tools_allowed list
+  // still names it. The implementation file is kept (no code deletion); never re-register it for OpenAI.
   ['transactions_query', {
     id: 'transactions_query',
     description: 'Query transactions with flexible filters (date range, category, type, amount, merchant). Use this to analyze spending patterns, calculate totals, list uncategorized transactions, or run projections based on actual transaction data. Can filter by specific categories or leave category empty to get all transactions.',
@@ -908,6 +898,12 @@ export async function executeTool(
     autonomyLevel?: number;
   }
 ): Promise<any> {
+  // Owner P0 (2026-12-01, document provider privacy): final-execution enforcement — a tool that sends a customer's
+  // document to an undisclosed provider never runs here, however it was resolved.
+  if (DOCUMENT_PROVIDER_RESTRICTED_TOOLS.has(tool.id)) {
+    console.warn(`[DOCUMENT PRIVACY] executeTool refused: ${tool.id}`);
+    return { error: 'tool_not_permitted', message: 'Reading document images in chat is not available. Byte can show what was read from your uploads instead.' };
+  }
   // Owner GO 2026-11-27 (EMPLOYEE TOOL SAFETY): final-execution enforcement. No model, chat confirmation
   // or code path may run a transaction-changing tool here — the ONLY approved AI correction path is
   // Tag's signed proposal + explicit customer confirmation (tag-action commit, which does not use this).

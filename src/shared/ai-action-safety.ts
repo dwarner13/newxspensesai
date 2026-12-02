@@ -40,3 +40,25 @@ export function stripTransactionMutationTools(
   const removed = tools.filter(t => TRANSACTION_MUTATION_TOOLS.has(t));
   return { tools: tools.filter(t => !TRANSACTION_MUTATION_TOOLS.has(t)), removed };
 }
+
+/**
+ * DOCUMENT PROVIDER PRIVACY (owner P0 decision, 2026-12-01; design §10b/§10c, Arch C2):
+ * no chat tool may send a customer's document (file, page image, signed link or stored text) to a provider that is
+ * not disclosed. 'vision_ocr_light' sent a signed link to the customer's uploaded image to OpenAI; 'ocr' is a legacy
+ * name still present in database tool lists. Stripped for EVERY employee in code, whatever the unversioned
+ * employee_profiles.tools_allowed says (the same pattern as transaction mutations).
+ */
+export const DOCUMENT_PROVIDER_RESTRICTED_TOOLS: ReadonlySet<string> = new Set([
+  'vision_ocr_light',
+  'ocr',
+]);
+
+/** The tool list without any document-provider-restricted tool, for every employee; returns what was removed. */
+export function stripDocumentProviderTools(
+  _employeeSlug: string | null | undefined,
+  tools: readonly string[],
+): { tools: string[]; removed: string[] } {
+  void _employeeSlug;
+  const removed = tools.filter(t => DOCUMENT_PROVIDER_RESTRICTED_TOOLS.has(t));
+  return { tools: tools.filter(t => !DOCUMENT_PROVIDER_RESTRICTED_TOOLS.has(t)), removed };
+}

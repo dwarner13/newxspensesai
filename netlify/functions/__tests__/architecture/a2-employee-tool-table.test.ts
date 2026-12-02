@@ -99,7 +99,7 @@ describe('A-2 table: approved snapshot (a change here is a permission change —
       'tag-ai': 'request_employee_handoff,tag_category_brain,tag_explain_category,tag_merchant_insights,transactions_query',
       'tag-copilot': 'bulk_recategorize,rename_merchant,search_transactions,set_category_rule,update_single_transaction',
       // owner BYTE CHAT DESIGN DECISIONS (2026-11-28): + statement_coverage, byte_import_status (read-only)
-      'byte-docs': 'byte_import_status,byte_rename_import,get_document_by_id,get_recent_documents,request_employee_handoff,statement_coverage,transaction_category_totals,transactions_query,vision_ocr_light',
+      'byte-docs': 'byte_import_status,byte_rename_import,get_document_by_id,get_recent_documents,request_employee_handoff,statement_coverage,transaction_category_totals,transactions_query', // owner P0 2026-12-01: vision_ocr_light removed (document image → OpenAI)
       crystal: 'crystal_summarize_expenses,crystal_summarize_income',
       custodian: '',
       'finley-ai': 'account_balances_query,finley_debt_payoff_forecast,finley_loan_forecast,finley_savings_forecast,goals_query,transactions_query',

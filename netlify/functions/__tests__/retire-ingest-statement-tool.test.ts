@@ -17,16 +17,16 @@ const OTHER_USERS_PATH = '00000000-0000-4000-8000-0000000000bb/11111111-0000-400
 describe('ingest_statement_enhanced is retired', () => {
   it('is never picked for an employee, even when tools_allowed lists it', async () => {
     const { pickTools } = await import('../../../src/agent/tools/index');
-    const picked = pickTools([RETIRED, 'vision_ocr_light', 'request_employee_handoff']);
+    const picked = pickTools([RETIRED, 'get_recent_documents', 'request_employee_handoff']);
     expect(Object.keys(picked)).not.toContain(RETIRED);
-    expect(Object.keys(picked)).toEqual(expect.arrayContaining(['vision_ocr_light', 'request_employee_handoff']));
+    expect(Object.keys(picked)).toEqual(expect.arrayContaining(['get_recent_documents', 'request_employee_handoff']));
   });
 
   it('is never offered to the model as a tool definition', async () => {
     const { toOpenAIToolDefs } = await import('../../../src/agent/tools/index');
-    const names = toOpenAIToolDefs([RETIRED, 'vision_ocr_light']).map(d => d.function.name);
+    const names = toOpenAIToolDefs([RETIRED, 'get_recent_documents']).map(d => d.function.name);
     expect(names).not.toContain(RETIRED);
-    expect(names).toContain('vision_ocr_light');
+    expect(names).toContain('get_recent_documents');
   });
 
   it('the confirmation path cannot resurrect it (it also goes through pickTools)', async () => {

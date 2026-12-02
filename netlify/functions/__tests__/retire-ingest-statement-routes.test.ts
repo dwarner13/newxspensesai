@@ -29,7 +29,7 @@ describe('no employee can be given the tool', () => {
   it.each(EMPLOYEE_SLUGS)('%s: tools_allowed listing the tool yields no such tool and no model definition', async () => {
     const { pickTools, toOpenAIToolDefs } = await import('../../../src/agent/tools/index');
     // The profile's tools_allowed is the only per-employee input to tool selection in chat.ts.
-    const toolsAllowed = [RETIRED, 'vision_ocr_light', 'request_employee_handoff'];
+    const toolsAllowed = [RETIRED, 'get_recent_documents', 'request_employee_handoff'];
     expect(Object.keys(pickTools(toolsAllowed))).not.toContain(RETIRED);
     expect(toOpenAIToolDefs(toolsAllowed).map(d => d.function.name)).not.toContain(RETIRED);
   });

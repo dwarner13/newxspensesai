@@ -240,7 +240,7 @@ import { runStatementReview } from './_shared/statementReview';
 import { committedImportIds, isImportCommitted } from './_shared/importLifecycle.js';
 type LifecycleDb = Parameters<typeof committedImportIds>[0];
 import { loadProfileCurrency } from './_shared/financial-ledger';
-import { stripTransactionMutationTools, TRANSACTION_MUTATION_TOOLS } from '../../src/shared/ai-action-safety';
+import { stripDocumentProviderTools, stripTransactionMutationTools, TRANSACTION_MUTATION_TOOLS } from '../../src/shared/ai-action-safety';
 import { isEmployeeProfileAvailable } from '../../src/shared/employee-availability';
 import { guardReconciledAnswer, renderReconciledAnswer, figuresFromToolResult, meaningFiguresFromToolResult, moneyFigures, type CashFlowForGuard, type FigureMeaning } from '../../src/shared/statement-reconciliation-guard';
 import { admitToolEvidence } from '../../src/shared/financial-evidence-registry';
@@ -7117,16 +7117,25 @@ export const handler: Handler = async (event, context) => {
       // Continue without tools if loading fails - chat will still work with router's persona
     }
 
+    // ── DOCUMENT PROVIDER PRIVACY (owner P0, 2026-12-01): no employee receives a tool that sends a customer's
+    // document to an undisclosed provider (vision_ocr_light → OpenAI; legacy 'ocr'), whatever tools_allowed says.
+    // Runs immediately before the transaction strip, so that strip remains the last word on the list.
+    const docSafe = stripDocumentProviderTools(finalEmployeeSlug, employeeTools);
+    if (docSafe.removed.length > 0) {
+      employeeTools = docSafe.tools;
+      console.warn(`[Chat] DOCUMENT PRIVACY: removed ${docSafe.removed.length} tool(s) from ${finalEmployeeSlug}: ${docSafe.removed.join(', ')}`);
+    }
+
     // ── TAG ACTION SAFETY (owner 2026-11-25): NO employee receives a transaction-modifying tool here ──
     // The only path that changes a transaction is Tag's signed proposal → explicit "yes" →
     // tag-action commit_single / commit_proposal. Applies to Tag too (one contract). Enforced in
     // code because the database tool list (tools_allowed) is not versioned.
     {
       const safe = stripTransactionMutationTools(finalEmployeeSlug, employeeTools);
-      if (safe.removed.length > 0) {
+      if (safe.removed.length > 0 || docSafe.removed.length > 0) {
         employeeTools = safe.tools;
         toolModules = pickTools(employeeTools);
-        console.warn(`[Chat] ACTION SAFETY: removed ${safe.removed.length} transaction-modifying tool(s) from ${finalEmployeeSlug}: ${safe.removed.join(', ')}`);
+        if (safe.removed.length > 0) console.warn(`[Chat] ACTION SAFETY: removed ${safe.removed.length} transaction-modifying tool(s) from ${finalEmployeeSlug}: ${safe.removed.join(', ')}`);
       }
     }
 
@@ -13763,6 +13772,10 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
               const safeAfterHandoff = stripTransactionMutationTools(targetSlug, newProfile.tools_allowed);
               if (safeAfterHandoff.removed.length > 0) console.warn(`[T-ACT-SAFE] stripped after handoff to ${targetSlug}: ${safeAfterHandoff.removed.join(', ')}`);
               newEmployeeTools = safeAfterHandoff.tools;
+              // DOCUMENT PROVIDER PRIVACY (owner P0, 2026-12-01): the same document strip after a handoff, before load.
+              const docSafeAfterHandoff = stripDocumentProviderTools(targetSlug, newEmployeeTools);
+              if (docSafeAfterHandoff.removed.length > 0) console.warn(`[Chat] DOCUMENT PRIVACY: stripped after handoff to ${targetSlug}: ${docSafeAfterHandoff.removed.join(', ')}`);
+              newEmployeeTools = docSafeAfterHandoff.tools;
               newToolModules = pickTools(newEmployeeTools);
               console.log(`[Chat] Loaded ${newEmployeeTools.length} tools for new employee ${targetSlug} (${sourceLabel}):`, newEmployeeTools);
             }
