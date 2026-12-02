@@ -3,7 +3,7 @@
  * ingest_statement_enhanced tool cannot execute through ANY employee or alternate route.
  * Synthetic data only; storage/database access is a spy that fails the test if touched.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeAll } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 
@@ -24,6 +24,10 @@ const EMPLOYEE_SLUGS = [
   'ledger', 'ledger-ai', 'ledger-tax', 'blitz', 'blitz-ai', 'liberty', 'liberty-ai', 'chime', 'chime-ai',
   'custodian', 'custodian-ai', 'some-future-employee',
 ];
+
+// Warm the tool registry once (it imports every tool module): a cold first import on CI can exceed the
+// default 5 s per-test timeout (Prime HQ review, 2026-12-01). The assertions are unchanged.
+beforeAll(async () => { await import('../../../src/agent/tools/index'); }, 60_000);
 
 describe('no employee can be given the tool', () => {
   it.each(EMPLOYEE_SLUGS)('%s: tools_allowed listing the tool yields no such tool and no model definition', async () => {
