@@ -43,6 +43,8 @@ import {
 import { mergeOcrPages } from './lib/ocr/mergeOcrPages.js';
 import { selectWorstPagesForFallback, shouldEarlyStopScanning } from './lib/ocr/optimizationPolicy.js';
 import { cleanupOcrText } from './lib/ocr/cleanupOcrText.js';
+import { renderSelftestHeader, runRenderSelftest, selftestLogLine, verifyRenderSelftestToken } from './_shared/ocrRenderSelftest.js';
+import { BUILD_DEPLOY_METADATA } from './_shared/deployMetadata.generated.js';
 // OpenAI imported dynamically in runOpenAIVisionOcr to avoid init crash
 
 const BUCKET = 'docs';
@@ -2416,6 +2418,25 @@ async function markCachedDocReady(sb: any, docId: string, metadata: unknown): Pr
 
 export const handler: Handler = async (event, context) => {
   console.log("[FUNC=smart-import-ocr] handler start");
+  // B1 (2026-12-02): the in-worker RENDER SELFTEST. Handled BEFORE any job authorization, body parsing, lock,
+  // database, storage or provider access, and never falls through to document processing. Only a valid signed
+  // render_selftest token is accepted; it renders the bundled synthetic fixture through this worker's own
+  // pdfToImages + canvas packaging and logs ONE line (numbers and labels only) for post-deploy verification.
+  const selftestToken = renderSelftestHeader(event.headers as Record<string, string | undefined>);
+  if (selftestToken !== undefined) {
+    const verdict = verifyRenderSelftestToken(selftestToken);
+    if (!verdict.ok || !verdict.nonce) {
+      console.warn('[OCR-SELFTEST] denied', { code: verdict.code ?? 'claims' });
+      return { statusCode: 401, body: JSON.stringify({ ok: false, error: 'Unauthorized' }) };
+    }
+    const result = await runRenderSelftest(verdict.nonce, pdfToImages, {
+      maxPages: SCANNED_PDF_MAX_PAGES,
+      scale: SCANNED_PDF_RENDER_SCALE,
+      maxImageBytes: SCANNED_PDF_MAX_IMAGE_BYTES,
+    }, BUILD_DEPLOY_METADATA?.deployId ?? null);
+    console.log(selftestLogLine(result));
+    return { statusCode: result.rendered ? 200 : 503, body: JSON.stringify({ ok: result.rendered, selftest: result }) };
+  }
   // Byte Speed Mode v2: Non-blocking background processing
   if (context && typeof context.callbackWaitsForEmptyEventLoop === 'boolean') {
     context.callbackWaitsForEmptyEventLoop = false;
