@@ -246,6 +246,8 @@ describe('scan route: the existing spatial reader is the primary reader for a sc
     expect(S.renderCalls).toBe(1); // never re-read by the scanned fallback
     expect(forbidden()).toEqual([]);
     expect(S.openai).toEqual({ constructed: S.openai.constructed, calls: [] });
+    // Owner P0 (2026-12-01): the worker's logs carry no statement content (merchants, descriptions, amounts).
+    for (const t of ['PAYROLL DEPOSIT ACME', 'ORCHARD MARKET', 'BLUEFIN FUEL', '1,200.00', '45.12', '1,654.88']) expect(logged()).not.toContain(t);
   });
 
   it('reconstruction impossible (block text only) → scan label, never independent → held', async () => {

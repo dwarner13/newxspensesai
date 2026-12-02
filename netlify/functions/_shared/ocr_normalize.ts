@@ -85,8 +85,7 @@ export function normalizeOcrResult(
     rawLength: rawInputText.length,
     cleanedLength: normalizedText.length,
   });
-  console.log('[Byte OCR DEBUG] pre_cleanup_preview', rawInputText.slice(0, 300));
-  console.log('[Byte OCR DEBUG] post_cleanup_preview', normalizedText.slice(0, 300));
+  // Owner P0 (2026-12-01): no statement text in server logs — lengths above only (previews removed).
   const filename = context?.filename || '';
   const isCorruptedText = (value: string): boolean => {
     const sample = String(value || '');
@@ -150,11 +149,11 @@ export function normalizeOcrResult(
     console.log(`[Byte OCR] Detected docType=invoice`);
     const invoiceData = extractInvoiceData(normalizedText, filename);
     if (invoiceData.total && invoiceData.total > 0) {
+      // Owner P0 (2026-12-01): presence flags only — no vendor, amount or invoice number in logs.
       console.log('[Byte OCR] Invoice parsed', {
-        vendor: invoiceData.vendor,
-        date: invoiceData.date,
-        total: invoiceData.total,
-        invoiceNo: invoiceData.invoiceNo,
+        hasVendor: Boolean(invoiceData.vendor),
+        hasDate: Boolean(invoiceData.date),
+        hasInvoiceNo: Boolean(invoiceData.invoiceNo),
       });
       const invoiceTx: NormalizedTransaction = {
         userId,
@@ -170,9 +169,9 @@ export function normalizeOcrResult(
       return openaiClient ? Promise.resolve([invoiceTx]) : [invoiceTx];
     }
     console.warn('[Byte OCR] Invoice parse failed: missing total', {
-      vendor: invoiceData.vendor,
-      date: invoiceData.date,
-      invoiceNo: invoiceData.invoiceNo,
+      hasVendor: Boolean(invoiceData.vendor),
+      hasDate: Boolean(invoiceData.date),
+      hasInvoiceNo: Boolean(invoiceData.invoiceNo),
     });
   }
 
@@ -296,8 +295,7 @@ export function normalizeOcrResult(
       console.warn('[Byte OCR WARNING] corrupted_text_detected', {
         sourceTextPath,
         sourceValueType,
-        length: normalizedText.length,
-        preview: normalizedText.slice(0, 300),
+        length: normalizedText.length, // owner P0 2026-12-01: no text preview
       });
       return mappedBankTransactions;
     }
@@ -328,7 +326,7 @@ export function normalizeOcrResult(
     // Call AI fallback (async)
     return (async () => {
       const { aiFallbackParseTransactions } = await import('./ai_fallback_parser.js');
-      console.log('[Byte OCR DEBUG] sending OCR text preview to AI fallback:', normalizedText.slice(0, 1200));
+      console.log('[Byte OCR] sending OCR text to the AI fallback (length only)', { length: normalizedText.length });
       const aiTransactions = await aiFallbackParseTransactions({
         ocrText: normalizedText,
         statementType,
@@ -1248,10 +1246,7 @@ function parseBmoEverydayStatement(text: string): Array<{
   lines = reconstructStackedDateBlocks(lines);
   lines = repairTransposedBalance(lines);
 
-  // TEMP DEBUG: visibility into what the BMO parser actually receives
-  // after cleanupOcrText / restoreBmoSpaces have run.
-  console.log('[BMO PARSER DEBUG] first 20 lines:',
-    lines.slice(0, 20).map((l, i) => `${i}: ${l}`).join('\n'));
+  // Owner P0 (2026-12-01): counts only — the parser's input lines are statement text and are never logged.
   console.log('[BMO PARSER DEBUG] total lines:', lines.length);
   console.log('[BMO PARSER DEBUG] date matches:',
     lines.filter(l => /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*\d{1,2}\b/i.test(l)).length);
@@ -1392,7 +1387,7 @@ function parseBmoEverydayStatement(text: string): Array<{
     // the wrap loop would otherwise absorb), this is a false-positive date
     // match. Bail out before the wrap loop runs and produces a phantom row.
     if (looksLikeStructuralHeader(body)) {
-      console.log(`[BMO SKIP date-header collision] date=${isoDate} body="${body.slice(0,80)}"`);
+      console.log(`[BMO SKIP date-header collision] date=${isoDate} bodyLength=${body.length}`); // owner P0: no text
       continue;
     }
 
@@ -1433,12 +1428,12 @@ function parseBmoEverydayStatement(text: string): Array<{
                 // Delta disagrees — keep printed amount, derive sign from description, flag for review
                 signedAmt = isIncomeDescription(desc) ? Math.abs(txAmount) : -Math.abs(txAmount);
                 flags.push('amount_disputed');
-                console.log(`[BMO 4-line] amount disputed: printed=${txAmount} delta=${delta} date=${isoDate}`);
+                console.log('[BMO 4-line] amount disputed (reason: balance delta differs; amounts not logged)'); // owner P0
               } else {
                 // Delta implausible — fall back to description-based sign
                 signedAmt = isIncomeDescription(desc) ? Math.abs(txAmount) : -Math.abs(txAmount);
                 flags.push('balance_delta_unresolved');
-                console.log(`[BMO 4-line] delta implausible: parsed=${txAmount} delta=${delta} date=${isoDate}`);
+                console.log('[BMO 4-line] delta implausible (reason: balance_delta_unresolved; amounts not logged)'); // owner P0
               }
             } else {
               signedAmt = isIncomeDescription(desc) ? Math.abs(txAmount) : -Math.abs(txAmount);
@@ -1515,7 +1510,7 @@ function parseBmoEverydayStatement(text: string): Array<{
 
     const parsed = extractTxFromBody(body);
     if (!parsed) {
-      console.log(`[BMO SKIP] date=${isoDate} body="${body.slice(0,80)}"`);
+      console.log(`[BMO SKIP] date=${isoDate} bodyLength=${body.length}`); // owner P0: no text
       // Keep lastBalance accurate so next transaction delta is correct
       const skipAmounts = body.match(amountRegex);
       if (skipAmounts && skipAmounts.length >= 1) {
@@ -1554,12 +1549,12 @@ function parseBmoEverydayStatement(text: string): Array<{
           // Keep printed amount, derive sign from description, flag for review
           signedAmount = descSignedAmount;
           rowConfidenceFlags = ['amount_disputed'];
-          console.log('[BMO Parser] amount disputed: printed=' + parsedAbs + ' delta=' + deltaAbs);
+          console.log('[BMO Parser] amount disputed (reason: balance delta differs; amounts not logged)'); // owner P0
         } else {
           // Delta itself is implausible — keep parsed but flag for review.
           signedAmount = descSignedAmount;
           rowConfidenceFlags = ['balance_delta_unresolved'];
-          console.log('[BMO Parser] Delta implausible, keeping parsed (balance_delta_unresolved): parsed=' + parsedAbs + ' delta=' + deltaAbs);
+          console.log('[BMO Parser] Delta implausible, keeping parsed (balance_delta_unresolved; amounts not logged)'); // owner P0
         }
       } else {
         signedAmount = deltaBasedAmount > 0 ? parsedAbs : -parsedAbs;
@@ -1577,13 +1572,13 @@ function parseBmoEverydayStatement(text: string): Array<{
     // # [REDACTED:PHONE]" class of phantom rows reaching the transactions
     // table and polluting the reconciliation gate.
     if (looksLikeStructuralHeader(cleanedDesc)) {
-      console.log(`[BMO SKIP phantom emit] date=${isoDate} desc="${cleanedDesc.slice(0,80)}"`);
+      console.log(`[BMO SKIP phantom emit] date=${isoDate} descLength=${cleanedDesc.length}`); // owner P0: no text
       continue;
     }
 
     if (trailingRowRecovered) {
       rowConfidenceFlags = [...(rowConfidenceFlags || []), 'trailing_row_recovered'];
-      console.log(`[BMO Parser] trailing row recovered: date=${isoDate} desc="${cleanedDesc.slice(0,60)}" amount=${signedAmount}`);
+      console.log(`[BMO Parser] trailing row recovered (reason: trailing_row; no description or amount logged)`); // owner P0
     }
 
     out.push({

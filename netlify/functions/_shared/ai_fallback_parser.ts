@@ -199,7 +199,8 @@ Return a JSON object with a "transactions" array containing all extracted transa
     try {
       parsed = JSON.parse(content);
     } catch (parseError) {
-      console.error('[Byte OCR] AI fallback JSON parse error:', parseError);
+      // Owner P0 (2026-12-01): the error's name only — a JSON parse message can quote the reply (statement rows).
+      console.error('[Byte OCR] AI fallback JSON parse error:', (parseError as Error)?.name || 'Error');
       // Try to extract JSON array from markdown code blocks
       const jsonMatch = content.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
       if (jsonMatch) {
@@ -228,16 +229,15 @@ Return a JSON object with a "transactions" array containing all extracted transa
       console.warn('[Byte OCR] AI fallback response does not contain transactions array. Keys:', Object.keys(parsed || {}));
       return [];
     }
+    // Owner P0 (2026-12-01): counts and reason codes only — never transaction samples, merchants or amounts.
     console.log('[Byte OCR DEBUG] parsed AI transaction count:', Array.isArray(transactions) ? transactions.length : -1);
-    console.log('[Byte OCR DEBUG] parsed AI transaction sample:', Array.isArray(transactions) ? transactions.slice(0, 5) : transactions);
 
     // Validate and normalize transactions
     const validatedTransactions: ParsedTransaction[] = [];
+    const skipped = { missingFields: 0, invalidDate: 0, invalidAmount: 0 };
     for (const tx of transactions) {
-      console.log('[Byte OCR DEBUG] raw AI tx:', tx);
-
       if (!tx.date || typeof tx.amount === 'undefined' || tx.amount === null) {
-        console.warn('[Byte OCR] Skipping transaction (missing critical fields):', tx);
+        skipped.missingFields += 1;
         continue;
       }
 
@@ -249,7 +249,7 @@ Return a JSON object with a "transactions" array containing all extracted transa
       if (!dateRegex.test(normalizedDate)) {
         const reparsed = normalizeDate(normalizedDate);
         if (!reparsed) {
-          console.warn('[Byte OCR] Skipping transaction with invalid date:', tx.date);
+          skipped.invalidDate += 1;
           continue;
         }
         normalizedDate = reparsed;
@@ -264,7 +264,7 @@ Return a JSON object with a "transactions" array containing all extracted transa
       }
 
       if (!Number.isFinite(amount) || amount === 0) {
-        console.warn('[Byte OCR] Skipping transaction with invalid amount:', tx.amount);
+        skipped.invalidAmount += 1;
         continue;
       }
 
@@ -272,13 +272,6 @@ Return a JSON object with a "transactions" array containing all extracted transa
 
       // Extract merchant from description if not provided
       const merchant = tx.merchant || extractMerchantFromDescription(tx.description);
-
-      console.log('[Byte OCR DEBUG] accepted AI tx:', {
-        date: tx.date,
-        description: tx.description,
-        merchant,
-        amount: tx.amount,
-      });
 
       validatedTransactions.push({
         date: tx.date,
@@ -290,7 +283,7 @@ Return a JSON object with a "transactions" array containing all extracted transa
       });
     }
 
-    console.log(`[Byte OCR] AI fallback parser produced ${validatedTransactions.length} validated transactions`);
+    console.log(`[Byte OCR] AI fallback parser produced ${validatedTransactions.length} validated transactions`, { skipped });
     return validatedTransactions;
 
   } catch (error: any) {

@@ -173,7 +173,7 @@ Return ONLY a valid JSON object matching the format specified in the system prom
     try {
       parsed = JSON.parse(content);
     } catch (parseError: any) {
-      console.error('[Vision Parser] JSON parse error, attempting retry with fix prompt:', parseError);
+      console.error('[Vision Parser] JSON parse error, attempting retry with fix prompt:', parseError?.name || 'Error'); // owner P0: no reply text
       
       // Retry with JSON fix prompt
       const fixResponse = await openai.chat.completions.create({
@@ -327,7 +327,8 @@ DATES: Convert all dates to YYYY-MM-DD format.
 IGNORE: summary blocks, interest tables, points summaries, headers/footers.
 FOREIGN TX: Always use the CAD amount.`;
 
-  console.log(`[Vision Parser Base64] Starting Claude Vision parse for user ${String(userId).slice(0, 8)}..., file: ${options.filename || 'unknown'}`);
+  // Owner P0 (2026-12-01): no file name in logs (customer-chosen names can carry personal details).
+  console.log(`[Vision Parser Base64] Starting Claude Vision parse for user ${String(userId).slice(0, 8)}...`, { hasFileName: Boolean(options.filename), mimeType: options.mimeType || 'application/pdf' });
 
   const response = await client.messages.create({
     model: 'claude-sonnet-4-20250514',
@@ -365,8 +366,9 @@ FOREIGN TX: Always use the CAD amount.`;
   try {
     parsed = JSON.parse(cleaned);
   } catch (e: any) {
-    console.error('[Vision Parser Base64] JSON parse error:', e.message, 'Raw:', raw.slice(0, 200));
-    throw new Error(`Claude Vision returned invalid JSON: ${e.message}`);
+    // Owner P0 (2026-12-01): the error name and reply length only — the reply holds the statement's rows.
+    console.error('[Vision Parser Base64] JSON parse error:', e?.name || 'Error', { replyLength: raw.length });
+    throw new Error('Claude Vision returned invalid JSON');
   }
 
   if (!parsed.transactions || !Array.isArray(parsed.transactions)) {

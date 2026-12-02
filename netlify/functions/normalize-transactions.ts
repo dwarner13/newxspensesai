@@ -834,8 +834,7 @@ async function processNormalizationInBackground(
       console.warn('[Byte OCR WARNING] transient_text_is_corrupted', {
         documentId,
         source: 'transient_ocrText',
-        textLength: guardedOcrInputText.length,
-        preview: guardedOcrInputText.slice(0, 300),
+        textLength: guardedOcrInputText.length, // owner P0 2026-12-01: no text preview
       });
     }
 
