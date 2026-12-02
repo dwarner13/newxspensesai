@@ -8,3 +8,10 @@ ignoredBuiltDependencies:
 
 onlyBuiltDependencies:
   - canvas
+
+# B1 live failure (2026-12-02): link the Linux glibc canvas binding at node_modules/@napi-rs/canvas-linux-x64-gnu so
+# Netlify's function bundler traces @napi-rs/canvas's own require of it into the worker archive. Without this, pnpm keeps
+# it only beside canvas inside .pnpm/, the archive ships canvas without its .node binary, and scanned-PDF page rendering
+# fails ("Cannot find native binding"). Lockfile unchanged. Skipped on Windows/macOS by the package's os/cpu fields.
+publicHoistPattern:
+  - "@napi-rs/canvas-linux-x64-gnu"

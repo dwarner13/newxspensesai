@@ -2,6 +2,7 @@
   "name": "xspenses",
   "private": true,
   "version": "0.0.0",
+  "packageManager": "pnpm@10.30.3",
   "type": "module",
   "scripts": {
     "dev:turbo": "npx --yes kill-port 8888 9999 5174 5175 5176 5177 && concurrently --kill-others-on-fail \"tsx scripts/serve-functions-local.ts\" \"vite --port 8888 --host --strictPort\"",
