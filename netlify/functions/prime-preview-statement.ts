@@ -13,7 +13,15 @@ const headers = {
  * Lite statement preview - OCR + extract top transactions via Claude Haiku.
  * Does NOT write anything to the database.
  */
+/** Owner decision D4 (2026-12-01): retired. Typed boolean (not a literal) so the retained code still type-checks. */
+const ENDPOINT_RETIRED: boolean = true;
+
 export const handler: Handler = async (event) => {
+  // RETIRED (owner decision D4, 2026-12-01; design §10d): no callers in src/; an unused statement-processing entry
+  // point outside the seal, E4 and the upload quota. Statements are read only by the smart-import pipeline.
+  if (ENDPOINT_RETIRED) {
+    return { statusCode: 410, headers, body: JSON.stringify({ ok: false, error: 'This endpoint is retired. Use the smart-import pipeline.' }) };
+  }
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers, body: '' };
   if (event.httpMethod !== 'POST') return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method not allowed' }) };
 

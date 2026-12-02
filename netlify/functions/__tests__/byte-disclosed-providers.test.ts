@@ -174,6 +174,34 @@ describe('source guards: the import worker and normalize never use OCR.space or 
     expect(src).not.toMatch(/runGuardrailsForText\(/);
   });
 
+  it('get_document_by_id (design §10c NF1): never returns the stored document text to the chat model', async () => {
+    const tool = await import('../../../src/agent/tools/impl/get_document_by_id');
+    const shape = (tool.outputSchema.shape.document as unknown as { shape: Record<string, unknown> }).shape;
+    expect(Object.keys(shape)).not.toContain('ocr_text');
+    expect(Object.keys(shape)).toEqual(expect.arrayContaining(['has_ocr_text', 'ocr_text_length', 'status']));
+    const src = fs.readFileSync(path.resolve(__dirname, '../../../src/agent/tools/impl/get_document_by_id.ts'), 'utf8');
+    expect(src).not.toMatch(/ocr_text: document\.ocr_text/);
+    expect(src).not.toMatch(/ocr_text_preview/);
+  });
+
+  it('prime-preview-statement is retired (D4): 410 for every request, no Google / Anthropic / OpenAI call', async () => {
+    const { handler } = await import('../prime-preview-statement');
+    for (const headers of [{}, { authorization: 'Bearer anything' }]) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Netlify handler shapes
+      const r: any = await handler({ httpMethod: 'POST', headers, body: JSON.stringify({ fileBase64: 'AAAA', mimeType: 'image/png' }) } as never, {} as never);
+      expect(r.statusCode).toBe(410);
+    }
+    expect(net.calls).toEqual([]);
+    expect(net.openaiConstructed + net.openaiMethodCalls.length).toBe(0);
+  });
+
+  it('worker: the retired direct-PDF path (design §9.4) is gone; its flag is read nowhere', () => {
+    const src = read('smart-import-ocr-background.ts');
+    expect(src).not.toMatch(/process\.env\.OCR_ENABLE_DIRECT_PDF_VISION/);
+    expect(src).not.toMatch(/callGoogleVisionOnPdf/);
+    expect(src).not.toMatch(/google_vision_pdf_direct/);
+  });
+
   it('finalize (CSV/OFX/QIF statements): moderation-free statement guardrails', () => {
     const src = read('smart-import-finalize.ts');
     expect(src).toMatch(/runStatementIngestionGuardrails\(rawText, userId\)/);

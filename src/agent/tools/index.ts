@@ -753,7 +753,7 @@ const toolModules: Map<string, ToolModule> = new Map([
   }],
   ['get_recent_documents', {
     id: 'get_recent_documents',
-    description: 'Get recent documents uploaded by the user. Returns metadata (name, status, dates) but NOT raw OCR text. Use when Prime needs to show the user their latest uploads or imports. For full OCR text, use get_document_by_id instead.',
+    description: 'Get recent documents uploaded by the user. Returns metadata (name, status, dates) but NOT raw OCR text. Use when Prime needs to show the user their latest uploads or imports. For one document\'s details, use get_document_by_id.',
     inputSchema: getRecentDocuments.inputSchema,
     outputSchema: getRecentDocuments.outputSchema,
     run: getRecentDocuments.execute,
@@ -764,7 +764,7 @@ const toolModules: Map<string, ToolModule> = new Map([
   }],
   ['get_document_by_id', {
     id: 'get_document_by_id',
-    description: 'Get a specific document by ID, including redacted OCR text. Use when Byte needs to summarize or analyze a specific document. The OCR text is already redacted (PII masked) by guardrails, so it\'s safe to include.',
+    description: 'Get a specific document by ID: name, type, status, when it was read, and whether text was read (length only). Never returns the document\'s text. For transactions from a statement, use the transaction tools.',
     inputSchema: getDocumentById.inputSchema,
     outputSchema: getDocumentById.outputSchema,
     run: getDocumentById.execute,

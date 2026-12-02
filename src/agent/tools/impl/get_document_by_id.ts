@@ -1,6 +1,6 @@
 // @wiring:byte-docs
 // @area:tools/get_document_by_id
-// @purpose:Fetches a document record including stored ocr_text and parse status.
+// @purpose:Fetches a document record's metadata and parse status (never its stored text).
 
 import { z } from 'zod';
 import { Result, Ok, Err } from '../../../types/result';
@@ -21,7 +21,9 @@ export const outputSchema = z.object({
     created_at: z.string(),
     ocr_completed_at: z.string().nullable(),
     pii_types: z.array(z.string()).nullable(),
-    ocr_text: z.string().nullable(), // Redacted OCR text (safe to include)
+    // Owner provider decision (2026-12-01; design §10c NF1): the stored document text is NEVER returned to the chat
+    // model (it reached OpenAI through the chat). Status and length only, like get_recent_documents.
+    has_ocr_text: z.boolean(),
     ocr_text_length: z.number().nullable(),
   }),
 });
@@ -30,10 +32,9 @@ export type Input = z.infer<typeof inputSchema>;
 export type Output = z.infer<typeof outputSchema>;
 
 /**
- * Get a specific document by ID, including OCR text
- * 
- * Use this when Byte needs to summarize or analyze a specific document.
- * The OCR text is already redacted (PII masked) by guardrails, so it's safe to include.
+ * Get a specific document's metadata and read status by ID (never its stored text).
+ *
+ * Use this when Byte needs to tell the customer about one of their documents: name, type, status, when it was read.
  * Only returns documents owned by the user (RLS-safe).
  */
 export async function execute(input: Input, ctx: { userId: string }): Promise<Result<Output>> {
@@ -62,19 +63,16 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
       return Err(new Error(`Document ${input.documentId} not found or not accessible`));
     }
 
-    // Don't log OCR text in production
-    const safeLogData = process.env.NETLIFY_DEV === 'true'
-      ? { ocr_text_preview: document.ocr_text?.substring(0, 100) }
-      : { ocr_text_length: document.ocr_text?.length || 0 };
+    const ocrTextLength = document.ocr_text ? document.ocr_text.length : null;
 
-    // Dev mode: Log tool execution (without full sensitive data)
+    // Dev mode: Log tool execution (length only — never the text)
     if (process.env.NETLIFY_DEV === 'true') {
       console.log('[get_document_by_id] Tool executed:', {
         userId,
         documentId: input.documentId,
         documentName: document.original_name,
         status: document.status,
-        ...safeLogData,
+        ocr_text_length: ocrTextLength ?? 0,
       });
     }
 
@@ -87,8 +85,8 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
         created_at: document.created_at,
         ocr_completed_at: document.ocr_completed_at,
         pii_types: document.pii_types || [],
-        ocr_text: document.ocr_text, // Already redacted by guardrails
-        ocr_text_length: document.ocr_text ? document.ocr_text.length : null,
+        has_ocr_text: Boolean(document.ocr_text),
+        ocr_text_length: ocrTextLength,
       },
     });
   } catch (error) {
@@ -96,7 +94,3 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
     return Err(error as Error);
   }
 }
-
-
-
-

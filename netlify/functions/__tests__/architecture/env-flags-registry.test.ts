@@ -42,8 +42,15 @@ describe('registry matches how the code reads every flag (drift guard)', () => {
       .matchAll(/readFlag\('([A-Z0-9_]+)'/g)].map((m) => m[1]),
   );
   it('no registered flag is unused (keeps the inventory honest)', () => {
-    const unused = FLAG_REGISTRY.map(f => f.name).filter(n => !inCode.has(n) && !viaReadFlag.has(n)).sort();
+    const unused = FLAG_REGISTRY.filter(f => !f.retired).map(f => f.name).filter(n => !inCode.has(n) && !viaReadFlag.has(n)).sort();
     expect(unused).toEqual([]);
+  });
+  it('a RETIRED flag is read nowhere in the code and reads OFF for every value (design §9.4)', () => {
+    for (const f of FLAG_REGISTRY.filter(x => x.retired)) {
+      expect(inCode.has(f.name) || viaReadFlag.has(f.name), f.name).toBe(false);
+      for (const v of VALUES) expect(readFlag(f.name, v === undefined ? {} : { [f.name]: v }), `${f.name}=${JSON.stringify(v)}`).toBe(false);
+    }
+    expect(FLAG_REGISTRY.filter(x => x.retired).map(x => x.name)).toEqual(['OCR_ENABLE_DIRECT_PDF_VISION']);
   });
 });
 

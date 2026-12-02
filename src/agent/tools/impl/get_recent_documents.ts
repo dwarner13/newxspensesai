@@ -37,7 +37,7 @@ export type Output = z.infer<typeof outputSchema>;
  * 
  * Use this when the user asks about their latest uploads, imports, or documents.
  * Returns metadata about documents (name, status, dates) but NOT the raw OCR text.
- * For full OCR text, use get_document_by_id instead.
+ * No tool returns a document's stored text to the chat model (owner provider decision, 2026-12-01).
  */
 export async function execute(input: Input, ctx: { userId: string }): Promise<Result<Output>> {
   try {

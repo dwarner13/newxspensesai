@@ -58,6 +58,9 @@ if (!openai) {
 // MAIN HANDLER
 // ============================================================================
 
+/** Owner decision D3 (2026-12-01): retired. Typed boolean (not a literal) so the retained code still type-checks. */
+const ENDPOINT_RETIRED: boolean = true;
+
 export const handler: Handler = async (event, context) => {
   // CORS headers
   const headers = {
@@ -66,6 +69,13 @@ export const handler: Handler = async (event, context) => {
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Content-Type': 'application/json',
   };
+
+  // RETIRED (owner decision D3, 2026-12-01; design §10c/§10d): it put up to 6,000 characters of a document's stored
+  // OCR text into an OpenAI prompt. Its only UI caller is the legacy ByteDocumentChat (src/utils/primeFlows.ts),
+  // mounted only by an unrouted test page.
+  if (ENDPOINT_RETIRED) {
+    return { statusCode: 410, headers, body: JSON.stringify({ ok: false, error: 'This endpoint is retired.' }) };
+  }
 
   // Handle OPTIONS request
   if (event.httpMethod === 'OPTIONS') {

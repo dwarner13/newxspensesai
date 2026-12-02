@@ -171,6 +171,7 @@ const fetchSpy = vi.fn(async (input: string | URL | Request, init: RequestInit =
   S.net.push({ host: url.host, path: url.pathname, body });
   if (url.host === 'storage.invalid') return new Response(S.pdfBytes, { status: 200, headers: { 'content-type': 'application/pdf' } });
   if (url.host === 'vision.googleapis.com' && url.pathname.includes('images:annotate')) return visionResponse(init.signal);
+  if (url.host === 'vision.googleapis.com' && S.vision === 'error') return new Response('{"error":"synthetic"}', { status: 500 });
   if (url.host === 'vision.googleapis.com') return new Response(JSON.stringify({ responses: [{ responses: [{ fullTextAnnotation: { text: statementWords().map((w) => w.text).join(' ') } }] }] }), { status: 200 });
   if (url.pathname.includes('/.netlify/functions/')) return new Response('{"ok":true}', { status: 202 });
   return new Response('{"error":"unexpected host in test"}', { status: 599 });
@@ -345,6 +346,20 @@ describe('no statement content to OpenAI; label-only injection signal (D1 condit
     expect(logged()).not.toMatch(/Ignore previous instructions/i); // …never the matched text
     expect(seal?.textChannel).toBe('google_vision_rows'); // the signal never blocks the read
     expect(forbidden()).toEqual([]);
+  });
+});
+
+describe('§9.4: the retired direct-PDF path never runs, whatever the flag says', () => {
+  it.each(['1', 'true'])("OCR_ENABLE_DIRECT_PDF_VISION='%s', primary read failing → exactly the one primary files:annotate call; held, never independent", async (flag) => {
+    vi.stubEnv('OCR_ENABLE_DIRECT_PDF_VISION', flag);
+    vi.stubEnv('ENABLE_PDF_EMBEDDED_TEXT', '0'); // flag-off: the primary reader is files:annotate (1 call)
+    S.vision = 'error'; // every Google call fails → runOCR throws → the primary-failure branch runs
+    const id = seedDoc();
+    await runWorker(id);
+    expect(googleCalls('files:annotate')).toBe(1); // only the primary read; no direct-PDF fallback call
+    expect(await independent(id)).toBeNull();
+    expect(forbidden()).toEqual([]);
+    expect(S.openai.calls).toEqual([]);
   });
 });
 

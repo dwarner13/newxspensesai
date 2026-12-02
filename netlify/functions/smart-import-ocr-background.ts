@@ -21,7 +21,7 @@ import { maskRescuedOcrText } from './_shared/ocrRescueMasking.js';
 import { checkChatDocumentFile, chatDocumentModeEnabled, isChatDocumentRow } from './_shared/documentPurpose.js';
 import { buildChatDocumentPageTexts } from './_shared/chatDocumentPages.js';
 import { safeTextMetrics } from './_shared/textHash.js';
-import { callGoogleVisionOnImage, callGoogleVisionOnPdf } from './_shared/vision/googleVisionClient.js';
+import { callGoogleVisionOnImage } from './_shared/vision/googleVisionClient.js';
 // AI Fluency: Event logging
 import { logUserEvent, recalcFluency } from '../../src/lib/ai/userActivity.js';
 import { countPdfPagesWithText, extractPdfTextWithPdfParse, extractPdfTextWithLayout, readPdfPageCount } from './_lib/pdfText.js';
@@ -3177,63 +3177,15 @@ export const handler: Handler = async (event, context) => {
             isStrictPdfStructureError(scannedRecoveryError);
           parserIncompatibilityLikely = parserIncompatibilityLikely || terminalMalformedPdf;
 
-          // Google Vision raw-PDF fallback is disabled by default because many
-          // parser-incompatible PDFs fail on raw document OCR in provider-side
-          // parsing too. We prefer page-image OCR fallbacks for these files.
-          let recoveredViaGoogleVisionPdf = false;
-          const allowGoogleVisionPdfDirect =
-            process.env.OCR_ENABLE_DIRECT_PDF_VISION === '1' && !strictPdfStructureFailure;
-          if (allowGoogleVisionPdfDirect) {
-            try {
-              const gvResult = await withTimeout(
-                callGoogleVisionOnPdf({
-                  pdfBuffer: binaryBuffer,
-                  apiKey: process.env.GOOGLE_VISION_API_KEY,
-                  timeoutMs: SCANNED_FALLBACK_TIMEOUT_MS,
-                }),
-                SCANNED_FALLBACK_TIMEOUT_MS + 2000,
-                'google_vision_pdf_fallback'
-              );
-              const gvText = String(gvResult?.fullText || '').trim();
-              if (gvText.length >= OCR_EMPTY_MIN_LEN && !isUselessOcrResponseText(gvText)) {
-                ocrText = gvText;
-                ocrProvider = 'vision';
-                textChannel = textChannelFor(ocrProvider);
-                ocrPages = undefined;
-                fallbackUsed = true;
-                handoffSource = 'google_vision_pdf_direct';
-                recoveredViaGoogleVisionPdf = true;
-                scannedPdfMerged = buildNormalizedResult({
-                  text: gvText,
-                  provider: 'vision',
-                  originalName: doc.original_name || '',
-                  fallbackUsed: true,
-                });
-                console.log('[OCR] google_vision_pdf_direct_success', {
-                  docId,
-                  textLength: gvText.length,
-                });
-              }
-            } catch (googlePdfError: any) {
-              console.warn('[OCR] google_vision_pdf_direct_failed', {
-                docId,
-                error: trimErrorMessage(getErrorMessage(googlePdfError)),
-              });
-            }
-          } else if (strictPdfStructureFailure) {
-            console.warn('[OCR] google_vision_pdf_direct_skipped_strict_structure_error', {
-              docId,
-              error: trimErrorMessage(
-                getErrorMessage(scannedRecoveryError || ocrError || 'strict_pdf_structure_error')
-              ),
-            });
-          }
+          // Design §9.4 (AI Architecture HQ decision; owner approved the removal 2026-12-01): the Google raw-PDF
+          // files:annotate fallback (OCR_ENABLE_DIRECT_PDF_VISION) is RETIRED. It labelled plain Google text from a
+          // possibly scanned PDF as independent. The env variable is now inert (removed later as a separate,
+          // owner-approved tidy-up); no flag value turns this path back on.
 
           // Claude Vision raw-PDF fallback: send the raw PDF bytes directly to
-          // Claude's API using the document content type. Claude acts as backup
-          // if Google Vision direct PDF did not recover usable text.
+          // Claude's API using the document content type (claude_pdf_text: never independent → held). UNCHANGED.
           let recoveredViaClaudeVisionPdf = false;
-          if (!recoveredViaGoogleVisionPdf && !strictPdfStructureFailure && process.env.ANTHROPIC_API_KEY) {
+          if (!strictPdfStructureFailure && process.env.ANTHROPIC_API_KEY) {
             try {
               const configuredModels = [
                 String(process.env.ANTHROPIC_VISION_MODEL || '').trim(),
@@ -3346,7 +3298,7 @@ export const handler: Handler = async (event, context) => {
           // Last scanned-provider pass before terminal rejection: run one-page
           // fallback with explicit provider order (vision -> openai_vision).
           let recoveredViaEmergencyProvider = false;
-          if (!recoveredViaGoogleVisionPdf && !recoveredViaClaudeVisionPdf) {
+          if (!recoveredViaClaudeVisionPdf) {
           try {
             const emergencyPass = await withTimeout(
               runEmergencyScannedProviderPass({

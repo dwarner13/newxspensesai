@@ -33,6 +33,11 @@ export interface FlagSpec {
   mode: FlagMode;
   /** Why the reading is what it is (owner decisions, known live mismatches). */
   note?: string;
+  /**
+   * The code path this flag controlled has been REMOVED; the variable may still be stored in an environment as an
+   * inert leftover (removed later by a separate, owner-approved env tidy-up). It reads OFF for every value.
+   */
+  retired?: true;
 }
 
 const on = (name: string, side: FlagSide, sensitivity: FlagSensitivity, accepts: string[], note?: string): FlagSpec =>
@@ -66,7 +71,7 @@ export const FLAG_REGISTRY: readonly FlagSpec[] = Object.freeze([
   on('OCR_AUTO_PURGE_SOURCE', 'server', 'data', ['1'], 'Deletes source files when on — never enabled by parsing (owner: no automatic deletion).'),
   on('OCR_AUTO_PURGE_TEXT', 'server', 'data', ['1'], 'Deletes extracted text when on — never enabled by parsing (owner: no automatic deletion).'),
   on('OCR_DEBUG', 'server', 'debug', ['1', 'true']),
-  on('OCR_ENABLE_DIRECT_PDF_VISION', 'server', 'extraction', ['1'], "Owner 2026-11-28: keep effectively OFF where off. Staging stores 'true', which this flag has never accepted."),
+  { ...on('OCR_ENABLE_DIRECT_PDF_VISION', 'server', 'extraction', [], "RETIRED 2026-12-01 (design §9.4, AI Architecture HQ; owner approved): the Google raw-PDF fallback it enabled is removed, so no value turns anything on. Staging still stores 'true' (inert; env tidy-up later, separately approved)."), retired: true },
   on('OCR_ENABLE_SCANNED_PAGE_RETRY', 'server', 'extraction', ['1']),
   on('OCR_PREFER_AI_CREDIT_CARDS', 'server', 'extraction', ['1']),
   on('OCR_PREFER_AI_STATEMENTS', 'server', 'extraction', ['1', 'true']),

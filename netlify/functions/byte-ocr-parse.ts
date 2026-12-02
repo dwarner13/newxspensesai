@@ -14,6 +14,9 @@ import { safeTextMetrics } from './_shared/textHash.js';
 import { cleanupOcrText } from './lib/ocr/cleanupOcrText.js';
 import { authenticateUser, claimedUserIdMatches } from './_shared/internalJobAuth.js';
 
+/** Owner decision D2 (2026-12-01): retired. Typed boolean (not a literal) so the retained code still type-checks. */
+const ENDPOINT_RETIRED: boolean = true;
+
 export const handler: Handler = async (event, context) => {
   console.log("[FUNC=byte-ocr-parse] handler start");
   // CORS headers
@@ -23,6 +26,12 @@ export const handler: Handler = async (event, context) => {
     'Access-Control-Allow-Headers': '*',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
   };
+
+  // RETIRED (owner decision D2, 2026-12-01; design §10d): no callers in src/, netlify/ or scripts/, and it sent
+  // import OCR text to OpenAI. Statements are parsed only by the smart-import pipeline (normalize-transactions).
+  if (ENDPOINT_RETIRED) {
+    return { statusCode: 410, headers, body: JSON.stringify({ ok: false, error: 'This endpoint is retired. Use the smart-import pipeline.' }) };
+  }
 
   // Handle OPTIONS request
   if (event.httpMethod === 'OPTIONS') {

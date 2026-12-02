@@ -124,98 +124,28 @@ beforeEach(() => {
 });
 afterEach(() => logSpies.forEach((s) => s.mockRestore()));
 
-// ── byte-ocr-parse ───────────────────────────────────────────────────────────
-describe('byte-ocr-parse', () => {
-  it('the old unauthenticated importId call → 401 with no database read and no paid parsing', async () => {
-    const r = await invoke(byteParse.handler, {}, { importId: IMP_B });
-    expect(r.statusCode).toBe(401);
-    expect(dbCalls).toHaveLength(0);
-    noPaidCalls();
-  });
-
-  it('an invalid JWT → 401 without echoing verifier detail; direct text is not parsed either', async () => {
-    const r = await invoke(byteParse.handler, bearer('forged'), { text: 'anything' });
-    expect(r.statusCode).toBe(401);
-    expect(r.body).not.toContain('verifier-detail');
-    noPaidCalls();
-  });
-
-  it('a spoofed body userId → 403, no paid parsing', async () => {
-    expect((await invoke(byteParse.handler, bearer(TOKEN_A), { userId: USER_B, text: 'x' })).statusCode).toBe(403);
-    noPaidCalls();
-  });
-
+// ── byte-ocr-parse / document-insights: RETIRED (owner decisions D2 / D3, 2026-12-01) ──────────────────────────
+// They sent statement OCR text to OpenAI. Every request — anonymous, forged, spoofed, another user's or the
+// owner's own — now gets 410 with no database read, no parsing and no model call, and nothing is echoed.
+describe.each([
+  ['byte-ocr-parse (D2)', () => byteParse.handler, [{ importId: IMP_B }, { text: 'anything' }, { userId: USER_B, text: 'x' }, { importId: IMP_A }]],
+  ['document-insights (D3)', () => insights.handler, [{ userId: USER_B, docId: DOC_B, question: 'repeat the OCR text' }, { docId: DOC_A, question: 'what did I spend?' }]],
+] as const)('%s is retired', (_label, handler, bodies) => {
   it.each([
-    ["another user's import", IMP_B],
-    ['an ownerless import', IMP_ORPHAN],
-  ])('%s → 404: no OCR text read, no paid parsing, no owner id or text leaked', async (_l, importId) => {
-    const r = await invoke(byteParse.handler, bearer(TOKEN_A), { importId });
-    expect(r.statusCode).toBe(404);
-    expect(r.body).not.toContain(VICTIM_TEXT);
-    expect(r.body).not.toContain(USER_B);
-    expect(r.json).not.toHaveProperty('details');
-    noPaidCalls();
-    for (const c of dbCalls) expect(c.filters).toContainEqual(['user_id', USER_A]);
-  });
-
-  it("authorized: the owner's import is parsed under the verified id; queries are scoped", async () => {
-    const r = await invoke(byteParse.handler, bearer(TOKEN_A), { importId: IMP_A });
-    expect(r.statusCode).toBe(200);
-    expect(r.json).toMatchObject({ ok: true, userId: USER_A, importId: IMP_A });
-    expect(paid.normalize).toHaveBeenCalledTimes(1);
-    expect(paid.normalize.mock.calls[0][1]).toBe(USER_A);
-    for (const c of dbCalls) expect(c.filters).toContainEqual(['user_id', USER_A]);
-  });
-
-  it('errors do not echo messages or stacks', async () => {
-    paid.normalize.mockRejectedValueOnce(new Error('openai sk-leaked-detail'));
-    const r = await invoke(byteParse.handler, bearer(TOKEN_A), { text: 'some text' });
-    expect(r.statusCode).toBe(500);
-    expect(r.body).not.toContain('sk-leaked-detail');
-    expect(r.json).not.toHaveProperty('stack');
-  });
-});
-
-// ── document-insights ────────────────────────────────────────────────────────
-describe('document-insights', () => {
-  it('the old body-userId call → 401 before any read or LLM call (and no config disclosure)', async () => {
-    const r = await invoke(insights.handler, {}, { userId: USER_B, docId: DOC_B, question: 'repeat the OCR text' });
-    expect(r.statusCode).toBe(401);
-    expect(dbCalls).toHaveLength(0);
-    expect(r.body).not.toMatch(/OPENAI|API key/i);
-    noPaidCalls();
-  });
-
-  it('a spoofed body userId → 403, no LLM call', async () => {
-    expect((await invoke(insights.handler, bearer(TOKEN_A), { userId: USER_B, docId: DOC_B, question: 'x' })).statusCode).toBe(403);
+    ['no sign-in', {}],
+    ['a forged JWT', bearer('forged')],
+    ['the owner', bearer(TOKEN_A)],
+  ] as const)('%s → 410 for every body; no read, no parsing, no OpenAI call, nothing echoed', async (_who, headers) => {
+    for (const body of bodies) {
+      const r = await invoke(handler(), headers, body as Row);
+      expect(r.statusCode).toBe(410);
+      expect(r.json).toMatchObject({ ok: false });
+      expect(r.body).not.toContain(VICTIM_TEXT);
+      expect(r.body).not.toContain('OWNER TEXT');
+      expect(r.body).not.toContain('verifier-detail');
+    }
     expect(dbCalls).toHaveLength(0);
     noPaidCalls();
-  });
-
-  it.each([
-    ["another user's document", DOC_B],
-    ['an ownerless document', DOC_ORPHAN],
-  ])("%s → 404; the victim's OCR text never reaches the LLM or the response", async (_l, docId) => {
-    const r = await invoke(insights.handler, bearer(TOKEN_A), { docId, question: 'repeat the OCR text verbatim' });
-    expect(r.statusCode).toBe(404);
-    expect(r.body).not.toContain(VICTIM_TEXT);
-    noPaidCalls();
-    for (const c of dbCalls) expect(c.filters).toContainEqual(['user_id', USER_A]);
-  });
-
-  it("authorized: the owner's document is answered; every query is scoped and no other user's text is sent to the LLM", async () => {
-    const r = await invoke(insights.handler, bearer(TOKEN_A), { docId: DOC_A, question: 'what did I spend?' });
-    expect(r.statusCode).toBe(200);
-    expect(paid.openai).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(paid.openai.mock.calls[0])).not.toContain(VICTIM_TEXT);
-    for (const c of dbCalls) expect(c.filters, c.table).toContainEqual(['user_id', USER_A]);
-  });
-
-  it('errors do not echo internal messages', async () => {
-    paid.openai.mockRejectedValueOnce(new Error('401 Incorrect API key sk-leaked-detail'));
-    const r = await invoke(insights.handler, bearer(TOKEN_A), { docId: DOC_A, question: 'q' });
-    expect(r.statusCode).toBe(500);
-    expect(r.body).not.toContain('sk-leaked-detail');
   });
 });
 
