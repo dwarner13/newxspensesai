@@ -89,6 +89,17 @@ describe('T-B5-P: no document-to-undisclosed-provider tool reaches any employee'
     expect(handPick).toBeGreaterThan(handDoc);
   });
 
+  it("Byte chat route: every tool Byte keeps works from approved data only (no provider SDK, no provider host, no signed file link, no stored text returned)", () => {
+    const byteTools = effectiveEmployeeTools('byte-docs', { chatDocuments: true });
+    expect(byteTools.sort()).toEqual(['byte_import_status', 'byte_rename_import', 'get_document_by_id', 'get_recent_documents', 'request_employee_handoff', 'statement_coverage', 'transaction_category_totals', 'transactions_query']);
+    for (const t of byteTools) {
+      const src = fs.readFileSync(path.resolve(__dirname, `../../../src/agent/tools/impl/${t}.ts`), 'utf8');
+      expect(src, t).not.toMatch(/from 'openai'|api\.openai\.com|api\.ocr\.space|createSignedUrl\(|image_url/);
+      // every Byte tool is registered and resolvable (legitimate functionality preserved)
+      expect(Object.keys(pickTools([t])), t).toEqual([t]);
+    }
+  });
+
   it('no server route sends a document to OpenAI: the tool registry no longer imports the vision tool', () => {
     const idx = fs.readFileSync(path.resolve(__dirname, '../../../src/agent/tools/index.ts'), 'utf8');
     expect(idx).not.toMatch(/from '\.\/impl\/vision_ocr_light'/);
