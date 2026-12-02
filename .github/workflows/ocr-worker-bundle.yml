@@ -1,0 +1,39 @@
+name: OCR worker bundle renders (Linux)
+
+# BUILD GATE (B1, 2026-12-02): the smart-import-ocr-background archive, bundled exactly as Netlify bundles it,
+# must contain the Linux canvas binding AND render a synthetic scanned page from inside the archive.
+# A Windows/macOS test run cannot catch this (different native binding).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render-from-worker-archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Enable corepack (pnpm version from package.json "packageManager")
+        run: corepack enable
+
+      - name: Install dependencies (frozen lockfile, as the Netlify build does)
+        run: pnpm install --frozen-lockfile
+
+      - name: Install the bundler outside the project lockfile
+        run: npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/zisi" @netlify/zip-it-and-ship-it@16.6.0 smol-toml@1.3.1
+
+      - name: Bundle the OCR worker and render the synthetic scan from the archive
+        env:
+          ZISI_DIR: ${{ runner.temp }}/zisi
+        run: node scripts/ci/verify-ocr-worker-bundle.mjs
