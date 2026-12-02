@@ -102,7 +102,7 @@ const fakeClient = {
 
 vi.mock('../_shared/supabase', () => ({ admin: () => fakeClient, serverSupabase: () => fakeClient }));
 vi.mock('../_shared/upload', () => ({ admin: () => fakeClient, markDocStatus: async () => undefined }));
-vi.mock('../_shared/guardrails-unified', () => ({ runGuardrailsForText: async (text: string) => ({ ok: true, text, signals: { pii: false } }) }));
+vi.mock('../_shared/guardrails-unified', () => ({ runGuardrailsForText: async (text: string) => ({ ok: true, text, signals: { pii: false } }), runStatementIngestionGuardrails: async (text: string) => ({ ok: true, text, signals: { pii: false }, injectionIndicator: { present: false, patternIndex: null } }) }));
 vi.mock('openai', () => {
   class FakeOpenAI { chat = { completions: { create: async () => ({ choices: [{ message: { content: '{}' } }] }) } }; }
   return { default: FakeOpenAI, OpenAI: FakeOpenAI };

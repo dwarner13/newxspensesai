@@ -157,6 +157,7 @@ vi.mock('../_shared/upload', () => ({
 }));
 vi.mock('../_shared/guardrails-unified', () => ({
   runGuardrailsForText: async (text: string) => ({ ok: true, text, signals: { pii: false } }),
+  runStatementIngestionGuardrails: async (text: string) => ({ ok: true, text, signals: { pii: false }, injectionIndicator: { present: false, patternIndex: null } }),
 }));
 vi.mock('../_shared/vision/googleVisionClient', () => ({
   callGoogleVisionOnImage: (...a: unknown[]) => paid.vision(...a),

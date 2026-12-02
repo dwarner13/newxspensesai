@@ -135,6 +135,17 @@ function hasJailbreakIndicators(input: string): boolean {
 }
 
 /**
+ * Owner decision D1 (2026-12-01): the LOCAL injection signal for statement ingestion. Returns only the INDEX of
+ * the first matching indicator pattern (or null) — never the matched text and never a snippet — so callers can
+ * record a label without storing any statement content. No model call.
+ */
+export function jailbreakIndicatorIndex(input: string): number | null {
+  const sample = (input || '').slice(0, 4000);
+  const index = JAILBREAK_INDICATOR_PATTERNS.findIndex((pattern) => pattern.test(sample));
+  return index >= 0 ? index : null;
+}
+
+/**
  * Apply PII masking using detector library
  * @param text Input text
  * @param enabledDetectors List of detector names (empty = use critical)

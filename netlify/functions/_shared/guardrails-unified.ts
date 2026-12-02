@@ -28,7 +28,7 @@
  * - For message arrays: Use `runInputGuardrails()`
  */
 
-import { getGuardrailConfig as getGuardrailConfigCore, runGuardrails, type GuardrailConfig, type Outcome } from './guardrails-production.js';
+import { getGuardrailConfig as getGuardrailConfigCore, jailbreakIndicatorIndex, runGuardrails, type GuardrailConfig, type Outcome } from './guardrails-production.js';
 
 // ============================================================================
 // CONFIG CACHING
@@ -373,6 +373,33 @@ export async function runGuardrailsForText(
   
   // Run guardrails
   return await runGuardrails(text, userId, stage, guardrailConfig);
+}
+
+/** Label-only local injection signal: never text, never a snippet (owner D1). */
+export type InjectionIndicator = { present: boolean; patternIndex: number | null };
+
+/**
+ * Guardrails for text on the STATEMENT IMPORT FLOW (owner decision D1, 2026-12-01; design §10c/§10d).
+ *
+ * - PII masking runs exactly as before (local patterns, pii-patterns.ts).
+ * - OpenAI moderation is NOT called: no statement-derived content goes to OpenAI. Architecture HQ's judgement:
+ *   no blocking replacement is needed (owner-scoped outcomes, E4, approval before commit, no model write tools,
+ *   and the upload quota are the real protections).
+ * - A LOCAL injection indicator is computed and returned as a label only (boolean + pattern index). It never
+ *   blocks and is never a model call.
+ *
+ * Only for the statement import flow (decided by the entry point / document purpose, never by request fields).
+ * Chat moderation, the chat jailbreak probe and every non-import path keep runGuardrailsForText unchanged.
+ */
+export async function runStatementIngestionGuardrails(
+  text: string,
+  userId: string
+): Promise<Outcome & { injectionIndicator: InjectionIndicator }> {
+  const loaded = await getGuardrailConfig(userId);
+  const config: GuardrailConfig = { ...loaded, ingestion: { ...loaded.ingestion, moderation: false } };
+  const outcome = await runGuardrails(text, userId, 'ingestion_ocr', config);
+  const patternIndex = jailbreakIndicatorIndex(text);
+  return { ...outcome, injectionIndicator: { present: patternIndex !== null, patternIndex } };
 }
 
 // ============================================================================

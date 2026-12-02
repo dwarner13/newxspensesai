@@ -17,7 +17,7 @@ vi.mock('openai', () => {
 });
 vi.mock('../_shared/supabase', () => ({ admin: () => ({}) }));
 vi.mock('../_shared/upload', () => ({ admin: () => ({}), markDocStatus: vi.fn() }));
-vi.mock('../_shared/guardrails-unified', () => ({ runGuardrailsForText: async (text: string) => ({ ok: true, text, signals: { pii: false } }) }));
+vi.mock('../_shared/guardrails-unified', () => ({ runGuardrailsForText: async (text: string) => ({ ok: true, text, signals: { pii: false } }), runStatementIngestionGuardrails: async (text: string) => ({ ok: true, text, signals: { pii: false }, injectionIndicator: { present: false, patternIndex: null } }) }));
 vi.mock('../_shared/vision/googleVisionClient', () => ({ callGoogleVisionOnImage: vi.fn(), callGoogleVisionOnPdf: vi.fn() }));
 vi.mock('../_lib/pdfText', () => ({
   extractPdfTextWithPdfParse: vi.fn(),

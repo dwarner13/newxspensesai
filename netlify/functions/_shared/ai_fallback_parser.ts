@@ -1,15 +1,16 @@
 /**
  * AI Fallback Parser for OCR Text
- * 
+ *
  * When the primary parser (regex/pattern-based) fails to extract transactions,
- * this module uses OpenAI to intelligently parse the OCR text and extract
+ * this module uses Claude (Anthropic) to parse the OCR text and extract
  * structured transaction data.
- * 
+ *
  * Used as a fallback when normalizeBankStatement() returns 0 transactions.
+ *
+ * Owner provider decision (2026-12-01, design §10b N2): Claude ONLY. The former OpenAI gpt-4o-mini fallback
+ * (statement OCR text sent to OpenAI when Claude failed) is removed; if Claude fails, no rows → the statement
+ * is held. These rows are never independent evidence either way (E4 checks them against the sealed OCR text).
  */
-
-// OpenAI import retained for type compat but Claude is used for actual parsing
-import OpenAI from 'openai';
 
 // Transaction shape matching normalizeBankStatement output
 export interface ParsedTransaction {
@@ -24,21 +25,21 @@ export interface ParsedTransaction {
 /**
  * AI Fallback Parser
  * 
- * Uses OpenAI to extract transactions from OCR text when primary parser fails.
- * 
+ * Uses Claude to extract transactions from OCR text when primary parser fails.
+ *
  * @param ocrText - Raw OCR text from the document
  * @param statementType - Type of statement (credit_card, bank, unknown)
- * @param openaiClient - Initialized OpenAI client
+ * @param openaiClient - Ignored (kept so existing callers compile); no OpenAI call is ever made.
  * @returns Array of parsed transactions, or empty array if parsing fails
  */
 export async function aiFallbackParseTransactions(params: {
   ocrText: string;
   statementType?: 'credit_card' | 'bank' | 'unknown';
-  openaiClient: OpenAI;
+  openaiClient?: unknown;
   anthropicApiKey?: string;
   pdfBase64?: string | null;
 }): Promise<ParsedTransaction[]> {
-  const { ocrText, statementType = 'unknown', openaiClient, pdfBase64 } = params;
+  const { ocrText, statementType = 'unknown', pdfBase64 } = params;
 
   // Safety: Truncate OCR text to avoid token explosions
   const MAX_OCR_LENGTH = 15000; // ~3-4k tokens
@@ -175,22 +176,7 @@ Return a JSON object with a "transactions" array containing all extracted transa
       }
     }
 
-    // Fall back to OpenAI if Claude failed
-    if (!content) {
-      console.log(`[Byte OCR] Falling back to OpenAI for ${statementType} statement`);
-      const response = await openaiClient.chat.completions.create({
-        model: "gpt-4o-mini",
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
-        ],
-        response_format: { type: "json_object" },
-        temperature: 0.1,
-        max_tokens: 16000,
-      });
-      content = response.choices[0]?.message?.content ?? null;
-    }
-
+    // Owner provider decision (2026-12-01): no OpenAI fallback. Claude failed → no rows (held).
     if (!content) {
       console.warn("[Byte OCR] AI fallback returned empty response");
       return [];

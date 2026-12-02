@@ -21,7 +21,7 @@ import { authorizeUserOrJobRequest, claimedUserIdMatches, type OwnershipClient }
 import { normalizeOcrResult } from './_shared/ocr_normalize.js';
 import { parseInvoiceLike, parseReceiptLike } from './_shared/ocr_parsers.js';
 import { safeTextMetrics } from './_shared/textHash.js';
-import { runGuardrailsForText } from './_shared/guardrails-unified.js';
+import { runStatementIngestionGuardrails } from './_shared/guardrails-unified.js';
 import { maskPII as maskPiiFallback } from './_shared/pii.js';
 import { documentImportBlock } from './_shared/documentPurpose.js';
 import { ownedStoragePath } from './_shared/ownedStorage.js';
@@ -515,7 +515,8 @@ async function sanitizePreCategorizationText(
   }
 
   try {
-    const result = await runGuardrailsForText(original, userId, 'ingestion_ocr');
+    // Owner D1 (2026-12-01): statement import flow → PII masking only, no OpenAI moderation (design §10c).
+    const result = await runStatementIngestionGuardrails(original, userId);
     let sanitized = String(result.text || '');
     const piiTypes = Array.isArray(result.signals?.piiTypes) ? result.signals.piiTypes : [];
     const blockedReasons = Array.isArray(result.reasons) ? result.reasons : [];
@@ -719,9 +720,6 @@ async function stampImportOverlapWarning(
     console.error('[OVERLAP] Metadata stamp failed:', err);
   }
 }
-import OpenAI from 'openai';
-import { visionStatementParser } from './_shared/visionStatementParser.js';
-
 /**
  * Byte Speed Mode v2: Background normalization processing
  * Processes transactions asynchronously without blocking the response
@@ -774,8 +772,6 @@ async function processNormalizationInBackground(
       };
     }
 
-    // Check if this is an image that might need Vision parsing
-    const isImage = doc.mime_type?.startsWith('image/') || false;
     const transientText = String(options?.transientOcrText || '');
     const transientTextPathActive = transientText.trim().length > 0;
     const ocrInputText = transientText || doc?.ocr_text || "";
@@ -1262,9 +1258,10 @@ async function processNormalizationInBackground(
     }
 
     // 3. Parse OCR text to transactions using shared normalizer
-    const openaiClient = process.env.OPENAI_API_KEY
-      ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
-      : null;
+    // Owner provider decision (2026-12-01, design §10b N1–N3): no OpenAI on the statement import flow. The AI
+    // fallback parser is Claude-only, so its availability gate is the Anthropic key (it was the OpenAI key, used
+    // only as "an AI fallback exists"). No OpenAI client is constructed here.
+    const aiFallbackGate: { claudeOnly: true } | null = process.env.ANTHROPIC_API_KEY ? { claudeOnly: true } : null;
 
     let normalizedTransactions: any[] = [];
     let viaMethod: 'ocr' | 'vision-parse' | 'claude-vision' = 'ocr';
@@ -1580,7 +1577,6 @@ async function processNormalizationInBackground(
         const aiDirect = await aiFallbackParseTransactions({
           ocrText: guardedOcrInputText,
           statementType: 'credit_card',
-          openaiClient,
           pdfBase64: pdfBase64ForVision,
         });
         if (aiDirect.length > 0) {
@@ -1599,7 +1595,7 @@ async function processNormalizationInBackground(
       }
 
       if (normalizedTransactions.length === 0) {
-        normalizedTransactions = await normalizeOcrResult(guardedOcrInputText, userIdText, openaiClient, {
+        normalizedTransactions = await normalizeOcrResult(guardedOcrInputText, userIdText, aiFallbackGate, {
           filename: doc.original_name || '',
           includeAllAccounts: options?.includeAllAccounts,
           sourceTextPath,
@@ -1609,10 +1605,12 @@ async function processNormalizationInBackground(
       }
     }
 
-    // If normalization found 0 transactions, try Vision parser as fallback (images or PDFs)
+    // If normalization found 0 transactions, try the Claude PDF parser as fallback (PDFs only).
+    // Owner provider decision (2026-12-01, design §10b N1): the statement IMAGE path that sent a signed storage
+    // URL to OpenAI gpt-4o is removed. An image with 0 rows stays at 0 rows → held (no_staged_rows).
     const isPdf = doc.mime_type === 'application/pdf' || doc.original_name?.toLowerCase().endsWith('.pdf');
     const hasNoTransactions = !normalizedTransactions || normalizedTransactions.length === 0;
-    const shouldTryVision = openaiClient && hasNoTransactions && (isImage || (isPdf && pdfBase64ForVision));
+    const shouldTryVision = aiFallbackGate && hasNoTransactions && isPdf && pdfBase64ForVision;
 
     if (shouldTryVision) {
       try {
@@ -1627,19 +1625,6 @@ async function processNormalizationInBackground(
             filename: doc.original_name || 'statement.pdf',
             mimeType: 'application/pdf',
           });
-        } else if (isImage && ownedDocPath) {
-          // Existing image path: use signed URL (F1 Stage 1: owned path only)
-          const { data: publicUrlData, error: urlError } = admin()
-            .storage.from('docs')
-            .createSignedUrl(ownedDocPath, 600);
-          if (!urlError && publicUrlData) {
-            visionResult = await visionStatementParser(
-              userIdText,
-              documentId,
-              publicUrlData.signedUrl,
-              doc.mime_type || 'image/png'
-            );
-          }
         }
 
         if (visionResult?.parsed?.transactions?.length > 0) {

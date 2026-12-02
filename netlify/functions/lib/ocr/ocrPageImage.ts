@@ -19,6 +19,13 @@ export type OcrPageResult = {
   debug?: Record<string, any>;
 };
 
+/**
+ * Owner provider decision (2026-12-01): the import worker sends customer documents only to DISCLOSED providers
+ * (Google here). 'disclosed_only' never calls OCR.space or OpenAI: Google is the primary reader and the only
+ * fallback, whatever fallbackOrder or env says.
+ */
+export type OcrProviderPolicy = 'disclosed_only';
+
 type OcrPageImageOptions = {
   pageIndex: number;
   imageBuffer: Buffer;
@@ -27,6 +34,7 @@ type OcrPageImageOptions = {
   confidenceThreshold?: number;
   disableFallback?: boolean;
   fallbackOrder?: OcrFallbackProvider[];
+  providerPolicy?: OcrProviderPolicy;
 };
 
 function detectCurrency(text: string): string | undefined {
@@ -212,8 +220,10 @@ async function callGoogleVision(args: {
   }
 }
 
-function parseFallbackOrder(order?: OcrFallbackProvider[]): OcrFallbackProvider[] {
-  const defaultOrder: OcrFallbackProvider[] = ['openai_vision', 'vision'];
+function parseFallbackOrder(order?: OcrFallbackProvider[], policy?: OcrProviderPolicy): OcrFallbackProvider[] {
+  // Owner (2026-12-01): Google-only default (was OpenAI first).
+  const defaultOrder: OcrFallbackProvider[] = ['vision'];
+  if (policy === 'disclosed_only') return ['vision'];
   if (!Array.isArray(order) || order.length === 0) return defaultOrder;
   const valid = order.filter((item): item is OcrFallbackProvider => item === 'openai_vision' || item === 'vision');
   return valid.length > 0 ? Array.from(new Set(valid)) : defaultOrder;
@@ -240,6 +250,7 @@ async function applyFallbackSequence(args: {
   currentConfidence: number;
   currentFallbackUsed: boolean;
   fallbackOrder?: OcrFallbackProvider[];
+  providerPolicy?: OcrProviderPolicy;
   debug: Record<string, any>;
 }): Promise<{
   text: string;
@@ -247,7 +258,7 @@ async function applyFallbackSequence(args: {
   confidence: number;
   fallbackUsed: boolean;
 }> {
-  const order = parseFallbackOrder(args.fallbackOrder);
+  const order = parseFallbackOrder(args.fallbackOrder, args.providerPolicy);
   if (!Array.isArray(args.debug.fallbackProvidersCalled)) {
     args.debug.fallbackProvidersCalled = [];
   }
@@ -282,25 +293,32 @@ export async function ocrPageImage(options: OcrPageImageOptions): Promise<OcrPag
     providersTried: [] as string[],
   };
 
+  const disclosedOnly = options.providerPolicy === 'disclosed_only';
   let text = '';
-  let provider: OcrPageProvider = 'ocrspace';
+  let provider: OcrPageProvider = disclosedOnly ? 'vision' : 'ocrspace';
   let confidence = 0.2;
   let fallbackUsed = false;
   try {
-    const primary = await callOcrSpace({
-      imageBuffer: options.imageBuffer,
-      statementMode,
-      timeoutMs,
-    });
-    debug.providersTried.push(primary.provider);
-    text = primary.text || '';
-    provider = primary.provider;
-    confidence = scoreText(text, statementMode);
+    // disclosed_only: Google is the primary reader (OCR.space is never called).
+    const primary = disclosedOnly
+      ? await callGoogleVision({ imageBuffer: options.imageBuffer, timeoutMs })
+      : await callOcrSpace({
+          imageBuffer: options.imageBuffer,
+          statementMode,
+          timeoutMs,
+        });
+    if (primary) {
+      debug.providersTried.push(primary.provider);
+      text = primary.text || '';
+      provider = primary.provider;
+      confidence = scoreText(text, statementMode);
+    }
   } catch (primaryError: any) {
     debug.primaryError = primaryError?.message || String(primaryError);
   }
 
-  if (!disableFallback && confidence < threshold) {
+  // disclosed_only: Google was the primary, and it is the only allowed fallback — no second call.
+  if (!disableFallback && !disclosedOnly && confidence < threshold) {
     const fallbackResult = await applyFallbackSequence({
       imageBuffer: options.imageBuffer,
       timeoutMs,
@@ -340,6 +358,7 @@ export async function retryOcrPageFallback(args: {
   timeoutMs?: number;
   confidenceThreshold?: number;
   fallbackOrder?: OcrFallbackProvider[];
+  providerPolicy?: OcrProviderPolicy;
 }): Promise<OcrPageResult> {
   const timeoutMs = args.timeoutMs || 25_000;
   const threshold = args.confidenceThreshold ?? 0.75;
@@ -362,6 +381,7 @@ export async function retryOcrPageFallback(args: {
     currentConfidence: args.pageResult.confidence,
     currentFallbackUsed: args.pageResult.fallbackUsed,
     fallbackOrder: args.fallbackOrder,
+    providerPolicy: args.providerPolicy,
     debug,
   });
   const fields = extractFields(retried.text);

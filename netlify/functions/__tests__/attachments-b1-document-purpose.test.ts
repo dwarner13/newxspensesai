@@ -178,6 +178,7 @@ vi.mock('../_shared/upload', () => ({
 }));
 vi.mock('../_shared/guardrails-unified', () => ({
   runGuardrailsForText: async (text: string) => ({ ok: true, text, signals: { pii: false } }),
+  runStatementIngestionGuardrails: async (text: string) => ({ ok: true, text, signals: { pii: false }, injectionIndicator: { present: false, patternIndex: null } }),
 }));
 vi.mock('../_shared/categorize', () => ({ categorizeTransactionWithLearning: (...a: unknown[]) => paid.categorize(...a) }));
 vi.mock('../_shared/recurringDetection', () => ({ detectAndUpsertRecurringObligations: async () => ({ upserted: 0 }) }));
@@ -671,7 +672,9 @@ describe('static guarantees', () => {
     expect(dispatch).toBeGreaterThan(chatBranch);
     expect(src.slice(chatBranch, dispatch)).toMatch(/\} else if \(!docId \|\| !UUID_V4_RE/);
     expect(src).toMatch(/disableOcrSpace: isChatDocument/);
-    expect(src).toMatch(/const hasOcrSpace = !opts\.disableOcrSpace && !!process\.env\.OCR_SPACE_API_KEY;/);
+    // Owner provider decision (2026-12-01): OCR.space is off for EVERY document this worker reads (chat included).
+    expect(src).toMatch(/const hasOcrSpace = !DISCLOSED_PROVIDERS_ONLY && !opts\.disableOcrSpace && !!process\.env\.OCR_SPACE_API_KEY;/);
+    expect(src).toMatch(/const DISCLOSED_PROVIDERS_ONLY = true;/);
     expect(src).toMatch(/VISION_ENABLED && isPdfForVision && !isChatDocument/);
     expect(src).toMatch(/checkChatDocumentFile\(binaryBuffer, effectiveMimeType\)/);
   });

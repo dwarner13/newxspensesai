@@ -15,7 +15,7 @@ import { admin, markDocStatus } from './_shared/upload.js';
 import { authorizeJobRequest, claimedUserIdMatches, type OwnershipClient } from './_shared/internalJobAuth.js';
 import { dispatchNormalize } from './_shared/normalizeHandoff.js';
 // Phase 2.2: Use unified guardrails API (single source of truth)
-import { runGuardrailsForText } from './_shared/guardrails-unified.js';
+import { runGuardrailsForText, runStatementIngestionGuardrails, type InjectionIndicator, type Outcome } from './_shared/guardrails-unified.js';
 import { maskPII as maskPiiFallback } from './_shared/pii.js';
 import { maskRescuedOcrText } from './_shared/ocrRescueMasking.js';
 import { checkChatDocumentFile, chatDocumentModeEnabled, isChatDocumentRow } from './_shared/documentPurpose.js';
@@ -304,8 +304,15 @@ const OCR_MIN_PAGES_FOR_EARLY_STOP = Number(process.env.MIN_PAGES_FOR_EARLY_STOP
 const OCR_STATEMENT_EARLY_STOP_MAX_PAGES = Number(process.env.OCR_STATEMENT_EARLY_STOP_MAX_PAGES || 4);
 const OCR_FALLBACK_MAX_PAGES = Number(process.env.OCR_FALLBACK_MAX_PAGES || 2);
 const OCR_FALLBACK_PAGE_CONFIDENCE_THRESHOLD = Number(process.env.OCR_FALLBACK_PAGE_CONFIDENCE_THRESHOLD || 0.7);
-const OCR_FALLBACK_ORDER_STATEMENT = process.env.OCR_FALLBACK_ORDER_STATEMENT || 'google,openai';
-const OCR_FALLBACK_ORDER_RECEIPT = process.env.OCR_FALLBACK_ORDER_RECEIPT || 'openai,google';
+const OCR_FALLBACK_ORDER_STATEMENT = process.env.OCR_FALLBACK_ORDER_STATEMENT || 'google';
+const OCR_FALLBACK_ORDER_RECEIPT = process.env.OCR_FALLBACK_ORDER_RECEIPT || 'google';
+/**
+ * Owner provider decision (2026-12-01; design BYTE_SCAN_ROUTING_DESIGN.md §10b): this worker sends customer
+ * documents ONLY to disclosed providers (Anthropic, Google). Every document it reads is on the statement import
+ * flow (purpose 'import' / legacy) or a chat document, so the rule is worker-wide — decided by the entry point,
+ * never by docMode, MIME type or filename. OCR.space and OpenAI are never called from here, whatever the env says.
+ */
+const DISCLOSED_PROVIDERS_ONLY = true;
 const OCR_FALLBACK_MONTHLY_CAP_FREE = Number(process.env.OCR_FALLBACK_MONTHLY_CAP_FREE || 10);
 const OCR_LOCK_STALE_MS = Number(process.env.OCR_LOCK_STALE_MS || 10 * 60 * 1000);
 const OCR_HEARTBEAT_MS = Number(process.env.OCR_HEARTBEAT_MS || 5000);
@@ -975,6 +982,7 @@ async function runScannedPdfFallback(params: {
             statementMode: params.docMode === 'statement',
             confidenceThreshold: OCR_CONFIDENCE_THRESHOLD,
             disableFallback: true,
+            providerPolicy: 'disclosed_only',
           });
           return { success: true, pageIndex: page.pageIndex, result, imageBuffer: page.imageBuffer };
         } catch (error) {
@@ -1072,6 +1080,7 @@ async function runScannedPdfFallback(params: {
             statementMode: params.docMode === 'statement',
             confidenceThreshold: OCR_CONFIDENCE_THRESHOLD,
             fallbackOrder,
+            providerPolicy: 'disclosed_only',
           }),
           OCR_RETRY_PAGE_TIMEOUT_MS,
           `retry_page_${page.pageIndex}`
@@ -1216,7 +1225,8 @@ async function runEmergencyScannedProviderPass(params: {
     statementMode: params.docMode === 'statement',
     confidenceThreshold: 0.55,
     disableFallback: false,
-    fallbackOrder: ['vision', 'openai_vision'],
+    fallbackOrder: ['vision'],
+    providerPolicy: 'disclosed_only',
   });
   const rescueText = cleanupOcrText(String(rescuePage.rawText || ''));
   if (!rescueText || isUselessOcrResponseText(rescueText)) return null;
@@ -1420,10 +1430,12 @@ function parseFallbackOrder(orderEnvValue: string): OcrFallbackProvider[] {
       return null;
     })
     .filter((item): item is OcrFallbackProvider => Boolean(item));
-  return parsed.length > 0 ? Array.from(new Set(parsed)) : ['openai_vision', 'vision'];
+  // Owner (2026-12-01): Google-only default; OpenAI is dropped whatever the env lists (disclosed providers only).
+  const allowed = DISCLOSED_PROVIDERS_ONLY ? parsed.filter((item) => item === 'vision') : parsed;
+  return allowed.length > 0 ? Array.from(new Set(allowed)) : ['vision'];
 }
 
-function getFallbackOrderForDocMode(docMode: 'statement' | 'receipt'): OcrFallbackProvider[] {
+export function getFallbackOrderForDocMode(docMode: 'statement' | 'receipt'): OcrFallbackProvider[] {
   return docMode === 'statement'
     ? parseFallbackOrder(OCR_FALLBACK_ORDER_STATEMENT)
     : parseFallbackOrder(OCR_FALLBACK_ORDER_RECEIPT);
@@ -1642,9 +1654,10 @@ async function runOCR(
   opts: { disableOcrSpace?: boolean } = {}
 ): Promise<OCRRunResult> {
   const hasVision = !!process.env.GOOGLE_VISION_API_KEY;
-  // Attachments B1: OCR.space is never used for chat documents (owner decision).
-  const hasOcrSpace = !opts.disableOcrSpace && !!process.env.OCR_SPACE_API_KEY;
-  const hasOpenAI = !!process.env.OPENAI_API_KEY;
+  // Attachments B1: OCR.space is never used for chat documents (owner decision). Owner provider decision
+  // (2026-12-01): nor for any document this worker reads, and OpenAI never reads a document here.
+  const hasOcrSpace = !DISCLOSED_PROVIDERS_ONLY && !opts.disableOcrSpace && !!process.env.OCR_SPACE_API_KEY;
+  const hasOpenAI = !DISCLOSED_PROVIDERS_ONLY && !!process.env.OPENAI_API_KEY;
   const normalizedMime = mimeType || 'application/pdf';
   const isImage = normalizedMime.startsWith('image/') && !normalizedMime.includes('pdf');
   const isPdf = normalizedMime === 'application/pdf';
@@ -2039,7 +2052,7 @@ async function runLowConfidenceFallbackOCR(args: {
   if (!args.allowPaidFallback) return null;
 
   const timeoutMs = computeOcrTimeoutMs(args.expectedSize, normalizedMime);
-  const hasOpenAI = !!process.env.OPENAI_API_KEY;
+  const hasOpenAI = !DISCLOSED_PROVIDERS_ONLY && !!process.env.OPENAI_API_KEY;
   const fallbackOrder = getFallbackOrderForDocMode(args.docMode);
   let preparedPayload: { base64Image: string; finalSize: number } | null = null;
   const ensurePayload = async () => {
@@ -2281,6 +2294,8 @@ function buildOcrProofMetadata(existing: unknown, proof: {
   provider: string | null;
   status: 'ready' | 'ready_cached';
   completedAt: string;
+  /** Labels only (design A2 + D1 condition 2): never document text, never a snippet. */
+  routing?: { docMode: 'statement' | 'receipt'; scanRoute: boolean; injectionIndicator: InjectionIndicator | null };
 }): Record<string, any> {
   const base = existing && typeof existing === 'object' ? (existing as Record<string, any>) : {};
   return {
@@ -2297,6 +2312,17 @@ function buildOcrProofMetadata(existing: unknown, proof: {
       provider: proof.provider,
       status: proof.status,
       completed_at: proof.completedAt,
+      ...(proof.routing
+        ? {
+            routing: {
+              doc_mode: proof.routing.docMode,
+              scan_route: proof.routing.scanRoute,
+              injection_indicator: proof.routing.injectionIndicator
+                ? { present: proof.routing.injectionIndicator.present, pattern_index: proof.routing.injectionIndicator.patternIndex }
+                : null,
+            },
+          }
+        : {}),
     },
   };
 }
@@ -2953,6 +2979,8 @@ export const handler: Handler = async (event, context) => {
     let rescuedTextForHandoff = '';
     let scannedMetrics: OcrRunMetrics | null = null;
     let scannedPdfMerged: OcrResult | null = null;
+    // Design §3: the scanned statement was read on the scan route (spatial reader inside runOCR).
+    const scanRouteUsed = false;
     const docMode: 'statement' | 'receipt' =
       effectiveMimeType === 'application/pdf' || /statement|bank|account|invoice/i.test(doc.original_name || '')
         ? 'statement'
@@ -3823,15 +3851,24 @@ export const handler: Handler = async (event, context) => {
     }
     // ── End Vision resolution ────────────────────────────────────────────────
 
-    console.log(`${logPrefix} EXTRACTED`, { docId, textLength: ocrText.length, provider: ocrProvider, durationMs: ocrDurationMs });
+    console.log(`${logPrefix} EXTRACTED`, { docId, textLength: ocrText.length, provider: ocrProvider, durationMs: ocrDurationMs, docMode, scanRoute: scanRouteUsed, textChannel });
 
     // ⚡ GUARDRAILS: Apply STRICT rules to OCR output
     // ✅ Phase 2.2: Use unified guardrails API (includes config loading)
-    const guardrailResult = await runGuardrailsForText(
-      ocrText, 
-      effectiveUserId, 
-      'ingestion_ocr'  // OCR stage
-    );
+    // Owner D1 (2026-12-01): on the statement import flow (every non-chat document this worker reads — decided by
+    // the stored document purpose), PII masking only — no OpenAI moderation — plus the local, label-only injection
+    // indicator. Chat documents keep the unchanged guardrails.
+    const statementImportFlow = !isChatDocument;
+    const guardIngestionText = (t: string): Promise<Outcome & { injectionIndicator?: InjectionIndicator }> =>
+      statementImportFlow
+        ? runStatementIngestionGuardrails(t, effectiveUserId)
+        : runGuardrailsForText(t, effectiveUserId, 'ingestion_ocr');
+    const guardrailResult = await guardIngestionText(ocrText);
+    const injectionIndicator: InjectionIndicator | null = guardrailResult.injectionIndicator ?? null;
+    if (injectionIndicator?.present) {
+      // Label only — never the matched text.
+      console.warn('[OCR] injection_indicator', { docId, present: true, patternIndex: injectionIndicator.patternIndex });
+    }
 
     // Fallback: guardrails can sometimes return empty text after masking
     if (!guardrailResult.text || guardrailResult.text.trim().length === 0) {
@@ -3894,7 +3931,7 @@ export const handler: Handler = async (event, context) => {
     if (isLikelyCorruptedText(sanitizedText) && rescuedTextForHandoff && isLikelyReadableText(rescuedTextForHandoff)) {
       // C2-A2: rescued text never went through guardrails - mask it with the same policy first.
       const maskedRescue = await maskRescuedOcrText(rescuedTextForHandoff, {
-        runGuard: (t) => runGuardrailsForText(t, effectiveUserId, 'ingestion_ocr'),
+        runGuard: (t) => guardIngestionText(t),
         fallbackMask: (t) => maskPiiFallback(t, 'last4'),
       });
       if (maskedRescue) {
@@ -4103,6 +4140,7 @@ export const handler: Handler = async (event, context) => {
       provider: ocrProvider || null,
       status: 'ready',
       completedAt: proofCompletedAt,
+      routing: { docMode, scanRoute: scanRouteUsed, injectionIndicator },
     });
     console.log('[OCR] stage=ocr_proof_write_prepare', {
       docId,

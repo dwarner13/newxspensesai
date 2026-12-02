@@ -2,7 +2,7 @@ import { Handler } from '@netlify/functions';
 import { createHash } from 'crypto';
 import { admin, markDocStatus } from './_shared/upload.js';
 // Phase 2.2: Use unified guardrails API (single source of truth)
-import { runGuardrailsForText } from './_shared/guardrails-unified.js';
+import { runStatementIngestionGuardrails } from './_shared/guardrails-unified.js';
 import {
   authenticateUser,
   claimedUserIdMatches,
@@ -264,7 +264,9 @@ export const handler: Handler = async (event, context) => {
       const rawText = await file.text();
 
       // ✅ Phase 2.2: Use unified guardrails API (includes config loading)
-      const result = await runGuardrailsForText(rawText, userId, 'ingestion_ocr');
+      // Owner D1 (2026-12-01): statement import flow (chat documents returned above) → PII masking only, no
+      // OpenAI moderation (design §10c).
+      const result = await runStatementIngestionGuardrails(rawText, userId);
       
       if (!result.ok) {
         await markDocStatus(docId, 'rejected', `Blocked: ${result.reasons?.join(', ')}`);
