@@ -144,6 +144,21 @@ describe('the worker runs the selftest through its own pdfToImages and nothing e
   });
 });
 
+describe('the synchronous companion runs THIS worker branch end to end', () => {
+  it('companion + real worker: rendered result returned synchronously; same fixture, same options; no DB, storage or network', async () => {
+    const companion = await import('../ocr-render-selftest');
+    const n = nonce();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Netlify handler shapes
+    const r: any = await companion.handler({ httpMethod: 'GET', headers: { [lib.RENDER_SELFTEST_HEADER]: lib.issueRenderSelftestToken(n) }, body: null } as never, {} as never);
+    expect(r.statusCode).toBe(200);
+    expect(JSON.parse(r.body)).toMatchObject({ ok: true, nonce: n, rendered: true, width: 2550, height: 3300, pages: 1 });
+    expect(S.render.calls).toHaveLength(1);
+    expect(S.render.calls[0].sha).toBe(fixture.OCR_SELFTEST_FIXTURE_SHA256);
+    expect(S.db).toEqual({ from: 0, storage: 0 });
+    expect(S.net).toEqual([]);
+  });
+});
+
 describe('the two token kinds never cross', () => {
   it('a normal ocr.run JOB token cannot trigger the selftest (rejected in the selftest header)', async () => {
     const a = await jobAuth.authenticateUser({ headers: { authorization: 'Bearer t' } });
