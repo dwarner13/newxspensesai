@@ -21,10 +21,8 @@ export const outputSchema = z.object({
     created_at: z.string(),
     ocr_completed_at: z.string().nullable(),
     pii_types: z.array(z.string()).nullable(),
-    // Don't include ocr_text in output - too sensitive
-    // Include summary fields instead
+    // Never the stored text, and (Byte Batch 1, owner GO 2026-12-03) never its length: whether text exists is enough.
     has_ocr_text: z.boolean(),
-    ocr_text_length: z.number().nullable(),
   })),
   total: z.number(),
 });
@@ -46,7 +44,8 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
 
     const { data: documents, error } = await supabase
       .from('user_documents')
-      .select('id, original_name, mime_type, status, created_at, ocr_completed_at, pii_types, ocr_text')
+      // Byte Batch 1: the stored text is never read here; recorded length/hash columns only say whether text exists.
+      .select('id, original_name, mime_type, status, created_at, ocr_completed_at, pii_types, ocr_text_length, ocr_text_hash')
       .eq('user_id', userId) // RLS-safe: filter by user_id
       .order('created_at', { ascending: false })
       .limit(input.limit);
@@ -71,8 +70,8 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
       created_at: doc.created_at,
       ocr_completed_at: doc.ocr_completed_at,
       pii_types: doc.pii_types || [],
-      has_ocr_text: !!doc.ocr_text,
-      ocr_text_length: doc.ocr_text ? doc.ocr_text.length : null,
+      has_ocr_text: (typeof doc.ocr_text_length === 'number' && doc.ocr_text_length > 0)
+        || (typeof doc.ocr_text_hash === 'string' && doc.ocr_text_hash.length > 0),
     }));
 
     // Dev mode: Log tool execution (without sensitive data)

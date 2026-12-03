@@ -207,7 +207,9 @@ describe('source guards: the import worker and normalize never use OCR.space or 
     const tool = await import('../../../src/agent/tools/impl/get_document_by_id');
     const shape = (tool.outputSchema.shape.document as unknown as { shape: Record<string, unknown> }).shape;
     expect(Object.keys(shape)).not.toContain('ocr_text');
-    expect(Object.keys(shape)).toEqual(expect.arrayContaining(['has_ocr_text', 'ocr_text_length', 'status']));
+    expect(Object.keys(shape)).toEqual(expect.arrayContaining(['has_ocr_text', 'status']));
+    // Byte Batch 1 (owner GO 2026-12-03): no text length either, and the stored text column is never selected.
+    expect(Object.keys(shape)).not.toContain('ocr_text_length');
     const src = fs.readFileSync(path.resolve(__dirname, '../../../src/agent/tools/impl/get_document_by_id.ts'), 'utf8');
     expect(src).not.toMatch(/ocr_text: document\.ocr_text/);
     expect(src).not.toMatch(/ocr_text_preview/);

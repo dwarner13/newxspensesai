@@ -22,9 +22,9 @@ export const outputSchema = z.object({
     ocr_completed_at: z.string().nullable(),
     pii_types: z.array(z.string()).nullable(),
     // Owner provider decision (2026-12-01; design §10c NF1): the stored document text is NEVER returned to the chat
-    // model (it reached OpenAI through the chat). Status and length only, like get_recent_documents.
+    // model (it reached OpenAI through the chat). Byte Batch 1 (owner GO 2026-12-03): not even its length (a character
+    // count means nothing to a customer and was repeated in replies). Whether text exists is enough.
     has_ocr_text: z.boolean(),
-    ocr_text_length: z.number().nullable(),
   }),
 });
 
@@ -44,7 +44,8 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
 
     const { data: document, error } = await supabase
       .from('user_documents')
-      .select('id, original_name, mime_type, status, created_at, ocr_completed_at, pii_types, ocr_text')
+      // Byte Batch 1: the stored text is never read here; recorded length/hash columns only say whether text exists.
+      .select('id, original_name, mime_type, status, created_at, ocr_completed_at, pii_types, ocr_text_length, ocr_text_hash')
       .eq('id', input.documentId)
       .eq('user_id', userId) // RLS-safe: filter by user_id
       .maybeSingle();
@@ -63,16 +64,16 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
       return Err(new Error(`Document ${input.documentId} not found or not accessible`));
     }
 
-    const ocrTextLength = document.ocr_text ? document.ocr_text.length : null;
+    const hasOcrText = (typeof document.ocr_text_length === 'number' && document.ocr_text_length > 0)
+      || (typeof document.ocr_text_hash === 'string' && document.ocr_text_hash.length > 0);
 
-    // Dev mode: Log tool execution (length only — never the text)
+    // Dev mode: Log tool execution (no text, no length)
     if (process.env.NETLIFY_DEV === 'true') {
       console.log('[get_document_by_id] Tool executed:', {
         userId,
         documentId: input.documentId,
-        documentName: document.original_name,
         status: document.status,
-        ocr_text_length: ocrTextLength ?? 0,
+        has_ocr_text: hasOcrText,
       });
     }
 
@@ -85,8 +86,7 @@ export async function execute(input: Input, ctx: { userId: string }): Promise<Re
         created_at: document.created_at,
         ocr_completed_at: document.ocr_completed_at,
         pii_types: document.pii_types || [],
-        has_ocr_text: Boolean(document.ocr_text),
-        ocr_text_length: ocrTextLength,
+        has_ocr_text: hasOcrText,
       },
     });
   } catch (error) {
