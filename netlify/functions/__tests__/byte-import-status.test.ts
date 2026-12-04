@@ -47,7 +47,10 @@ describe('byte_import_status readiness (owner FINAL BYTE INTEGRATION: same resul
     expect(view.calls).toEqual([{ importId: 'i9', userId: U }]);
     expect(row.readiness.state).toBe('held');
     expect(row.readiness.headline).not.toMatch(/match your statement/i);
-    expect(row.readiness.hold).toEqual({ sentence: 'SERVED HOLD SENTENCE', action: 'reread' });
+    // Batch 2: the hold lives in ONE place — holdReason (served sentence + the card's next step); not inside readiness.
+    expect(row.holdReason).toEqual({ code: 'rows_not_found_in_statement_text', sentence: 'SERVED HOLD SENTENCE', nextStep: 'Re-read statement' });
+    expect(row.readiness.hold).toBeUndefined();
+    expect(row.held).toBeUndefined();
     expect(row.readiness.rereadsRemaining).toBe(2);
     expect(row.readiness.lines.join(' ')).toMatch(/15 of 16 transactions matched against independent statement evidence; 1 didn't match/);
     expect(row.readiness.lines).toContain('Dates shown are posting dates from the statement');
@@ -89,8 +92,8 @@ describe('byte_import_status', () => {
     const row = r.value.imports[0];
     expect(row).toMatchObject({
       status: 'committed', statusLabel: 'Imported', transactionsCommitted: 119, institution: 'BMO', accountLast4: '1234',
-      period: { start: '2026-09-17', end: '2026-10-16' }, held: null,
-      pages: { read: 6, total: 6, complete: true }, currency: { code: 'CAD', basis: 'printed' },
+      period: { start: '2026-09-17', end: '2026-10-16' }, holdReason: null,
+      pages: { read: 6, total: 6, complete: true }, statementCurrency: { code: 'CAD', basis: 'printed' },
       printedTotals: { comparison: 'agree', sources: ['claude_vision', 'ocr_text'], rowsSource: 'claude_vision' },
     });
     const json = JSON.stringify(r.value);
@@ -98,13 +101,18 @@ describe('byte_import_status', () => {
     expect(json).not.toContain('SECRET TEXT');   // no document text
   });
 
-  it('held statements carry the recorded reason; incomplete pages are reported as incomplete', async () => {
+  it('held statements: the status label says held; the reason comes only from the served readiness (never guessed from imports.error); incomplete pages are reported as incomplete', async () => {
     state.client = makeCappedClient({
       imports: [imp('i2', U, 'parsed_unreconciled', { error: 'pages_not_read' })],
       user_documents: [{ id: 'doc-i2', user_id: U, extracted_data: { pageCoverage: { pagesRead: 10, pagesTotal: 14, incomplete: true } } }],
     });
-    const row = (await execute({} as any, { userId: U }) as any).value.imports[0];
-    expect(row.held).toEqual({ code: 'pages_not_read', message: IMPORT_STATUS_LABEL.parsed_unreconciled });
+    const r: any = await execute({} as any, { userId: U });
+    const row = r.value.imports[0];
+    expect(row.statusLabel).toBe(IMPORT_STATUS_LABEL.parsed_unreconciled);
+    // Batch 2: readiness unavailable here → no reason is invented, and the result says it is incomplete
+    expect(row.holdReason).toBeNull();
+    expect(row.held).toBeUndefined();
+    expect(r.value.complete).toBe(false);
     expect(row.pages).toEqual({ read: 10, total: 14, complete: false });
     expect(row.transactionsCommitted).toBeNull();
   });
@@ -112,7 +120,7 @@ describe('byte_import_status', () => {
   it('unrecorded fields are null ("not recorded"), never guessed', async () => {
     state.client = makeCappedClient({ imports: [imp('i3', U, 'ready')], user_documents: [] });
     const row = (await execute({} as any, { userId: U }) as any).value.imports[0];
-    expect(row).toMatchObject({ statusLabel: 'Ready for your approval', institution: null, accountLast4: null, pages: null, currency: null, printedTotals: null });
+    expect(row).toMatchObject({ statusLabel: 'Ready for your approval', institution: null, accountLast4: null, pages: null, statementCurrency: null, printedTotals: null, committed: null });
   });
 
   it("another customer's imports and removed imports are never returned", async () => {
@@ -124,11 +132,14 @@ describe('byte_import_status', () => {
     expect(ids).toEqual(['mine']);
   });
 
-  it("Byte's live chat gets both read-only tools (code-owned; no database tool list change)", async () => {
+  it("Byte's live chat gets both read-only tools from the approved matrix (Batch 2: no database tool list dependency)", async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(new URL('../chat.ts', import.meta.url), 'utf8');
-    // Batch 1b: the Byte check is the alias-aware isByteConversationSlug (byte, byte-docs, byte-doc, any casing).
-    expect(src).toMatch(/isByteConversationSlug\(finalEmployeeSlug\)\) \{\s*for \(const t of \['byte_import_status', 'statement_coverage'\]\)/);
+    // Batch 2 (A-2 step 2): the matrix is the sole authority for Byte's tools; the old add-on block is retired.
+    expect(src).toMatch(/employeeTools = effectiveEmployeeTools\('byte-docs', \{ chatDocuments: chatDocumentModeEnabled\(\) \}\);/);
+    expect(src).not.toMatch(/for \(const t of \['byte_import_status', 'statement_coverage'\]\)/);
+    const { effectiveEmployeeTools } = await import('../../../src/shared/employee-tool-authorization');
+    expect(effectiveEmployeeTools('byte-docs', { chatDocuments: false })).toEqual(expect.arrayContaining(['byte_import_status', 'statement_coverage']));
   });
 
   it('a read error says unavailable instead of an empty history', async () => {

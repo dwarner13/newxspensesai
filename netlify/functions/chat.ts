@@ -241,6 +241,7 @@ import { committedImportIds, isImportCommitted } from './_shared/importLifecycle
 type LifecycleDb = Parameters<typeof committedImportIds>[0];
 import { loadProfileCurrency } from './_shared/financial-ledger';
 import { buildByteContextBlock } from './_shared/byteContextBlock';
+import { displayTimeZone, untrustedClientTimeZone } from '../../src/shared/customer-local-time';
 import { stripDocumentProviderTools, stripTransactionMutationTools, TRANSACTION_MUTATION_TOOLS } from '../../src/shared/ai-action-safety';
 import { isEmployeeProfileAvailable } from '../../src/shared/employee-availability';
 import { guardReconciledAnswer, renderReconciledAnswer, figuresFromToolResult, meaningFiguresFromToolResult, moneyFigures, type CashFlowForGuard, type FigureMeaning } from '../../src/shared/statement-reconciliation-guard';
@@ -291,6 +292,7 @@ import {
 import { analyzeQueryScope } from '../../src/shared/tool-gate';
 import { buildChatDocumentContext } from './_shared/chatDocumentContext.js';
 import { chatDocumentModeEnabled } from './_shared/documentPurpose.js';
+import { effectiveEmployeeTools, toolAssignmentDrift } from '../../src/shared/employee-tool-authorization';
 import { authorizeEmployeeDocumentAccess, resolveEmployeeDocumentAccess } from './_shared/employeeDocumentAccess.js';
 import { loadActiveDocumentIds, mergeContextDocumentIds, resolveAttachmentRefs, withAttachmentRefs, type ChatAttachmentRef } from './_shared/chatAttachments.js';
 // Rate limiting (optional - fails open if not available)
@@ -6225,6 +6227,9 @@ export const handler: Handler = async (event, context) => {
     // Parse request body (userId now comes from JWT, not body)
     const requestBody = (body || JSON.parse(event.body || '{}')) as ChatRequest;
     let { employeeSlug, message, sessionId, threadId: requestThreadId, stream = true, systemPromptOverride, documentIds, client_message_id, request_id, hidden } = requestBody as any;
+    // Byte Batch 2: the browser's time zone — UNTRUSTED, validated, DISPLAY ONLY when the profile has none.
+    // Never persisted; never used for financial period boundaries (effectiveTimezone is unchanged).
+    const clientDisplayTimeZone = untrustedClientTimeZone((requestBody as { client_timezone?: unknown }).client_timezone);
     // COLLAB-1: bounded document references; structured page context; per-request tool budget.
     documentIds = boundDocumentIds(documentIds);
     const pageContextRaw: unknown = (requestBody as any)?.pageContext;
@@ -7082,15 +7087,7 @@ export const handler: Handler = async (event, context) => {
             console.log('[Chat] Prime tag_document_findings tool enabled (Attachments D1, read-only)');
           }
         }
-        
-        // Owner BYTE CHAT DESIGN DECISIONS, Decision 3 (2026-11-28): Byte's read-only status tools are
-        // code-owned, like Prime's L-B statement_coverage, so no database tool list change is needed.
-        if (isByteConversationSlug(finalEmployeeSlug)) {
-          for (const t of ['byte_import_status', 'statement_coverage']) {
-            if (!employeeTools.includes(t)) employeeTools = [...employeeTools, t];
-          }
-          toolModules = pickTools(employeeTools);
-        }
+
         if (finalEmployeeSlug === 'tag-ai' || finalEmployeeSlug === 'tag') {
           const hasHandoff = employeeTools.includes('request_employee_handoff');
           console.log(`[Chat] Tag tools check - request_employee_handoff included: ${hasHandoff}`);
@@ -7100,17 +7097,25 @@ export const handler: Handler = async (event, context) => {
             toolModules = pickTools(employeeTools);
           }
         }
-        if (isByteConversationSlug(finalEmployeeSlug)) {
-          const hasHandoff = employeeTools.includes('request_employee_handoff');
-          console.log(`[Chat] Byte tools check - request_employee_handoff included: ${hasHandoff}`);
-          if (!hasHandoff) {
-            console.log(`[Chat] Adding request_employee_handoff to Byte's tools (was missing from DB profile)`);
-            employeeTools.push('request_employee_handoff');
-            toolModules = pickTools(employeeTools);
-          }
-        }
       } else {
         console.warn(`[Chat] No tools_allowed found for ${finalEmployeeSlug} or invalid format`);
+      }
+
+      // ── Byte Batch 2 (owner GO 2026-12-04; A-2 step 2, AI Architecture HQ): the approved employee tool matrix
+      // (EMPLOYEE_TOOLS) is the SOLE authority for Byte's tools. The unversioned database tools_allowed list is
+      // telemetry only — a data edit can neither add nor remove a Byte tool. Supersedes the two Byte add-on blocks
+      // (code-owned status tools; handoff tool), which also silently disappeared when the database list was empty.
+      // The document-provider and transaction-mutation strips below still run last; executeTool refusals unchanged.
+      if (isByteConversationSlug(finalEmployeeSlug)) {
+        const dbTools = Array.isArray(employeeProfile.tools_allowed) ? (employeeProfile.tools_allowed as string[]) : [];
+        const drift = toolAssignmentDrift('byte-docs', dbTools);
+        employeeTools = effectiveEmployeeTools('byte-docs', { chatDocuments: chatDocumentModeEnabled() });
+        toolModules = pickTools(employeeTools);
+        if (drift.extraInDatabase.length > 0 || drift.missingFromDatabase.length > 0) {
+          // names only — drift telemetry for the database clean-up decision (never applied)
+          console.warn(`[Chat] TOOL MATRIX DRIFT byte-docs: database-only=[${drift.extraInDatabase.join(',')}] matrix-only=[${drift.missingFromDatabase.join(',')}]`);
+        }
+        console.log(`[Chat] Byte tools from the approved matrix (${employeeTools.length}): ${employeeTools.join(', ')}`);
       }
       
       // Load system_prompt from database (use this when no custom prompt is provided)
@@ -11377,7 +11382,7 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
       try {
         const [importsResult, docsResult] = await Promise.all([
           sb.from('imports')
-            .select('id, filename, status, created_at')
+            .select('id, filename, status, created_at, document_id') // Batch 2: document_id for the file-name fallback
             .eq('user_id', userId)
             .is('deleted_at', null) // same set byte_import_status reports (removed imports are not listed)
             .order('created_at', { ascending: false })
@@ -11395,7 +11400,9 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
         // evidence registry. Byte gets recorded status from the byte_import_status tool instead.
         // Byte Batch 1 (owner GO 2026-12-03): ids (so tools get real ids, not file names), customer status wording
         // shared with byte_import_status, and upload dates in the customer's time zone (shared effectiveTimezone).
-        const byteBlock = buildByteContextBlock(importsResult.data || [], docsResult.data || [], effectiveTimezone);
+        // Byte Batch 2: display zone = profile zone, else the validated browser zone (display only; effectiveTimezone,
+        // which drives financial period ranges, is unchanged). Missing import file names fall back to the document's.
+        const byteBlock = buildByteContextBlock(importsResult.data || [], docsResult.data || [], displayTimeZone(effectiveTimezone, clientDisplayTimeZone));
 
         byteContextHint = { role: 'system' as const, content: byteBlock.content };
         console.log(`[Chat] Byte context loaded: ${byteBlock.importCount} imports, ${byteBlock.documentCount} documents`);
@@ -13933,14 +13940,15 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
                 console.warn(`[Chat] ⚠️ Tag called tag_explain_category with invalid transactionId: "${args.transactionId}". This looks like an upload question that should trigger handoff instead.`);
               }
             }
-            
+
             const toolContext: ToolContext = {
               userId,
               conversationId: finalSessionId,
               sessionId: finalSessionId,
               authHeader: authHeader || '',
+              displayTimeZone: clientDisplayTimeZone, // Byte Batch 2: display only, validated; profile zone wins
             };
-            
+
             // Special debug logging for request_employee_handoff BEFORE execution
             if (toolName === 'request_employee_handoff') {
               console.log(`[Chat] 🔄 HANDOFF REQUEST (non-streaming): ${finalEmployeeSlug} -> ${args.target_slug || 'unknown'}`, {
@@ -14440,6 +14448,7 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
                   conversationId: finalSessionId,
                   sessionId: finalSessionId,
                   authHeader: authHeader || '',
+                  displayTimeZone: clientDisplayTimeZone, // Byte Batch 2: display only, validated; profile zone wins
                 };
                 // ── P3.1C dedup: reuse cached result if same tool+params already executed ──
                 let result: any;

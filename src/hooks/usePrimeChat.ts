@@ -7,6 +7,7 @@ import { log, warn } from '../lib/logger';
 import { getSupabase } from '../lib/supabase';
 import { validateFinancialVisual } from '../shared/prime-financial-visual';
 import { activityLabelForTool } from '../shared/prime-activity-labels';
+import { browserTimeZone } from '../shared/customer-local-time';
 
 type ChatRole = 'user' | 'assistant' | 'system';
 
@@ -1550,6 +1551,9 @@ export function usePrimeChat(
           ...(opts?.documentIds && opts.documentIds.length > 0 ? { documentIds: opts.documentIds } : {}), // Include document IDs if provided
           ...(opts?.hidden ? { hidden: true } : {}), // Add hidden flag so backend skips storing user prompt
           ...(primeContext ? { prime_context: primeContext } : {}), // Include PrimeState snapshot for Prime only
+          // Byte Batch 2: the browser's time zone, for DISPLAY ONLY when the profile has none. The server treats it as
+          // untrusted (validated IANA zone, length-capped), never persists it and never uses it for period boundaries.
+          ...(browserTimeZone() ? { client_timezone: browserTimeZone() } : {}),
         };
         
         // Dev logging: Log employee routing once per request

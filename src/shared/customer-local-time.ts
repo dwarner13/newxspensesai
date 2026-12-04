@@ -27,6 +27,26 @@ export function customerLocalDateTime(iso: unknown, timeZone: string | null): st
   return zone ? out : `${out} UTC`;
 }
 
+/** Browser side (Byte Batch 2): this device's IANA zone, or null. Sent with chat requests for display only. */
+export function browserTimeZone(): string | null {
+  try { return validTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone); } catch { return null; }
+}
+
+/**
+ * Server side (Byte Batch 2; AI Architecture HQ constraints): a client-reported zone is UNTRUSTED. Accept it only as a
+ * real IANA zone of sane length; it is used for DISPLAY ONLY when the profile has no zone, never persisted and NEVER
+ * used for period boundaries in financial scoping.
+ */
+export function untrustedClientTimeZone(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 64 || !/^[A-Za-z0-9_+\-/]+$/.test(v)) return null;
+  return validTimeZone(v);
+}
+
+/** Display zone: the profile's zone first, else a validated client zone, else null (→ dates labelled UTC). */
+export function displayTimeZone(profileZone: unknown, clientZone: unknown): string | null {
+  return validTimeZone(profileZone) ?? untrustedClientTimeZone(clientZone);
+}
+
 /** The customer's zone from a profiles row (metadata.timezone first, then time_zone), validated. */
 export function profileTimeZone(profile: { time_zone?: unknown; metadata?: unknown } | null | undefined): string | null {
   if (!profile) return null;
