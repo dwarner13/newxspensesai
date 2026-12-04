@@ -240,6 +240,7 @@ import { runStatementReview } from './_shared/statementReview';
 import { committedImportIds, isImportCommitted } from './_shared/importLifecycle.js';
 type LifecycleDb = Parameters<typeof committedImportIds>[0];
 import { loadProfileCurrency } from './_shared/financial-ledger';
+import { buildByteContextBlock } from './_shared/byteContextBlock';
 import { stripDocumentProviderTools, stripTransactionMutationTools, TRANSACTION_MUTATION_TOOLS } from '../../src/shared/ai-action-safety';
 import { isEmployeeProfileAvailable } from '../../src/shared/employee-availability';
 import { guardReconciledAnswer, renderReconciledAnswer, figuresFromToolResult, meaningFiguresFromToolResult, moneyFigures, type CashFlowForGuard, type FigureMeaning } from '../../src/shared/statement-reconciliation-guard';
@@ -11355,8 +11356,9 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
       try {
         const [importsResult, docsResult] = await Promise.all([
           sb.from('imports')
-            .select('id, filename, status, via, source, created_at, statement_breakdown_json')
+            .select('id, filename, status, created_at')
             .eq('user_id', userId)
+            .is('deleted_at', null) // same set byte_import_status reports (removed imports are not listed)
             .order('created_at', { ascending: false })
             .limit(20),
           sb.from('user_documents')
@@ -11370,30 +11372,12 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
         // only — no counts or amounts. It used to print statement_breakdown_json.total_transactions /
         // total_amount, fields the breakdown never defines (always "?"), and those figures bypassed the
         // evidence registry. Byte gets recorded status from the byte_import_status tool instead.
-        const importLines = (importsResult.data || []).map((imp: any) =>
-          `- [${imp.status}] "${imp.filename}" (${imp.via || imp.source || 'unknown'}) - ${imp.created_at}`
-        );
+        // Byte Batch 1 (owner GO 2026-12-03): ids (so tools get real ids, not file names), customer status wording
+        // shared with byte_import_status, and upload dates in the customer's time zone (shared effectiveTimezone).
+        const byteBlock = buildByteContextBlock(importsResult.data || [], docsResult.data || [], effectiveTimezone);
 
-        const docLines = (docsResult.data || []).map((doc: any) =>
-          `- "${doc.original_name || 'document'}" (${doc.mime_type || 'unknown'}) - ${doc.created_at}`
-        );
-
-        const contextBlock = [
-          `BYTE CONTEXT: RECENT UPLOADS & IMPORTS`,
-          ``,
-          `Recent imports (${importLines.length}):`,
-          ...(importLines.length > 0 ? importLines : ['  (none)']),
-          ``,
-          `Recent documents (${docLines.length}):`,
-          ...(docLines.length > 0 ? docLines : ['  (none)']),
-          ``,
-          `This list shows which files exist. For an import's processing status, hold reason, pages read, currency, printed-totals agreement or transactions imported, call byte_import_status (recorded server status). For coverage by account, call statement_coverage. Never state a count or amount that a tool did not return; if a field is not recorded, say so.`,
-          ``,
-          `ESCALATION: If the user asks about financial strategy, spending analysis, tax advice, or anything beyond document processing and imports - do NOT guess. Use request_employee_handoff to escalate to prime-boss with context. Say: "That's outside my document expertise - let me bring in Prime for that."`,
-        ].join('\n');
-
-        byteContextHint = { role: 'system' as const, content: contextBlock };
-        console.log(`[Chat] Byte context loaded: ${importLines.length} imports, ${docLines.length} documents`);
+        byteContextHint = { role: 'system' as const, content: byteBlock.content };
+        console.log(`[Chat] Byte context loaded: ${byteBlock.importCount} imports, ${byteBlock.documentCount} documents`);
       } catch (byteCtxErr: any) {
         console.warn('[Chat] Failed to load Byte context (non-fatal):', byteCtxErr?.message);
       }

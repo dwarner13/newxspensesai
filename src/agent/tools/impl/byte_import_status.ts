@@ -63,6 +63,9 @@ export type Output = z.infer<typeof outputSchema>;
 /** Customer wording per recorded status. Anything unknown is reported as-is, never guessed. */
 export const IMPORT_STATUS_LABEL: Readonly<Record<string, string>> = {
   committed: 'Imported',
+  // Byte Batch 1 (owner GO 2026-12-03): 'parsed' was shown raw. It means read but not imported yet; whether it is
+  // ready or held, and why, comes only from readinessView (this tool's `readiness`), never from this label.
+  parsed: 'Read — not imported yet',
   ready: 'Ready for your approval',
   parsed_unreconciled: "Held — the statement's totals didn't match the transactions read",
   needs_review: 'Needs your review',
