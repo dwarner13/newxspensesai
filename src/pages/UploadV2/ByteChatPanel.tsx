@@ -137,6 +137,10 @@ export function ByteChatPanel({ onClose, mode = "panel" }: Props) {
 
   const chatMsgs = messages.filter(m => m.role === "user" || (m.role === "assistant" && !m.meta?.isGreeting));
   const lastIsUser = chatMsgs.length > 0 && chatMsgs[chatMsgs.length - 1].role === "user";
+  // B4.8: the chat hook adds an empty assistant placeholder as soon as the request starts. While
+  // it is still empty and streaming, it shows the thinking indicator (as Prime's chat does), never a
+  // blank bubble; the first token replaces the indicator with the reply.
+  const lastMsgId = chatMsgs.length > 0 ? chatMsgs[chatMsgs.length - 1].id : null;
 
   return (
     <>
@@ -217,10 +221,17 @@ export function ByteChatPanel({ onClose, mode = "panel" }: Props) {
               ))}
             </div>
           )}
-          {chatMsgs.map(m => (
+          {chatMsgs.map(m => {
+            const isThinking = isStreaming && m.role === "assistant" && m.id === lastMsgId && (m.content || "").trim() === "";
+            return (
             <div key={m.id} style={{ display: "flex", gap: 10, alignItems: "flex-start", justifyContent: m.role === "user" ? "flex-end" : "flex-start" }}>
               {m.role === "assistant" && <ByteLogo size={CHAT_VISUALS.messageAvatar} />}
               <div style={{ maxWidth: "85%" }}>
+                {isThinking ? (
+                  <div style={{ paddingTop: 8 }}>
+                    <ThinkingIndicator color={BYTE_TEAL} label="Byte is thinking…" />
+                  </div>
+                ) : (
                 <div style={{
                   padding: "11px 15px", fontSize: textPx, lineHeight: CHAT_VISUALS.lineHeight, color: T.text,
                   whiteSpace: "pre-wrap", overflowWrap: "break-word",
@@ -228,10 +239,12 @@ export function ByteChatPanel({ onClose, mode = "panel" }: Props) {
                   background: m.role === "user" ? `${BYTE_TEAL}26` : "rgba(255,255,255,0.04)",
                   border: `1px solid ${m.role === "user" ? `${BYTE_TEAL}47` : "rgba(255,255,255,0.06)"}`,
                 }}>{m.content}</div>
-                {isUnsavedReply(m) && <UnsavedReplyNotice />}
+                )}
+                {!isThinking && isUnsavedReply(m) && <UnsavedReplyNotice />}
               </div>
             </div>
-          ))}
+            );
+          })}
           {statements.map(st => (
             <div key={st.key} style={{ display: "flex", flexDirection: "column", gap: 8, paddingLeft: isMobile ? 0 : CHAT_VISUALS.messageAvatar + 10 }}>
               {st.status === "reading" && <ThinkingIndicator color={BYTE_TEAL} label={ATTACH_TEXT.reading} />}
