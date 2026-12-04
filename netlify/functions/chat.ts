@@ -247,6 +247,7 @@ import { isEmployeeProfileAvailable } from '../../src/shared/employee-availabili
 import { guardReconciledAnswer, renderReconciledAnswer, figuresFromToolResult, meaningFiguresFromToolResult, moneyFigures, type CashFlowForGuard, type FigureMeaning } from '../../src/shared/statement-reconciliation-guard';
 import { admitToolEvidence } from '../../src/shared/financial-evidence-registry';
 import { guardByteFigures } from '../../src/shared/byte-figure-guard';
+import { findZeroClaims, removeZeroClaims, ZERO_CLAIM_LIMITATION } from '../../src/shared/false-zero-scope';
 import { verifyReplyFigures, evidenceRegenerationInstruction, enforceReplyEvidence, removeUnsupportedBalanceSpeculation } from '../../src/shared/turn-evidence-ledger';
 import { toInclusiveEndDate } from '../../src/shared/prime-temporal-scope';
 import { REMEMBERED_CONTEXT_HEADER, REMEMBERED_FACTS_SUMMARY_LABEL, EARLIER_CONVERSATION_LABEL, rememberedContextBlock } from '../../src/shared/remembered-context-labels';
@@ -14615,7 +14616,9 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
       }
 
       // D3 (5): set when the grounding fallback replaced the model's reply (persisted in metadata).
-      let groundingFallback: { validation: string; retryBlocked: boolean; evidenceGrounded: boolean } | null = null;
+      // P1 (owner GO 2026-12-03): + retryDecision (why the retry did / didn't run) and partial (only the false-zero
+      // sentences were replaced; the rest of the reply kept). Labels and counts only, never text.
+      let groundingFallback: { validation: string; retryBlocked: boolean; evidenceGrounded: boolean; retryDecision?: string; partial?: boolean; removedSentences?: number } | null = null;
       // ── PHASE 1B.2: False-Zero Hard Stop ────────────────────────────────
       // If Prime's answer claims zero/none for a financial query but we have
       // no verified_zero evidence, reject the answer and retry once with
@@ -14644,11 +14647,16 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
         const validationResult = validateGroundedAnswer(assistantContent, financialEvidence as any, financialClassification);
 
         if (validationResult === 'false_zero_ungrounded' || validationResult === 'false_zero_without_evidence') {
-          console.warn(`[FinancialGrounding] FALSE-ZERO DETECTED: "${validationResult}" — retrying with evidence`);
+          // P1 A4: which sentence(s) and pattern index(es) matched — labels only, never text — so the next
+          // occurrence is provable from logs without storing the reply.
+          const zeroClaimsForLog = findZeroClaims(assistantContent);
+          console.warn(`[FinancialGrounding] FALSE-ZERO DETECTED: "${validationResult}" — retrying with evidence sentences=[${zeroClaimsForLog.map(c => c.sentence).join(',')}] patterns=[${zeroClaimsForLog.map(c => c.pattern).join(',')}] allZeroAmounts=${zeroClaimsForLog.length === 0}`);
 
           // One bounded retry: force tool execution and re-prompt
           let retrySucceeded = false;
           let retryBlockedByP31C = false;
+          // P1-c: why the retry did or didn't run (the 30 Nov skip was silent). Logged and persisted; never text.
+          let retryDecision = 'not_evaluated';
           try {
             const contextYear = new Date().getFullYear();
             const plan = buildPreExecutionPlan(financialClassification, contextYear);
@@ -14666,6 +14674,12 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
               console.log(`[FinancialGrounding] P3.1C gate: skipping legacy ${plan.toolName} false-zero retry — scoped P3.1C evidence owns this request`);
             }
             const periodUnresolvedRetry = plan.toolName === 'tax_summary' && !!evidencePlanForExecution?.unresolved.some(u => u.reason === 'ambiguous_request');
+            retryDecision = p31cRetrySuppressed ? 'suppressed_scoped_evidence'
+              : (!plan.shouldPreExecute || !plan.toolName) ? 'skipped_no_preexec_plan'
+              : !toolModules[plan.toolName] ? 'skipped_tool_unavailable'
+              : untrustedMerchantRetry ? 'skipped_untrusted_merchant'
+              : periodUnresolvedRetry ? 'skipped_period_unresolved'
+              : 'attempted';
             if (!p31cRetrySuppressed && plan.shouldPreExecute && plan.toolName && toolModules[plan.toolName] && !untrustedMerchantRetry && !periodUnresolvedRetry) {
               const toolCtx: ToolContext = {
                 userId,
@@ -14679,7 +14693,9 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
                 autonomyLevel: 1,
               });
 
+              retryDecision = 'tool_error';
               if (retryResult && typeof retryResult === 'object' && !('error' in retryResult)) {
+                retryDecision = 'empty_retry';
                 // Build evidence for retry validation
                 let retryQs: string = 'verified';
                 if (plan.toolName === 'tax_summary') {
@@ -14737,20 +14753,37 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
                     // null = valid grounded answer, no false-zero detected
                     assistantContent = retryContent;
                     retrySucceeded = true;
+                    retryDecision = 'succeeded';
                     console.log(`[FinancialGrounding] false-zero retry succeeded validation=pass`);
                   } else {
                     // Retry ALSO produced a false-zero — reject it
+                    retryDecision = 'rejected';
                     console.warn(`[FinancialGrounding] retry rejected validation=${retryValidation}`);
                   }
                 }
               }
             }
           } catch (retryErr: any) {
+            retryDecision = 'error';
             console.error(`[FinancialGrounding] false-zero retry failed:`, retryErr?.message || retryErr);
           }
+          console.log(`[FinancialGrounding] retry decision=${retryDecision}`);
 
           // If retry also failed or was rejected, return an honest fallback instead of the false zero
           if (!retrySucceeded) {
+            // P1-b (owner GO 2026-12-03): when the generic fallback would apply, replace ONLY the money false-zero
+            // sentence(s) (and a dependent conclusion) with one honest limitation and keep the rest — a compound
+            // answer's independently supported parts (import status, Tag progress, evidenced totals) survive. The
+            // C-1 ledger check below still verifies every remaining money figure. Tag-consultation and
+            // scoped-evidence fallbacks are unchanged; the whole-reply fallback stays when nothing else remains.
+            const partial = (!primeCategorizationReview && !(retryBlockedByP31C && !financialEvidence.grounded))
+              ? removeZeroClaims(assistantContent, ZERO_CLAIM_LIMITATION)
+              : null;
+            if (partial && partial.removed.length > 0 && partial.keptContent) {
+              assistantContent = partial.text;
+              console.warn(`[FinancialGrounding] false-zero partial replacement decision=${retryDecision} removedSentences=[${partial.removed.join(',')}]`);
+              groundingFallback = { validation: validationResult, retryBlocked: retryBlockedByP31C, evidenceGrounded: !!financialEvidence.grounded, retryDecision, partial: true, removedSentences: partial.removed.length };
+            } else {
             // V1-A CP4.1: scoped P3.1C evidence owned this request but proved neither data nor zero
             assistantContent = primeCategorizationReview
               // L-D1: categorization question whose Tag consultation failed — say so honestly.
@@ -14758,8 +14791,10 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
               : retryBlockedByP31C && !financialEvidence.grounded
               ? "I wasn't able to confirm a reliable result for that period from your imported data, so I can't give you a total right now. Could you try asking again?"
               : "I found financial data for that request, but I wasn't able to produce a reliable summary from it. Could you try asking again?";
-            console.warn('[FinancialGrounding] false-zero retry failed — returning grounded fallback');
+            console.warn(`[FinancialGrounding] false-zero retry failed — returning grounded fallback decision=${retryDecision}`);
             groundingFallback = { validation: validationResult, retryBlocked: retryBlockedByP31C, evidenceGrounded: !!financialEvidence.grounded };
+            groundingFallback.retryDecision = retryDecision;
+            }
           }
         }
       }
