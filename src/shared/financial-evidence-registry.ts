@@ -75,8 +75,12 @@ export function evidenceClassFor(tool: string | null | undefined): EvidenceClass
 }
 
 export interface EvidenceAdmission {
-  /** 'engine' figures may support named totals; 'single_value' only figures quoted as themselves; null = none. */
-  admit: 'engine' | 'single_value' | null;
+  /**
+   * 'engine' figures may support named totals; 'single_value' only figures quoted as themselves; null = none.
+   * 'count_only' (Byte Batch 1, owner GO 2026-12-03): a non-financial record tool's numbers may support COUNTS
+   * ("12 transactions committed") and are NEVER money evidence — every money path ignores this kind.
+   */
+  admit: 'engine' | 'single_value' | 'count_only' | null;
   /** What to read figures from (a sub-object for tools whose other fields are not evidence). */
   payload: unknown;
   reason: 'admitted' | 'not_evidence_class' | 'incomplete_read' | 'filtered_scope' | 'no_payload' | 'no_verified_extractor';
@@ -129,6 +133,9 @@ export function admitToolEvidence(tool: string | null | undefined, data: unknown
       if (!positive || data.complete === false || data.truncated === true) return none('incomplete_read');
       return { admit: 'engine', payload: data, reason: 'admitted' };
     }
+    case 'non_financial':
+      // Counts only (never money): read solely by the Byte interim figure guard (turnRecordCounts in chat.ts).
+      return { admit: 'count_only', payload: data, reason: 'admitted' };
     default:
       return none('not_evidence_class');
   }

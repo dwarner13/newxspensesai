@@ -50,6 +50,11 @@ const COUNT_NOUNS = '(?:transactions?|rows?|entries|entry|statements?|imports?|f
 const COUNT_RX = new RegExp(`\\b(\\d[\\d,]*|${Object.keys(COUNT_WORDS).join('|')})\\s+(?:(?:new|committed|imported|held|pending|completed|uncategori[sz]ed|categori[sz]ed|recorded|verified|matched|more|other|of\\s+(?:your|the)|total)\\s+){0,2}(${COUNT_NOUNS})\\b`, 'gi');
 const STATEMENT_SCOPE_RX = /\bstatement\b[^.!?\n]*?(?:\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|\b20\d{2}\b|\bperiod\b|••\s?\d{2,4}|\bending (?:in )?\d{2,4}\b|\bchequing|\bsavings|\bcard\b|\baccount\b)|(?:\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|\bperiod\b)[^.!?\n]*?\bstatement\b/i;
 
+// AI Architecture HQ C2: a figure the customer wrote supports a sentence ONLY when the sentence attributes it to
+// them ("you mentioned $500", "the $500 you asked about"). "Yes, you spent $500" is an unverified figure stated as
+// fact, so it is NOT supported by the customer's message.
+const ATTRIBUTED_TO_CUSTOMER_RX = /\byou(?:'ve|\s+have)?\s+(?:mentioned|said|asked(?:\s+about)?|wrote|entered|typed|quoted|gave|suggested|estimated|guessed)\b|\b(?:you|you've)\s+(?:mentioned|asked about)\b|\byour\s+(?:question|message|estimate|figure|number)\b|\bthe\s+[^.!?\n]{0,40}?\s+you\s+(?:mentioned|said|asked about|wrote|entered|gave)\b/i;
+
 const cents = (n: number) => Math.round(Math.abs(n) * 100);
 const moneyIn = (s: string): number[] =>
   (s.match(MONEY_RX) ?? []).map((m) => Math.abs(Number(m.replace(/[^\d.]/g, '')))).filter((n) => Number.isFinite(n));
@@ -88,9 +93,10 @@ export function guardByteFigures(reply: string, ev: ByteFigureEvidence): ByteFig
   const out = segments(reply).map((seg) => {
     if (/^\s+$/.test(seg)) return seg;
     let bad = false;
+    const attributed = ATTRIBUTED_TO_CUSTOMER_RX.test(seg);
     for (const v of moneyIn(seg)) {
       const c = cents(v);
-      if (user.has(c) || engine.has(c)) continue;
+      if (engine.has(c) || (attributed && user.has(c))) continue;
       if (record.has(c)) {
         if (!STATEMENT_SCOPE_RX.test(seg)) { reasons.unscopedStatementFigure++; bad = true; }
         continue;
@@ -98,7 +104,7 @@ export function guardByteFigures(reply: string, ev: ByteFigureEvidence): ByteFig
       reasons.unsupportedMoney++; bad = true;
     }
     for (const n of countsIn(seg)) {
-      if (countSupport.has(n) || userCounts.has(n)) continue;
+      if (countSupport.has(n) || (attributed && userCounts.has(n))) continue;
       reasons.unsupportedCount++; bad = true;
     }
     if (!bad) return seg;

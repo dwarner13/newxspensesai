@@ -244,7 +244,7 @@ import { buildByteContextBlock } from './_shared/byteContextBlock';
 import { stripDocumentProviderTools, stripTransactionMutationTools, TRANSACTION_MUTATION_TOOLS } from '../../src/shared/ai-action-safety';
 import { isEmployeeProfileAvailable } from '../../src/shared/employee-availability';
 import { guardReconciledAnswer, renderReconciledAnswer, figuresFromToolResult, meaningFiguresFromToolResult, moneyFigures, type CashFlowForGuard, type FigureMeaning } from '../../src/shared/statement-reconciliation-guard';
-import { admitToolEvidence, evidenceClassFor } from '../../src/shared/financial-evidence-registry';
+import { admitToolEvidence } from '../../src/shared/financial-evidence-registry';
 import { guardByteFigures } from '../../src/shared/byte-figure-guard';
 import { verifyReplyFigures, evidenceRegenerationInstruction, enforceReplyEvidence, removeUnsupportedBalanceSpeculation } from '../../src/shared/turn-evidence-ledger';
 import { toInclusiveEndDate } from '../../src/shared/prime-temporal-scope';
@@ -6917,6 +6917,12 @@ export const handler: Handler = async (event, context) => {
     if (!finalEmployeeSlug) {
       finalEmployeeSlug = 'prime-boss';
     }
+    // Byte Batch 1 (owner GO 2026-12-03; AI Architecture HQ C1): Byte replies MUST take the non-streaming path,
+    // where the interim figure guard runs before the reply is shown or saved. Decided on the FINAL routed employee
+    // (requested or routed) and NOT revertible by AGENTS_FORCE_NONSTREAM — the streaming branch has no guard.
+    if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {
+      stream = false;
+    }
     orchCtx.employee = finalEmployeeSlug;
     const isPrimeEmployee = finalEmployeeSlug === 'prime-boss' || finalEmployeeSlug === 'prime';
     // Prime always deep lane: tools available every turn so handoffs, greetings,
@@ -10467,8 +10473,8 @@ export const handler: Handler = async (event, context) => {
         figuresFromToolResult(ev.payload, turnToolFigures);
       } else if (ev.admit === 'single_value') {
         figuresFromToolResult(ev.payload, turnRecordFigures);
-      } else if (evidenceClassFor(tool) === 'non_financial' && data && typeof data === 'object') {
-        figuresFromToolResult(data, turnRecordCounts); // counts only (Byte interim guard)
+      } else if (ev.admit === 'count_only') {
+        figuresFromToolResult(ev.payload, turnRecordCounts); // counts only, never money (Byte interim guard)
       }
       if (tool === 'cash_flow_summary' && data && typeof data === 'object' && (data as CashFlowForGuard).statementBreakdown) {
         turnCashFlowForGuard = data as CashFlowForGuard;

@@ -28,11 +28,24 @@ describe('Byte Batch 1 — interim guard wiring in chat.ts', () => {
     expect(persisted).toBeGreaterThan(start);
   });
 
+  it('AI Architecture HQ C1: Byte is forced onto the guarded non-streaming path, unconditionally and after routing', () => {
+    const marker = src.indexOf('Byte Batch 1 (owner GO 2026-12-03; AI Architecture HQ C1)');
+    const rule = src.slice(marker, marker + 700);
+    expect(marker).toBeGreaterThan(0);
+    expect(rule).toMatch(/if \(finalEmployeeSlug === 'byte-docs' \|\| finalEmployeeSlug === 'byte'\) \{\s*\n\s*stream = false;/);
+    expect(rule.slice(rule.indexOf('if (finalEmployeeSlug'))).not.toMatch(/AGENTS_FORCE_NONSTREAM|process\.env/); // not env-revertible
+    // after the final routed slug is settled, and before the first place `stream` is read
+    expect(marker).toBeGreaterThan(src.indexOf("finalEmployeeSlug = 'prime-boss';"));
+    expect(marker).toBeLessThan(src.indexOf("buildGuardrailsStatus(stream ? 'streaming' : 'json')"));
+    expect(marker).toBeLessThan(src.indexOf('    if (stream) {'));
+  });
+
   it("reads this turn's admitted evidence (engine, statement records, non-financial record counts) and logs no figures", () => {
     expect(block).toMatch(/engineFigures: turnToolFigures/);
     expect(block).toMatch(/recordFigures: turnRecordFigures/);
     expect(block).toMatch(/recordCounts: turnRecordCounts/);
-    expect(src).toMatch(/evidenceClassFor\(tool\) === 'non_financial' && data && typeof data === 'object'\) \{\s*\n\s*figuresFromToolResult\(data, turnRecordCounts\)/);
+    // counts enter only through the registry gate (admitToolEvidence → 'count_only'), never from raw data
+    expect(src).toMatch(/else if \(ev\.admit === 'count_only'\) \{\s*\n\s*figuresFromToolResult\(ev\.payload, turnRecordCounts\)/);
     const log = block.slice(block.indexOf('[BYTE-GUARD]'), block.indexOf('[BYTE-GUARD]') + 200);
     expect(log).not.toMatch(/assistantContent|byteGuard\.text|masked/);
   });

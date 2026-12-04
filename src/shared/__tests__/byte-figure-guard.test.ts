@@ -56,9 +56,19 @@ describe('Byte Batch 1 — interim figure guard (figures must be SUPPORTED by th
     expect(guardByteFigures('You have 2026 statements.', none).replacedSentences).toBe(1);
   });
 
-  it("allows figures the customer wrote in their own message", () => {
-    const r = guardByteFigures('You mentioned $500 and 3 statements — let me check.', { ...none, userMessage: 'I think I uploaded 3 statements and spent $500?' });
-    expect(r.replacedSentences).toBe(0);
+  it("allows a customer's own figure only when the sentence attributes it to them", () => {
+    const um = 'I think I uploaded 3 statements and spent $500?';
+    expect(guardByteFigures('You mentioned $500 and 3 statements — let me check.', { ...none, userMessage: um }).replacedSentences).toBe(0);
+    expect(guardByteFigures('Let me check the $500 you asked about.', { ...none, userMessage: um }).replacedSentences).toBe(0);
+  });
+
+  it('AI Architecture HQ C2: a customer figure echoed AS FACT is not supported and is replaced', () => {
+    const money = guardByteFigures('Yes, you spent $500 in March.', { ...none, userMessage: 'Did I spend $500 in March?' });
+    expect(money.replacedSentences).toBe(1);
+    expect(money.reasons.unsupportedMoney).toBe(1);
+    const count = guardByteFigures('You have 3 statements on file.', { ...none, userMessage: 'Do I have 3 statements?' });
+    expect(count.replacedSentences).toBe(1);
+    expect(count.reasons.unsupportedCount).toBe(1);
   });
 
   it('leaves names, dates, ids and non-figure text alone; shows the limitation once for several bad sentences', () => {
