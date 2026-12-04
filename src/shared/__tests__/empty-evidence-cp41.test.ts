@@ -250,6 +250,10 @@ describe('CP4.1 chat.ts wiring (structural)', () => {
   it('financial-grounding.ts no longer carries the bare $0 token pattern', () => {
     const grounding = fs.readFileSync(path.resolve(__dirname, '../financial-grounding.ts'), 'utf8');
     expect(grounding).not.toContain('/\\$0(\\.00)?\\b/');
-    expect(grounding).toContain('assertsOnlyZeroAmounts(response) || FALSE_ZERO_PATTERNS.some');
+    // P1 (2026-12-03): the amount rule + zero patterns moved to the shared sentence-scoped module.
+    const scope = fs.readFileSync(path.resolve(__dirname, '../false-zero-scope.ts'), 'utf8');
+    expect(scope).not.toContain('/\\$0(\\.00)?\\b/');
+    expect(grounding).toContain('return detectsScopedFalseZero(response);');
+    expect(scope).toContain('assertsOnlyZeroAmounts(response) || findZeroClaims(response).length > 0');
   });
 });
