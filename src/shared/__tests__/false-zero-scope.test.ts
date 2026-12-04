@@ -28,6 +28,38 @@ describe('P1-a — operational and categorisation zeros are not money false zero
   });
 });
 
+describe('AI Architecture HQ R1 — document-type context never excludes a transaction or money zero', () => {
+  it.each([
+    'No transactions were found in your March statement.',
+    'There were no transactions in the statement you uploaded.',
+    'I found no expenses in the documents you imported.',
+  ])('still flagged (as the legacy detector did): %s', (t) => {
+    expect(detectsScopedFalseZero(t)).toBe(true);
+  });
+  it.each([
+    'No transactions need review.',
+    'No statements are held.',
+    'None of your uploads failed.',
+    'There are no statements on hold.',
+  ])('operational status, not flagged: %s', (t) => {
+    expect(detectsScopedFalseZero(t)).toBe(false);
+  });
+});
+
+describe('AI Architecture HQ R2 — a subject-less zero takes its subject from the previous sentence', () => {
+  it('after an operational lead-in it is operational (not a money false zero)', () => {
+    expect(findZeroClaims('Any duplicates? There were none.')).toEqual([]);
+    expect(findZeroClaims('I checked for statements on hold. There were none.')).toEqual([]);
+  });
+  it('after a money lead-in it is still a money false zero', () => {
+    expect(findZeroClaims('Let me check your March spending. There were none.')).toEqual([{ sentence: 1, pattern: expect.any(Number) }]);
+    expect(findZeroClaims('I looked for transactions in March. There were none.')).toHaveLength(1);
+  });
+  it('with no lead-in at all it is still flagged (question-scoped, A1)', () => {
+    expect(detectsScopedFalseZero('There were none.')).toBe(true);
+  });
+});
+
 describe('P1 compound answers (the 30 Nov shape) are kept when their money part is real', () => {
   it.each([
     'You spent $1,177.60 in March. There are no uncategorized transactions; 3 need review.',

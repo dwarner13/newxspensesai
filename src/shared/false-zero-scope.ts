@@ -39,8 +39,37 @@ export const FALSE_ZERO_PATTERNS: readonly RegExp[] = [
 /** Money subjects: a sentence naming one of these is always a money claim. ("transactions" alone is neutral.) */
 const MONEY_SUBJECT_RX = /\$|\b(spend|spending|spent|expenses?|income|earn(ed|ings)?|charges?|purchases?|payments?|paid|deposits?|withdrawals?|inflow|outflow|money|cash|refunds?|transfers?|costs?|bills?|fees?|salary|payroll|revenue)\b/i;
 
-/** Operational / categorisation subjects: a zero about these is not a money zero (when no money subject is named). */
-const OPERATIONAL_SUBJECT_RX = /\b(uncategori[sz]ed|categori[sz]ed|categori[sz]ation|need(s|ing)? (your )?review|to review|for review|in review|review (items?|queue)|flagged|duplicates?|held|on hold|holds?|pending (approval|review)|awaiting (approval|review)|imported|imports?|statements?|documents?|uploads?|pages?|rules?|corrections?|errors?|issues?|warnings?)\b/i;
+/**
+ * Operational / categorisation STATUS subjects: a zero about these is not a money zero, provided the sentence names
+ * no money subject ("No transactions need review.", "There are no uncategorized transactions.", "No duplicates").
+ */
+const OPERATIONAL_SUBJECT_RX = /\b(uncategori[sz]ed|categori[sz]ed|categori[sz]ation|need(s|ing)? (your )?review|to review|for review|in review|review (items?|queue)|flagged|duplicates?|held|on hold|holds?|pending (approval|review)|awaiting (approval|review)|rules?|corrections?|errors?|issues?|warnings?|failed|fail)\b/i;
+
+/**
+ * AI Architecture HQ R1: document-type CONTEXT words. They exclude a zero sentence only when it names NEITHER
+ * transactions NOR money ("No statements are held.", "None of your uploads failed.") — never "No transactions were
+ * found in your March statement.", which is exactly a transaction false zero the legacy detector caught.
+ */
+const CONTEXT_SUBJECT_RX = /\b(statements?|imports?|imported|documents?|uploads?|uploaded|files?|pages?)\b/i;
+const TRANSACTION_RX = /\btransactions?\b/i;
+
+type SentenceKind = 'money' | 'operational' | 'none';
+/** What a sentence is about, for the R2 subject-less carry-over. */
+function sentenceKind(s: string): SentenceKind {
+  if (MONEY_SUBJECT_RX.test(s) || (TRANSACTION_RX.test(s) && !OPERATIONAL_SUBJECT_RX.test(s))) return 'money';
+  if (OPERATIONAL_SUBJECT_RX.test(s) || CONTEXT_SUBJECT_RX.test(s)) return 'operational';
+  return 'none';
+}
+
+/** True when a zero sentence is about an operational status rather than money. */
+function isOperationalZero(seg: string, previous: SentenceKind): boolean {
+  if (MONEY_SUBJECT_RX.test(seg)) return false;
+  if (OPERATIONAL_SUBJECT_RX.test(seg)) return true;                                  // status zero
+  if (CONTEXT_SUBJECT_RX.test(seg)) return !TRANSACTION_RX.test(seg);                 // R1: context only without transactions
+  if (TRANSACTION_RX.test(seg)) return false;                                         // a transaction zero
+  // R2: a subject-less zero ("There were none.") takes its subject from the previous sentence.
+  return previous === 'operational';
+}
 
 const DOLLAR_AMOUNT_RX = /\$\s?(\d[\d,]*(?:\.\d+)?)/g;
 
@@ -65,13 +94,14 @@ export function findZeroClaims(response: string): ZeroClaim[] {
   if (!response) return [];
   const claims: ZeroClaim[] = [];
   let ordinal = -1;
+  let previous: SentenceKind = 'none';
   for (const seg of splitSentences(response)) {
     if (isSeparator(seg)) continue;
     ordinal++;
     const pattern = FALSE_ZERO_PATTERNS.findIndex((p) => p.test(seg));
-    if (pattern < 0) continue;
-    if (OPERATIONAL_SUBJECT_RX.test(seg) && !MONEY_SUBJECT_RX.test(seg)) continue; // a true operational zero
-    claims.push({ sentence: ordinal, pattern });
+    if (pattern >= 0 && !isOperationalZero(seg, previous)) claims.push({ sentence: ordinal, pattern });
+    const kind = sentenceKind(seg);
+    if (kind !== 'none') previous = kind; // a subject-less sentence keeps the subject in force
   }
   return claims;
 }
