@@ -3,9 +3,14 @@
  * genuine conversation built from Prime's shared chat pieces, with Byte's teal identity. No second
  * chat, upload or memory system; no fake controls; no unsupported claims.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+
+// Two tests import the panel module (React and the shared chat graph). On a cold, busy runner that
+// first import can exceed the default 5 s per-test timeout, so it is warmed once here with a 60 s
+// budget (same pattern as dad8f670, Prime HQ review). The assertions are unchanged.
+beforeAll(async () => { await import('../ByteChatPanel'); }, 60_000);
 
 const root = path.resolve(__dirname, '../../../..');
 const read = (p: string) => fs.readFileSync(path.join(root, p), 'utf8');
