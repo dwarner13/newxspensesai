@@ -244,7 +244,8 @@ import { buildByteContextBlock } from './_shared/byteContextBlock';
 import { stripDocumentProviderTools, stripTransactionMutationTools, TRANSACTION_MUTATION_TOOLS } from '../../src/shared/ai-action-safety';
 import { isEmployeeProfileAvailable } from '../../src/shared/employee-availability';
 import { guardReconciledAnswer, renderReconciledAnswer, figuresFromToolResult, meaningFiguresFromToolResult, moneyFigures, type CashFlowForGuard, type FigureMeaning } from '../../src/shared/statement-reconciliation-guard';
-import { admitToolEvidence } from '../../src/shared/financial-evidence-registry';
+import { admitToolEvidence, evidenceClassFor } from '../../src/shared/financial-evidence-registry';
+import { guardByteFigures } from '../../src/shared/byte-figure-guard';
 import { verifyReplyFigures, evidenceRegenerationInstruction, enforceReplyEvidence, removeUnsupportedBalanceSpeculation } from '../../src/shared/turn-evidence-ledger';
 import { toInclusiveEndDate } from '../../src/shared/prime-temporal-scope';
 import { REMEMBERED_CONTEXT_HEADER, REMEMBERED_FACTS_SUMMARY_LABEL, EARLIER_CONVERSATION_LABEL, rememberedContextBlock } from '../../src/shared/remembered-context-labels';
@@ -10452,6 +10453,10 @@ export const handler: Handler = async (event, context) => {
     // Financial evidence registry (owner GO 2026-11-27): single stored values (statement_records) —
     // quotable as themselves only, never totals or sums.
     const turnRecordFigures: number[] = [];
+    // Byte Batch 1 (owner GO 2026-12-03): numbers returned by NON-FINANCIAL record tools this turn
+    // (byte_import_status, statement_coverage — registry class 'non_financial'). They support COUNTS only
+    // ("12 transactions committed"), never money. Read only by the Byte interim figure guard.
+    const turnRecordCounts: number[] = [];
     const captureCashFlowForGuard = (tool: string | undefined, data: unknown) => {
       if (tool && data && typeof data === 'object') turnToolNames.add(tool);
       // An authorized tool's figure is NOT evidence by itself: only an approved evidence class, a
@@ -10462,6 +10467,8 @@ export const handler: Handler = async (event, context) => {
         figuresFromToolResult(ev.payload, turnToolFigures);
       } else if (ev.admit === 'single_value') {
         figuresFromToolResult(ev.payload, turnRecordFigures);
+      } else if (evidenceClassFor(tool) === 'non_financial' && data && typeof data === 'object') {
+        figuresFromToolResult(data, turnRecordCounts); // counts only (Byte interim guard)
       }
       if (tool === 'cash_flow_summary' && data && typeof data === 'object' && (data as CashFlowForGuard).statementBreakdown) {
         turnCashFlowForGuard = data as CashFlowForGuard;
@@ -14822,6 +14829,27 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
           assistantContent = spec.text;
           evidenceCheck = { ...(evidenceCheck ?? { ok: true, unsupportedCount: 0, action: 'kept' as const, author }), speculationRemoved: spec.removed };
           console.warn(`[C-1] balance speculation removed: sentences=${spec.removed} author=${author}`);
+        }
+      }
+
+      // ── Byte Batch 1 (owner GO 2026-12-03): interim "no unsupported figures" guard — BYTE replies only ──
+      // Until the specialist evidence-check slice extends C-1 to Byte (batch 3), every money amount and count a
+      // Byte reply states must be SUPPORTED by this turn's admitted tool results (registry classes): money to the
+      // cent against engine figures or statement records (a statement figure must name its statement — never an
+      // overall account total); counts against engine / record / non-financial record tool numbers. Unsupported
+      // sentences → one limitation + offer. Prime never reaches this (isPrime is fixed at turn start).
+      if (!isPrime && (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') && assistantContent) {
+        const byteGuard = guardByteFigures(assistantContent, {
+          engineFigures: turnToolFigures,
+          recordFigures: turnRecordFigures,
+          recordCounts: turnRecordCounts,
+          userMessage: String(masked || ''),
+        });
+        if (byteGuard.replacedSentences > 0) {
+          assistantContent = byteGuard.text;
+          evidenceCheck = { ok: false, unsupportedCount: byteGuard.replacedSentences, action: 'unavailable', author: 'byte-docs' };
+          // counts and reason codes only — never figures or text
+          console.warn(`[BYTE-GUARD] replaced=${byteGuard.replacedSentences} money=${byteGuard.reasons.unsupportedMoney} count=${byteGuard.reasons.unsupportedCount} unscoped=${byteGuard.reasons.unscopedStatementFigure}`);
         }
       }
 
