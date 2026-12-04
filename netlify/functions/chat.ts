@@ -7645,9 +7645,9 @@ export const handler: Handler = async (event, context) => {
           : "I don't see any statements yet. Upload one and I will analyze it right away.",
       };
     }
+    // Batch 1b (AI Architecture HQ): the one lane A7 missed — it ran for Prime too; now gated like the others.
     const latestStatementDateIntent =
       !isPrimeSummaryRequest &&
-      // Batch 1b (AI Architecture HQ): the one lane A7 missed — it ran for Prime too; now gated like the others.
       !skipPrimeFastLanes &&
       isLatestStatementDateIntent(masked);
     if (!forcedPrimeDecision && latestStatementDateIntent && !hasAttachments) {

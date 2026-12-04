@@ -170,7 +170,8 @@ describe('C-1 / C-3 wiring in chat.ts', () => {
       'if (!forcedPrimeDecision && !isPrimeSummaryRequest && !skipPrimeFastLanes) {', // help fast lane
       'if (!forcedPrimeDecision && !isPrimeSummaryRequest && !skipPrimeFastLanes && isPayoffProjectionIntent(masked)', // payoff
     ]) expect(chat, decl).toContain(decl);
-    for (const name of ['statementCountIntent', 'statementScopeSelectionIntent', 'statementQaIntent']) {
+    // Batch 1b: latestStatementDateIntent (the lane A7 missed, which still reached Prime) is now gated too.
+    for (const name of ['statementCountIntent', 'statementScopeSelectionIntent', 'statementQaIntent', 'latestStatementDateIntent']) {
       const at = chat.indexOf(`const ${name} =`);
       expect(at, name).toBeGreaterThan(0);
       expect(chat.slice(at, at + 200), name).toMatch(/!skipPrimeFastLanes/);
@@ -180,7 +181,8 @@ describe('C-1 / C-3 wiring in chat.ts', () => {
       expect(at, lane).toBeGreaterThan(0);
       expect(chat.slice(at, chat.indexOf('{', at)), lane).toMatch(/!skipPrimeFastLanes/);
     }
-    expect(chat).toMatch(/const skipPrimeFastLanes = isPrimeBossRequest;/);
+    // Still true for every Prime request (Batch 1b adds Byte; Prime is never removed from the switch).
+    expect(chat).toMatch(/const skipPrimeFastLanes = isPrimeBossRequest \|\| isByteRequest;/);
     // routePrime returns only 'model' or 'worker_chain' outside the disabled block comment.
     const rp = chat.slice(chat.indexOf('function routePrime('), chat.indexOf('// ── PRE-PHASE-1.2 DETERMINISTIC LANES (disabled) ──'));
     expect([...rp.matchAll(/lane: '([a-z_]+)'/g)].map(m => m[1]).sort()).toEqual(['model', 'model', 'model', 'worker_chain']);
