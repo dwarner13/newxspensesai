@@ -123,7 +123,7 @@ import {
 } from './_shared/primePolicy.js';
 import { buildPrimePersonalityMessage } from './_shared/primePersonality.js';
 import { resolvePreferredName } from '../../src/shared/preferred-name';
-import { canonicalEmployeeSlug, isPrimeConversationSlug } from '../../src/shared/conversation-identity';
+import { canonicalEmployeeSlug, isPrimeConversationSlug, isByteConversationSlug } from '../../src/shared/conversation-identity';
 import { pagedSelectAll } from '../../src/shared/paged-select';
 import { classifyCashFlow, amountToCents } from '../../src/shared/financial-taxonomy';
 import { buildCategoryBreakdownVisual, type FinancialVisual } from '../../src/shared/prime-financial-visual';
@@ -2367,14 +2367,15 @@ function isStatementScopeSelectionIntent(message: string): boolean {
     || /^\s*(?:my\s+)?(latest|last|most recent)\s+(statement|upload|import|document)\s*$/.test(text);
 }
 
-function isStatementCountIntent(message: string): boolean {
+// Batch 1b: exported for tests only (proving which legacy shortcuts a phrase would trigger). Behaviour unchanged.
+export function isStatementCountIntent(message: string): boolean {
   const text = String(message || '').toLowerCase().trim();
   if (!text) return false;
   return /\b(how many|count|number of)\b.*\b(statements?|uploads?|imports?|documents?)\b/.test(text)
     || /\b(statements?|uploads?|imports?)\s+(count|total)\b/.test(text);
 }
 
-function isLatestStatementDateIntent(message: string): boolean {
+export function isLatestStatementDateIntent(message: string): boolean {
   const text = String(message || '').toLowerCase().trim();
   if (!text) return false;
   return /\b(what|when).*\b(date)\b.*\b(last|latest|most recent)\s+(statement|upload|import|document)\b/.test(text)
@@ -3821,7 +3822,7 @@ function buildUploadFindingsResponseFromSummary(
   ].join('\n');
 }
 
-function isLastUploadRecallIntent(message: string): boolean {
+export function isLastUploadRecallIntent(message: string): boolean {
   const text = String(message || '').toLowerCase();
   if (!text) return false;
   const statementToken = '(?:statement|statment|statemnt|stmnt)';
@@ -3830,7 +3831,7 @@ function isLastUploadRecallIntent(message: string): boolean {
     || new RegExp(`\\b(recall|bring up|pull up)\\s+(my\\s+)?(last|latest)\\s+(receipt|upload|${statementToken}|document)\\b`).test(text);
 }
 
-function isLastUploadDetailIntent(message: string): boolean {
+export function isLastUploadDetailIntent(message: string): boolean {
   const text = String(message || '').toLowerCase();
   if (!text) return false;
   const merchantNeedle = extractMerchantNeedleFromQuestion(text);
@@ -6920,7 +6921,7 @@ export const handler: Handler = async (event, context) => {
     // Byte Batch 1 (owner GO 2026-12-03; AI Architecture HQ C1): Byte replies MUST take the non-streaming path,
     // where the interim figure guard runs before the reply is shown or saved. Decided on the FINAL routed employee
     // (requested or routed) and NOT revertible by AGENTS_FORCE_NONSTREAM — the streaming branch has no guard.
-    if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {
+    if (isByteConversationSlug(finalEmployeeSlug)) {
       stream = false;
     }
     orchCtx.employee = finalEmployeeSlug;
@@ -7084,7 +7085,7 @@ export const handler: Handler = async (event, context) => {
         
         // Owner BYTE CHAT DESIGN DECISIONS, Decision 3 (2026-11-28): Byte's read-only status tools are
         // code-owned, like Prime's L-B statement_coverage, so no database tool list change is needed.
-        if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {
+        if (isByteConversationSlug(finalEmployeeSlug)) {
           for (const t of ['byte_import_status', 'statement_coverage']) {
             if (!employeeTools.includes(t)) employeeTools = [...employeeTools, t];
           }
@@ -7099,7 +7100,7 @@ export const handler: Handler = async (event, context) => {
             toolModules = pickTools(employeeTools);
           }
         }
-        if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {
+        if (isByteConversationSlug(finalEmployeeSlug)) {
           const hasHandoff = employeeTools.includes('request_employee_handoff');
           console.log(`[Chat] Byte tools check - request_employee_handoff included: ${hasHandoff}`);
           if (!hasHandoff) {
@@ -7436,7 +7437,12 @@ export const handler: Handler = async (event, context) => {
     // request slug. Slug-less or alias-cased requests routed to Prime previously still ran the
     // retired Prime shortcut lanes. Non-Prime employees are unchanged (O-7).
     const isPrimeBossRequest = isPrimeConversationSlug(finalEmployeeSlug) || isPrimeConversationSlug(employeeSlug);
-    const skipPrimeFastLanes = isPrimeBossRequest; // all Prime messages bypass deterministic routing
+    // Byte Batch 1b (owner GO 2026-12-04; AI Architecture HQ-approved): Byte also bypasses the legacy shortcut lanes
+    // (alias-aware, resolved or requested). Live: upload_recall / statement_inventory answered Byte BEFORE its
+    // context block, authoritative tools (byte_import_status / statement_coverage) and the Batch 1 figure guard —
+    // "4 processed" (held counted as processed), UTC times, a receipt fallback. Other employees: O-7, unchanged.
+    const isByteRequest = isByteConversationSlug(finalEmployeeSlug) || isByteConversationSlug(employeeSlug);
+    const skipPrimeFastLanes = isPrimeBossRequest || isByteRequest; // Prime and Byte bypass deterministic routing
 
     const pipelineReuseIntent = (isPrimeSummaryRequest || skipPrimeFastLanes) ? null : detectPipelineReuseIntent(masked);
     const explicitSummaryRecallIntent = (isPrimeSummaryRequest || skipPrimeFastLanes) ? false : isExplicitSummaryRecallIntent(masked);
@@ -7641,6 +7647,8 @@ export const handler: Handler = async (event, context) => {
     }
     const latestStatementDateIntent =
       !isPrimeSummaryRequest &&
+      // Batch 1b (AI Architecture HQ): the one lane A7 missed — it ran for Prime too; now gated like the others.
+      !skipPrimeFastLanes &&
       isLatestStatementDateIntent(masked);
     if (!forcedPrimeDecision && latestStatementDateIntent && !hasAttachments) {
       const contextImportId = getMostRecentImportIdFromPrimeContext(effectivePrimeContext);
@@ -11365,7 +11373,7 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
 
     // Byte-specific: upload/import awareness + escalation instructions
     let byteContextHint: { role: 'system'; content: string } | null = null;
-    if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {
+    if (isByteConversationSlug(finalEmployeeSlug)) {
       try {
         const [importsResult, docsResult] = await Promise.all([
           sb.from('imports')
@@ -12510,7 +12518,7 @@ RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categoriz
             });
           }
           // Inject Byte context if handing to Byte
-          if ((finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') && byteContextHint) {
+          if ((isByteConversationSlug(finalEmployeeSlug)) && byteContextHint) {
             messages.push(byteContextHint);
           }
           // Build plugin context instruction for Tag when transaction identity was passed
@@ -14215,7 +14223,7 @@ ESCALATION: If the user asks about financial strategy, tax advice, deduction opt
 RULE-SETTING (A5, owner 2026-11-25): you cannot save, change or delete categorization rules from this chat, and no rule tool exists here. When the user wants a rule ("mark X as business", "X should always be Y"), tell them Tag will prepare it as a proposal in the Tag panel for them to confirm; Tag saves it only after their explicit confirmation. Never say a rule was saved, applied or learned unless a server receipt in this conversation confirms it.`,
                 });
               }
-              if ((finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') && byteContextHint) {
+              if ((isByteConversationSlug(finalEmployeeSlug)) && byteContextHint) {
                 messages.push(byteContextHint);
               }
 
@@ -14844,7 +14852,7 @@ This is a SAME-TURN continuation. The user is waiting for you to act, not to int
       // cent against engine figures or statement records (a statement figure must name its statement — never an
       // overall account total); counts against engine / record / non-financial record tool numbers. Unsupported
       // sentences → one limitation + offer. Prime never reaches this (isPrime is fixed at turn start).
-      if (!isPrime && (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') && assistantContent) {
+      if (!isPrime && (isByteConversationSlug(finalEmployeeSlug)) && assistantContent) {
         const byteGuard = guardByteFigures(assistantContent, {
           engineFigures: turnToolFigures,
           recordFigures: turnRecordFigures,

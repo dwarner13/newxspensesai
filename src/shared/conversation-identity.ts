@@ -57,6 +57,8 @@ export function isEmployeeConversation(storedSlug: unknown, employee: Conversati
 
 export const isTagSlug = (s: unknown) => isEmployeeConversation(s, 'tag-ai');
 export const isPrimeConversationSlug = (s: unknown) => isEmployeeConversation(s, 'prime-boss');
+/** Byte Batch 1b (owner GO 2026-12-04): alias-aware Byte identity (byte, byte-docs, byte-doc, any casing). */
+export const isByteConversationSlug = (s: unknown) => isEmployeeConversation(s, 'byte-docs');
 
 export const DEFAULT_SESSION_TITLE = 'New Chat';
 

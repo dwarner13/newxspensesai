@@ -17,7 +17,7 @@ describe('Byte Batch 1 — interim guard wiring in chat.ts', () => {
     expect(start).toBeGreaterThan(0);
     expect(src.indexOf(MARKER, start + MARKER.length)).toBe(-1);
     expect(src.match(/guardByteFigures\(/g)?.length).toBe(1);
-    expect(block).toMatch(/if \(!isPrime && \(finalEmployeeSlug === 'byte-docs' \|\| finalEmployeeSlug === 'byte'\) && assistantContent\)/);
+    expect(block).toMatch(/if \(!isPrime && \(isByteConversationSlug\(finalEmployeeSlug\)\) && assistantContent\)/); // Batch 1b alias-aware
   });
 
   it('runs after the C-1 reply check and before the reply is persisted', () => {
@@ -32,7 +32,7 @@ describe('Byte Batch 1 — interim guard wiring in chat.ts', () => {
     const marker = src.indexOf('Byte Batch 1 (owner GO 2026-12-03; AI Architecture HQ C1)');
     const rule = src.slice(marker, marker + 700);
     expect(marker).toBeGreaterThan(0);
-    expect(rule).toMatch(/if \(finalEmployeeSlug === 'byte-docs' \|\| finalEmployeeSlug === 'byte'\) \{\s*\n\s*stream = false;/);
+    expect(rule).toMatch(/if \(isByteConversationSlug\(finalEmployeeSlug\)\) \{\s*\n\s*stream = false;/); // Batch 1b alias-aware
     expect(rule.slice(rule.indexOf('if (finalEmployeeSlug'))).not.toMatch(/AGENTS_FORCE_NONSTREAM|process\.env/); // not env-revertible
     // after the final routed slug is settled, and before the first place `stream` is read
     expect(marker).toBeGreaterThan(src.indexOf("finalEmployeeSlug = 'prime-boss';"));

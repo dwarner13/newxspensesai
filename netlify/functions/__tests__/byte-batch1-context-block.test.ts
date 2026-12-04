@@ -67,7 +67,7 @@ describe('Byte Batch 1 — context block', () => {
   it('chat.ts uses the builder, lists only non-removed imports, and passes the shared effectiveTimezone', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../chat.ts'), 'utf8');
     expect(src).toMatch(/buildByteContextBlock\(importsResult\.data \|\| \[\], docsResult\.data \|\| \[\], effectiveTimezone\)/);
-    const block = src.slice(src.indexOf("if (finalEmployeeSlug === 'byte-docs' || finalEmployeeSlug === 'byte') {\n      try {"));
+    const block = src.slice(src.indexOf("if (isByteConversationSlug(finalEmployeeSlug)) {\n      try {")); // Batch 1b alias-aware check
     expect(block.slice(0, 800)).toMatch(/\.is\('deleted_at', null\)/);
     expect(src).not.toMatch(/`- \[\$\{imp\.status\}\]/);
   });

@@ -127,7 +127,8 @@ describe('byte_import_status', () => {
   it("Byte's live chat gets both read-only tools (code-owned; no database tool list change)", async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(new URL('../chat.ts', import.meta.url), 'utf8');
-    expect(src).toMatch(/finalEmployeeSlug === 'byte-docs' \|\| finalEmployeeSlug === 'byte'\) \{\s*for \(const t of \['byte_import_status', 'statement_coverage'\]\)/);
+    // Batch 1b: the Byte check is the alias-aware isByteConversationSlug (byte, byte-docs, byte-doc, any casing).
+    expect(src).toMatch(/isByteConversationSlug\(finalEmployeeSlug\)\) \{\s*for \(const t of \['byte_import_status', 'statement_coverage'\]\)/);
   });
 
   it('a read error says unavailable instead of an empty history', async () => {
